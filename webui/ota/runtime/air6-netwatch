@@ -1,0 +1,230 @@
+#!/bin/sh
+# Air6 universal data, DNS, SIM hot-swap & modem self-healing watchdog:
+#  1. sim_guard: detects post-boot SIM insertion, hot-swapped carrier SIMs (CMCC/CU/CT/CBN/Global),
+#     and SoftBank SIMLock (PH-NET PIN), automatically provisioning EDSBP + APN + n41 + WAN dial-up.
+#  2. dns_guard: restores carrier DNS if a stopped proxy (OpenClash) left dead 127.0.0.1#port upstreams.
+#  3. online guard: heals stale EMMCHLCK / missing IA APN within ~60s and only re-dials WAN when unreachable.
+#  4. modem_guard: re-applies n41/CA RAM tables if the modem ever self-resets.
+
+log() { logger -t air6-netwatch "$*"; }
+
+clear_sms_prompt() {
+    lua -e 'local n=require("nixio");local s=n.socket("inet","stream");if s then s:setopt("socket","rcvtimeo",1);if s:connect("127.0.0.1",17171) then s:send("\27\r\nAT\r\n");s:recv(256) end;s:close() end' >/dev/null 2>&1 || true
+}
+
+atn=0
+at() {
+    local out t p txt
+    atn=$((atn + 1))
+    out=/tmp/air6-nw.$$.$atn
+    t=${2:-10}
+    mipc_wan_cli --at_cmd "$1" >"$out" 2>/dev/null &
+    p=$!
+    while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do sleep 1; t=$((t - 1)); done
+    kill -0 "$p" 2>/dev/null && kill "$p" 2>/dev/null
+    txt=$(tr -d '\r' <"$out" 2>/dev/null || true)
+    rm -f "$out"
+    if printf '%s\n' "$txt" | grep -q '^> *$'; then
+        clear_sms_prompt
+        mipc_wan_cli --at_cmd "$1" >"$out" 2>/dev/null &
+        p=$!; t=${2:-10}
+        while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do sleep 1; t=$((t - 1)); done
+        kill -0 "$p" 2>/dev/null && kill "$p" 2>/dev/null
+        txt=$(tr -d '\r' <"$out" 2>/dev/null || true)
+        rm -f "$out"
+    fi
+    printf '%s\n' "$txt"
+}
+
+online() {
+    for h in 223.5.5.5 119.29.29.29 114.114.114.114 1.1.1.1; do
+        ping -c 1 -W 3 "$h" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+heal_detached_modem() {
+    local wan_apn cgd
+    at "AT+EMMCHLCK=0" 5 >/dev/null
+    wan_apn=$(uci -q get network.wan.apn || true)
+    if [ -n "$wan_apn" ]; then
+        cgd=$(at "AT+CGDCONT?" 5)
+        if ! printf '%s\n' "$cgd" | grep -qi "\"$wan_apn\""; then
+            mipc_wan_cli --apn_ia_set "$wan_apn" >/dev/null 2>&1 || true
+        fi
+    fi
+    at "AT+COPS=0" 15 >/dev/null
+    sleep 6
+    ifup wan >/dev/null 2>&1 || true
+}
+
+# 1. DNS guard: recover carrier DNS if OpenClash is stopped/crashed with stale 127.0.0.1#port
+dns_dead=0
+dns_guard() {
+    local s port bad=""
+    if [ "$(uci -q get openclash.config.enable)" = "1" ] && pidof clash >/dev/null 2>&1; then
+        dns_dead=0
+        return
+    fi
+    for s in $(uci -q get dhcp.@dnsmasq[0].server); do
+        case "$s" in
+            127.0.0.1#*)
+                port=${s#127.0.0.1#}
+                netstat -lnu 2>/dev/null | grep -Eq ":$port[[:space:]]" || bad="$s" ;;
+        esac
+    done
+    if [ -z "$bad" ]; then dns_dead=0; return; fi
+    dns_dead=$((dns_dead + 1))
+    [ "$dns_dead" -lt 3 ] && return
+    for s in $bad; do
+        uci -q del_list dhcp.@dnsmasq[0].server="$s"
+    done
+    uci -q delete dhcp.@dnsmasq[0].noresolv
+    uci commit dhcp
+    /etc/init.d/dnsmasq restart
+    log "DNS guard: removed dead proxy DNS ($bad), restored carrier DNS"
+    dns_dead=0
+}
+
+# 2. SIM hot-swap & delayed insertion guard: zero-reboot multi-carrier plug-and-play
+last_seen_sim_state=""
+sim_tick=0
+sim_guard() {
+    local sim_st cpin imsi last_imsi boot_id now
+    sim_st=$(mipc_wan_cli --show_sim_status 2>/dev/null || true)
+    boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+
+    # Fast path via binary MIPC IPC (0 AT channel load when SIM is absent)
+    if printf '%s' "$sim_st" | grep -q "NOT_INSERT"; then
+        last_seen_sim_state="NOT_READY"
+        return 1
+    fi
+
+    # Steady-state fast path: if already provisioned READY, only verify IMSI every 4 ticks (~2m)
+    sim_tick=$((sim_tick + 1))
+    if printf '%s' "$sim_st" | grep -q "COMPLETE_READY" \
+       && [ "$last_seen_sim_state" = "READY" ] \
+       && [ -n "$boot_id" ] && [ -f "/data/air6-nr/$boot_id/completed" ] \
+       && [ $((sim_tick % 4)) -ne 0 ]; then
+        return 0
+    fi
+
+    cpin=$(at "AT+CPIN?" 5)
+    if printf '%s\n' "$cpin" | grep -qE "PH-NET PIN|PH-SP PIN"; then
+        log "SIM guard: SoftBank SIMLock detected on inserted SIM -> unlocking automatically"
+        rmdir /tmp/air6-nr-attempted 2>/dev/null || true
+        now=$(cut -d. -f1 /proc/uptime)
+        AIR6_RUN_SUFFIX="-unlock$now" /bin/sh /usr/lib/air6-nr/start.sh
+        fails=0
+        return 0
+    fi
+    if ! printf '%s\n' "$cpin" | grep -q "READY"; then
+        last_seen_sim_state="NOT_READY"
+        return 1
+    fi
+    imsi=$(at "AT+CIMI" 5 | grep -E '^[0-9]{14,15}$' | head -n 1)
+    [ -n "$imsi" ] || return 1
+    last_imsi=$(cat /data/air6-nr/last_imsi 2>/dev/null || true)
+    if [ "$imsi" != "$last_imsi" ] || [ ! -f "/data/air6-nr/$boot_id/completed" ] || [ "$last_seen_sim_state" = "NOT_READY" ]; then
+        last_seen_sim_state="READY"
+        log "SIM guard: active SIM ready/changed (${last_imsi:-none} -> $imsi) -> provisioning carrier APN & SBP"
+        rmdir /tmp/air6-nr-attempted 2>/dev/null || true
+        now=$(cut -d. -f1 /proc/uptime)
+        AIR6_RUN_SUFFIX="-sim$now" /bin/sh /usr/lib/air6-nr/start.sh
+        fails=0
+        return 0
+    fi
+    last_seen_sim_state="READY"
+    return 0
+}
+
+# 3. Modem self-reset recovery: re-apply n41/CA RAM tables if modem ever crashed & rebooted
+tick=0; vfail=0; reapplied=0; last_reapply=0
+modem_guard() {
+    local cur now n41_bin
+    cur=$(readlink /data/air6-nr/current 2>/dev/null) || return
+    [ -f "${cur%/native}/completed" ] || return
+    n41_bin=/var/run/.air6_vlt/n41_native_runner
+    [ -x "$n41_bin" ] || n41_bin=/usr/lib/air6-nr/n41_native_runner
+    if "$n41_bin" verify-normal /data/air6-nr/current >/dev/null 2>&1; then
+        vfail=0; return
+    fi
+    vfail=$((vfail + 1))
+    now=$(cut -d. -f1 /proc/uptime)
+    if [ "$vfail" -ge 2 ] && [ "$reapplied" -lt 3 ] && [ $((now - last_reapply)) -ge 1800 ]; then
+        log "modem RAM tables lost (modem self-reset) -> re-running provisioning flow"
+        vfail=0; reapplied=$((reapplied + 1)); last_reapply=$now
+        rmdir /tmp/air6-nr-attempted 2>/dev/null || true
+        AIR6_RUN_SUFFIX="-r$now" /bin/sh /usr/lib/air6-nr/start.sh
+    fi
+}
+
+# 4. Closed-appliance runtime service guard
+seal_guard() {
+    [ -f /var/run/.air6_owner_ok ] && return 0
+    local svc exp now_ts
+    for svc in ttyd homebox telnetd; do
+        if pgrep -x "$svc" >/dev/null 2>&1; then
+            [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" stop >/dev/null 2>&1 || true
+            killall -q "$svc" 2>/dev/null || true
+        fi
+    done
+    killall -q adbd_usb 2>/dev/null || true
+    pgrep -f "/sbin/getty.*ttyS0" >/dev/null 2>&1 && pkill -f "/sbin/getty.*ttyS0" 2>/dev/null || true
+    if pgrep dropbear >/dev/null 2>&1; then
+        if [ ! -f /var/run/dropbear_eng.unlocked ]; then
+            killall -q dropbear 2>/dev/null || true
+            rm -f /var/run/dropbear_eng.pid
+            passwd -l root >/dev/null 2>&1 || true
+        else
+            exp=$(sed -n 's/.*"expiresAt"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' /var/run/dropbear_eng.unlocked 2>/dev/null)
+            now_ts=$(date +%s)
+            if [ -z "$exp" ] || [ "$now_ts" -ge "$exp" ]; then
+                killall -q dropbear 2>/dev/null || true
+                rm -f /var/run/dropbear_eng.unlocked /var/run/dropbear_eng.pid
+                passwd -l root >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+}
+
+seal_guard
+sleep 35
+fails=0
+while :; do
+    seal_guard
+    dns_guard
+    if [ -d /tmp/air6-nr-worker.lock ]; then sleep 20; continue; fi
+    if ! sim_guard; then
+        # No SIM inserted / PIN locked: do not spam WAN redials
+        fails=0
+        sleep 20
+        continue
+    fi
+    if [ ! -f /var/run/air6_voice_active.flag ] && [ -x /www/cgi-bin/air6-api ]; then
+        /usr/bin/lua /www/cgi-bin/air6-api --sync-sms >/dev/null 2>&1 || true
+    fi
+    if online; then
+        [ "$fails" -ge 2 ] && log "internet restored after $fails failed checks"
+        fails=0
+    else
+        fails=$((fails + 1))
+        case "$fails" in
+            2)  reg_st=$(mipc_wan_cli --show_register_status 2>/dev/null || true)
+                if ! printf '%s' "$reg_st" | grep -qE "REGISTER_STATE_HOME|ROAMING"; then
+                    log "modem unregistered for ~60s ($reg_st) -> clearing cell lock, restoring APN & re-attaching"
+                    heal_detached_modem
+                fi ;;
+            3)  log "no internet for ~90s -> redial (ifup wan)"
+                ifup wan ;;
+            6)  log "no internet for ~3min -> clear any lock, restore APN, re-attach, redial"
+                heal_detached_modem ;;
+            12) log "still offline after ~6min -> redial again"
+                ifup wan
+                fails=2 ;;
+        esac
+    fi
+    tick=$((tick + 1))
+    [ $((tick % 20)) -eq 0 ] && modem_guard
+    sleep 30
+done

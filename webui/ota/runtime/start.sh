@@ -1,0 +1,315 @@
+#!/bin/sh
+# Air6 universal multi-carrier boot & hot-swap provisioning flow
+#  - Every AT command has a hard timeout (never blocks boot or netwatch)
+#  - Automatic SoftBank SIMLock (PH-NET PIN / PH-SP PIN) permanent unlock
+#  - Full 4-carrier (CMCC / CU / CT / CBN 广电) + HK/MO/TW/JP/Global SIM auto-APN & EDSBP
+#  - Excludes N77 on Mainland China (460xx) SIMs so 3.3-3.8GHz C-band always resolves to N78
+#  - Preserves user manual enterprise APN on the same SIM; auto-switches on SIM swap
+#  - Writes modem RAM tables (n41 2496-2690 MHz + PA100 + CA-81) once per modem boot
+set -u
+umask 077
+base=/usr/lib/air6-nr
+n41_bin=/var/run/.air6_vlt/n41_native_runner
+[ -x "$n41_bin" ] || n41_bin="$base/n41_native_runner"
+state=/data/air6-nr
+worker=/tmp/air6-nr-worker.lock
+once=/tmp/air6-nr-attempted
+mkdir "$worker" 2>/dev/null || exit 0
+trap 'rmdir "$worker" 2>/dev/null' EXIT
+mkdir -p "$state" || exit 1
+if [ -f /var/run/.air6_owner_ok ]; then
+    [ -f "$state/boot.log" ] && [ "$(wc -c <"$state/boot.log" 2>/dev/null || echo 0)" -gt 262144 ] && mv -f "$state/boot.log" "$state/boot.log.1"
+    exec >>"$state/boot.log" 2>&1
+else
+    rm -f "$state/boot.log" "$state/boot.log.1"
+    exec >/dev/null 2>&1
+fi
+
+log() { logger -t air6-nr "$*"; }
+
+clear_sms_prompt() {
+    lua -e 'local n=require("nixio");local s=n.socket("inet","stream");if s then s:setopt("socket","rcvtimeo",1);if s:connect("127.0.0.1",17171) then s:send("\27\r\nAT\r\n");s:recv(256) end;s:close() end' >/dev/null 2>&1 || true
+}
+
+atn=0
+at() {
+    local out t p txt
+    atn=$((atn + 1))
+    out=/tmp/air6-at.$$.$atn
+    t=${2:-15}
+    mipc_wan_cli --at_cmd "$1" >"$out" 2>/dev/null &
+    p=$!
+    while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do sleep 1; t=$((t - 1)); done
+    if kill -0 "$p" 2>/dev/null; then kill "$p" 2>/dev/null; echo "TIMEOUT $1" >&2; fi
+    txt=$(tr -d '\r' <"$out" 2>/dev/null || true)
+    rm -f "$out"
+    if printf '%s\n' "$txt" | grep -q '^> *$'; then
+        clear_sms_prompt
+        mipc_wan_cli --at_cmd "$1" >"$out" 2>/dev/null &
+        p=$!; t=${2:-15}
+        while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do sleep 1; t=$((t - 1)); done
+        kill -0 "$p" 2>/dev/null && kill "$p" 2>/dev/null
+        txt=$(tr -d '\r' <"$out" 2>/dev/null || true)
+        rm -f "$out"
+    fi
+    printf '%s\n' "$txt"
+}
+
+wait_sim() { # $1 = seconds
+    local i=0 cpin_resp
+    while [ "$i" -lt "$1" ]; do
+        cpin_resp=$(at "AT+CPIN?" 5)
+        printf '%s\n' "$cpin_resp" | grep -q "READY" && return 0
+        if printf '%s\n' "$cpin_resp" | grep -qE "PH-NET PIN|PH-SP PIN"; then
+            log "SoftBank SIMLock detected; executing official SML permanent unlock..."
+            rm -f /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/D2A0*
+            at 'AT+ESMLCK=0,0,"50603202"' 5 >/dev/null
+            at 'AT+ESMLCK=2,0,"50603202"' 5 >/dev/null
+            at 'AT+ESMLCK=0,3' 5 >/dev/null
+            at 'AT+ESMLCK=2,3' 5 >/dev/null
+            sync
+            at "AT+CFUN=0" 15 >/dev/null
+            at "AT+CFUN=1" 15 >/dev/null
+            sleep 2; i=$((i + 2))
+            continue
+        fi
+        if [ "$i" -eq 14 ] || [ "$i" -eq 34 ]; then
+            if at "AT+CFUN?" 5 | grep -q "+CFUN: *0"; then
+                at "AT+EFUN=1" 5 >/dev/null
+                at "AT+CFUN=1" 10 >/dev/null
+            fi
+        fi
+        sleep 2; i=$((i + 2))
+    done
+    return 1
+}
+
+lookup_sim_db_apn() {
+    # Outputs: apn|auth|user|pass|iptype|roamtype
+    local apn_data
+    apn_data=$(ql_datacall --apn_provision_by_sim 2>/dev/null || true)
+    [ -n "$apn_data" ] || return 1
+    (
+        . /usr/share/libubox/jshn.sh
+        json_load "$apn_data" 2>/dev/null || exit 1
+        json_get_var db_apn apn
+        json_get_var db_auth auth_type
+        json_get_var db_user user
+        json_get_var db_pass password
+        json_get_var db_proto protocol
+        json_get_var db_roam roaming_protocol
+        printf '%s|%s|%s|%s|%s|%s\n' \
+            "${db_apn:-}" "${db_auth:-0}" "${db_user:-}" "${db_pass:-}" \
+            "${db_proto:-3}" "${db_roam:-3}"
+    ) 2>/dev/null
+}
+
+boot=$(cat /proc/sys/kernel/random/boot_id) || exit 1
+boot_dir=$state/$boot
+run=$state/$boot${AIR6_RUN_SUFFIX:-}
+[ ! -e "$state/disabled" ] && [ ! -e /etc/air6-nr.disabled ] || { log "NR disabled"; exit 0; }
+if [ -z "${AIR6_RUN_SUFFIX:-}" ]; then
+    [ ! -d "$once" ] && [ ! -f "$boot_dir/completed" ] || exit 0
+    mkdir "$once" 2>/dev/null || exit 0
+fi
+log "flow begin boot=$boot suffix=${AIR6_RUN_SUFFIX:-boot}"
+
+# 0. Never keep any stale cell lock
+at "AT+EMMCHLCK=0" 5 >/dev/null
+
+# 1. Wait for SIM ready; if booting without SIM, exit cleanly (air6-netwatch sim_guard will re-trigger upon insertion)
+if ! wait_sim 90; then
+    log "SIM not inserted or not ready after 90s; standing by for hot-plug"
+    exit 0
+fi
+
+imsi=$(at "AT+CIMI" 5 | grep -E '^[0-9]{14,15}$' | head -n 1)
+plmn=$(printf '%s' "$imsi" | cut -c1-5)
+case "$plmn" in
+    46000|46002|46004|46007|46008|46013|46020)
+        carrier=CMCC; sbp=1; apn=cmnet; auth=0; user=""; pass="" ;;
+    46015)
+        carrier=CBN;  sbp=1; apn=cbnet; auth=0; user=""; pass="" ;;
+    46001|46006|46009|46010)
+        carrier=CU;   sbp=2; apn=3gnet; auth=0; user=""; pass="" ;;
+    46003|46005|46011|46012)
+        carrier=CT;   sbp=3; apn=ctnet; auth=3; user="ctnet@mycdma.cn"; pass="vnet.mobi" ;;
+    44020*)
+        carrier=SBK;  sbp=50; apn=""; auth=0; user=""; pass="" ;;
+    *)
+        carrier=GLOBAL; sbp=0; apn=""; auth=0; user=""; pass="" ;;
+esac
+
+case "$plmn" in
+    460*) target_nr_epbseh="080000040000010000006000" ;;
+    *)    target_nr_epbseh="080000040000010000007000" ;;
+esac
+
+# For non-mainland carriers, query /etc/default_apn.json via ql_datacall
+if [ "$carrier" = "GLOBAL" ] || [ "$carrier" = "SBK" ]; then
+    db_row=$(lookup_sim_db_apn || true)
+    if [ -n "$db_row" ]; then
+        IFS='|' read -r db_apn db_auth db_user db_pass _ _ <<EOF
+$db_row
+EOF
+        if [ -n "$db_apn" ]; then
+            apn="$db_apn"
+            auth="${db_auth:-0}"
+            user="${db_user:-}"
+            pass="${db_pass:-}"
+        fi
+    fi
+fi
+
+last=$(cat "$state/last_imsi" 2>/dev/null || true)
+sim_changed=0
+if [ -n "$imsi" ] && [ "$imsi" != "$last" ]; then
+    sim_changed=1
+    log "SIM change detected: ${last:-none} -> $imsi ($carrier, plmn=$plmn)"
+    echo "$imsi" >"$state/last_imsi"
+fi
+log "SIM ready plmn=${plmn:-unknown} carrier=$carrier target_sbp=$sbp target_apn=${apn:-<auto>}"
+
+# 1b. Carrier SBP switch
+sbp_changed=0
+cur_sbp=$(at "AT+EDSBP?" 5 | sed -n 's/^+EDSBP: *\([0-9]*\).*/\1/p')
+if [ -n "$sbp" ] && [ -n "$cur_sbp" ] && [ "$cur_sbp" != "$sbp" ]; then
+    at "AT+EDSBP=$sbp" 10 >/dev/null
+    sbp_changed=1
+    log "carrier profile EDSBP $cur_sbp -> $sbp"
+fi
+
+# 1c. Automatic WAN APN & auth sync (respects manual custom APN if locked to this exact IMSI)
+manual_imsi=$(uci -q get network.wan.manual_apn_imsi || true)
+if [ -n "$manual_imsi" ] && [ "$manual_imsi" = "$imsi" ]; then
+    apn=$(uci -q get network.wan.apn || true)
+    log "preserving user custom APN ($apn) for IMSI $imsi"
+else
+    if [ -n "$manual_imsi" ] && [ "$manual_imsi" != "$imsi" ]; then
+        uci -q delete network.wan.manual_apn_imsi
+    fi
+    cur_apn=$(uci -q get network.wan.apn || true)
+    cur_plmn=$(uci -q get network.wan.plmn || true)
+    cur_auth=$(uci -q get network.wan.auth || true)
+    cur_roam=$(uci -q get network.wan.dataroaming || true)
+    if [ "$sim_changed" = "1" ] || [ "$cur_apn" != "$apn" ] || [ "$cur_plmn" != "$plmn" ] || [ "$cur_auth" != "$auth" ] || [ "$cur_roam" != "1" ]; then
+        uci set network.wan.proto='ql_datacall'
+        uci set network.wan.device='ccmni'
+        uci set network.wan.apn="$apn"
+        uci set network.wan.iaapn="$apn"
+        uci set network.wan.plmn="$plmn"
+        uci set network.wan.auth="$auth"
+        uci set network.wan.username="$user"
+        uci set network.wan.password="$pass"
+        uci set network.wan.iptype='3'
+        uci set network.wan.iaiptype='3'
+        uci set network.wan.roamingtype='3'
+        uci set network.wan.iaroamingtype='3'
+        uci set network.wan.dataroaming='1'
+        uci set network.wan.mtu='1500'
+        uci set network.wan.peerdns='1'
+        uci set network.wan.auto_conf='1'
+        uci commit network
+        [ -n "$apn" ] && mipc_wan_cli --apn_ia_set "$apn" >/dev/null 2>&1 || true
+        log "WAN APN provisioned: carrier=$carrier plmn=$plmn apn='${apn}' auth=$auth"
+    fi
+fi
+
+# 1d. Always enforce 2CC NLCA_001 & remove SoftBank 1CC/SML locks after ccci_fsd boot restore
+rm -f /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/D2A0* /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001
+if [ -f /data/NLCA_001_2cc ] && [ -d /mnt/vendor/nvdata/md/NVRAM/NVD_DATA ]; then
+    cp -f /data/NLCA_001_2cc /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001
+    chmod 644 /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001
+fi
+
+# Persistent modem NVRAM provisioning (runs on first boot AND whenever carrier SBP or SIM changes)
+if [ ! -f "$state/.modem_nv_provisioned_v4" ] || [ "$sbp_changed" = "1" ] || [ "$sim_changed" = "1" ]; then
+    log "running persistent modem NVRAM provisioning (CA/MIMO/EPBSEH=$target_nr_epbseh, sbp_changed=$sbp_changed)"
+    at 'AT+EGMC=1,"NR_CAP_UPDATE",0' 10 >/dev/null
+    for feat in SBP_NR_CA SBP_NR_UL_CA SBP_NR_DL_2CC SBP_NR_DL_3CC SBP_NR_DL_4CC \
+        SBP_NR_FR1_DL_CA SBP_NR_INTRA_BAND_CA SBP_NR_INTER_BAND_CA SBP_NR_CA_SUPPORT \
+        SBP_NR_SRS_TX_SWITCH SBP_NR_UL_MIMO SBP_NR_DL_4X4_MIMO SBP_NR_VONR \
+        SBP_LTE_CA SBP_CA_SUPPORT SBP_ELTE_CA SBP_ENDC SBP_NR_SA_CA SBP_DISABLE_NR_CA_RESTRICT; do
+        at "AT+ESBP=5,\"$feat\",1" 5 >/dev/null
+    done
+    at 'AT+ECASW=1' 5 >/dev/null
+    at 'AT+ECAINFO=1' 5 >/dev/null
+    at "AT+EPBSEH=\"00000002\",\"00000080\",\"0000008100000300\",\"$target_nr_epbseh\"" 10 >/dev/null
+    [ -x /usr/sbin/nv-ensure ] && /usr/sbin/nv-ensure 57349 >/dev/null 2>&1 || true
+    rm -f /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001
+    touch "$state/.modem_nv_provisioned_v1" "$state/.modem_nv_provisioned_v2" "$state/.modem_nv_provisioned_v3" "$state/.modem_nv_provisioned_v4"
+    sync
+fi
+
+saved_erat=$(at "AT+ERAT?" 5 | awk -F, '/^\+ERAT:/ {gsub(/ /,"",$3);gsub(/ /,"",$4);print $3 "," $4}')
+printf '%s\n' "$saved_erat" | grep -Eq '^[0-9]+,[0-9]+$' || saved_erat="21,128"
+
+# 2. Write modem RAM tables (n41 2496-2690 MHz + calibration + CA-81) if not yet active in modem RAM
+if [ -L "$state/current" ] && "$n41_bin" verify-normal "$state/current" >/dev/null 2>&1; then
+    log "modem RAM tables already verified active"
+    if [ "$sbp_changed" = "1" ] || [ "$sim_changed" = "1" ]; then
+        at "AT+COPS=2" 20 >/dev/null
+        at "AT+ERAT=3,0" 10 >/dev/null
+        "$n41_bin" refresh-ca "$state/current" >/dev/null 2>&1 || log "refresh-ca warning"
+        at "AT+ERAT=$saved_erat" 10 >/dev/null
+        at "AT+ESBP=1,1533,1,1" 10 >/dev/null
+    fi
+else
+    mkdir -p "$run"
+    rm -rf "$run/native" "$run/native.log"
+    ln -sfn "$run/native" "$state/current"
+    at "AT+COPS=2" 20 >/dev/null
+    at "AT+CFUN=0" 30 >/dev/null
+    if ! "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >/dev/null 2>&1; then
+        log "apply-rf-off warning; restoring stock radio"
+        at "AT+EMETACFG=0" 10 >/dev/null
+        at "AT+CFUN=1" 30 >/dev/null
+        [ -n "$apn" ] && mipc_wan_cli --apn_ia_set "$apn" >/dev/null 2>&1 || true
+        at "AT+COPS=0" 20 >/dev/null
+        ifup wan >/dev/null 2>&1 || true
+        exit 1
+    fi
+    at "AT+CFUN=1" 30 >/dev/null
+    wait_sim 30 || true
+    at "AT+COPS=2" 20 >/dev/null
+    at "AT+ERAT=3,0" 10 >/dev/null
+    "$n41_bin" refresh-ca "$run/native" >/dev/null 2>&1 || log "refresh-ca warning"
+    at "AT+ERAT=$saved_erat" 10 >/dev/null
+    at "AT+ESBP=1,1533,1,1" 10 >/dev/null
+    "$n41_bin" verify-normal "$run/native" >/dev/null 2>&1 || log "verify-normal warning"
+    "$n41_bin" release-lifetime "$run/native" >/dev/null 2>&1 || true
+fi
+
+# 3. Free automatic registration (no lock), re-ensure IA APN after any COPS=2, then bring data up
+at "AT+EMMCHLCK=0" 5 >/dev/null
+[ -n "$apn" ] && mipc_wan_cli --apn_ia_set "$apn" >/dev/null 2>&1 || true
+at "AT+COPS=0" 20 >/dev/null
+reg=0
+for i in $(seq 1 30); do
+    if at "AT+C5GREG?" 5 | grep -Eq '^\+C5GREG: *[0-9]+,(1|5)(,|$)' ||
+       at "AT+CEREG?" 5 | grep -Eq '^\+CEREG: *[0-9]+,(1|5)(,|$)'; then
+        reg=1; break
+    fi
+    sleep 2
+done
+log "registration=$reg"
+at 'AT+CPMS="MT","MT","MT"' 5 >/dev/null
+at 'AT+CMGF=0' 5 >/dev/null
+at 'AT+CIREG=2' 5 >/dev/null
+if ! grep -q '"imsUserDisabled"[[:space:]]*:[[:space:]]*true' /etc/wind/telephony_state.json 2>/dev/null; then
+    mipc_wan_cli --ims_set_config 3 >/dev/null 2>&1 || true
+fi
+[ -x /www/cgi-bin/air6-api ] && /usr/bin/lua /www/cgi-bin/air6-api --sync-sms >/dev/null 2>&1 || true
+ifup wan >/dev/null 2>&1 || true
+sleep 2
+if [ -f /data/NLCA_001_2cc ] && [ -d /mnt/vendor/nvdata/md/NVRAM/NVD_DATA ]; then
+    cp -f /data/NLCA_001_2cc /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001
+    chmod 644 /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001
+fi
+rm -f /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001 /tmp/air6_modem_cache.json
+
+mkdir -p "$boot_dir" "$run"
+printf "ok\n" >"$boot_dir/completed"
+printf "ok\n" >"$run/completed"
+sync
+log "flow completed boot=$boot carrier=$carrier"

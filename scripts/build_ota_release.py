@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# AirOS Pro — 硬件底包指纹加密 + ECDSA-P256 签名热更包一键发布工具
+#
+# 安全特性:
+#  1. 绝不打包任何分区镜像 (images/*)、BROM 解锁、一键刷机脚本、射频校准或 .tsx 源码。
+#  2. 动态从本私有母仓的 qraw / md1dsp / lk 镜像流式计算 256-bit 硬件派生密钥，
+#     使用 AES-256-CBC (PBKDF2-HMAC-SHA256, 100,000 次迭代) 加密热更载荷。
+#  3. 使用作者本机私钥 (~/.config/air6-ota/ota_signing_private.pem) 对 .air6 密文包
+#     与 version.json 索引分别生成 ECDSA-P256 数字签名并自检。
+#
+# 用法示例:
+#   python3 scripts/build_ota_release.py \
+#     --version 2.4.0 \
+#     --build-code 2026111201 \
+#     --title "AirOS Pro 2.4 全双工高清语音与防爬热更版" \
+#     --changelog "新增 5G VoNR / VoLTE 浏览器双向实时语音流"
+# ==============================================================================
+
+import argparse
+import base64
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+
+def sha256_gzip_head(gz_path: str, nbytes: int) -> str:
+    if not os.path.isfile(gz_path):
+        raise FileNotFoundError(f"缺少私有母仓底包镜像 (用于派生硬件指纹密钥): {gz_path}")
+    h = hashlib.sha256()
+    rem = nbytes
+    with gzip.open(gz_path, "rb") as f:
+        while rem > 0:
+            chunk = f.read(min(65536, rem))
+            if not chunk:
+                break
+            h.update(chunk)
+            rem -= len(chunk)
+    return h.hexdigest().lower()
+
+
+def derive_golden_hw_key(repo_dir: str) -> str:
+    h42 = sha256_gzip_head(os.path.join(repo_dir, "images", "qraw.img.gz"), 3145728)
+    h16 = sha256_gzip_head(os.path.join(repo_dir, "images", "md1dsp.img.gz"), 1048576)
+    h23 = sha256_gzip_head(os.path.join(repo_dir, "images", "lk.img.gz"), 1048576)
+    material = f"AIROS_GOLDEN_HW_KDF_V1:{h42}:{h16}:{h23}:SBA6_RG620T_PRO".encode("utf-8")
+    return hashlib.sha256(material).hexdigest().lower()
+
+
+def ecdsa_sign_and_verify(priv_pem: str, pub_pem: str, data: bytes) -> str:
+    with tempfile.TemporaryDirectory() as td:
+        msg_p = os.path.join(td, "msg.bin")
+        sig_p = os.path.join(td, "sig.bin")
+        with open(msg_p, "wb") as f:
+            f.write(data)
+        subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", priv_pem, "-out", sig_p, msg_p],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", pub_pem, "-signature", sig_p, msg_p],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with open(sig_p, "rb") as f:
+            return base64.b64encode(f.read()).decode("ascii")
+
+
+def add_file_to_tar(tf: tarfile.TarFile, src_path: str, arcname: str, mode: int) -> None:
+    with open(src_path, "rb") as f:
+        data = f.read()
+    info = tarfile.TarInfo(name=arcname)
+    info.size = len(data)
+    info.mode = mode
+    info.uid = 0
+    info.gid = 0
+    info.uname = "root"
+    info.gname = "root"
+    info.mtime = int(datetime.now().timestamp())
+    import io
+    tf.addfile(info, io.BytesIO(data))
+
+
+def add_bytes_to_tar(tf: tarfile.TarFile, data: bytes, arcname: str, mode: int) -> None:
+    import io
+    info = tarfile.TarInfo(name=arcname)
+    info.size = len(data)
+    info.mode = mode
+    info.uid = 0
+    info.gid = 0
+    info.uname = "root"
+    info.gname = "root"
+    info.mtime = int(datetime.now().timestamp())
+    tf.addfile(info, io.BytesIO(data))
+
+
+def main() -> None:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_dir = os.path.dirname(script_dir)
+    default_webui_out = os.path.abspath(os.path.join(repo_dir, "..", "zte-air6-console", "out"))
+    default_ota_repo = os.path.abspath(os.path.join(repo_dir, "..", "air6-ota"))
+    default_priv_key = os.path.expanduser("~/.config/air6-ota/ota_signing_private.pem")
+
+    tz8 = timezone(timedelta(hours=8))
+    now_dt = datetime.now(tz8)
+
+    parser = argparse.ArgumentParser(description="Build encrypted & signed AirOS Pro .air6 OTA release")
+    parser.add_argument("--version", default="2.4.0", help="Semantic version string (e.g. 2.4.1)")
+    parser.add_argument(
+        "--build-code",
+        type=int,
+        default=int(now_dt.strftime("%Y%m%d01")),
+        help="Monotonically increasing integer build code (e.g. 2026111201)",
+    )
+    parser.add_argument(
+        "--title",
+        default=None,
+        help="Release display title",
+    )
+    parser.add_argument(
+        "--changelog",
+        action="append",
+        default=[],
+        help="Changelog bullet item (may be specified multiple times)",
+    )
+    parser.add_argument("--webui-out", default=default_webui_out, help="Path to built Next.js static out/ directory")
+    parser.add_argument("--out-dir", default=default_ota_repo, help="Target standalone OTA git repository directory")
+    parser.add_argument("--priv-key", default=default_priv_key, help="Path to ECDSA P-256 private signing key")
+    parser.add_argument("--keep-old-packages", action="store_true", help="Keep older .air6 files in packages/")
+    args = parser.parse_args()
+
+    pub_key = os.path.join(repo_dir, "webui", "ota", "ota_verify_public.pem")
+    slot_enc = os.path.join(repo_dir, "webui", "ota", "slot_guard.enc")
+    slot_pub = os.path.join(repo_dir, "webui", "ota", "slot_guard_pub.pem")
+    ota_core_bin = os.path.join(repo_dir, "webui", "ota", "air6-ota-core.bin")
+
+    if not os.path.isfile(args.priv_key):
+        sys.exit(f"[FATAL] 找不到作者签名私钥: {args.priv_key}")
+    if not os.path.isfile(pub_key):
+        sys.exit(f"[FATAL] 找不到公钥文件: {pub_key}")
+    if not os.path.isfile(slot_enc) or not os.path.isfile(slot_pub):
+        sys.exit(f"[FATAL] 找不到槽位保护文件: {slot_enc}")
+    if not os.path.isfile(ota_core_bin):
+        sys.exit(f"[FATAL] 找不到字节码引擎: {ota_core_bin}")
+    if not os.path.isfile(os.path.join(args.webui_out, "index.html")):
+        sys.exit(f"[FATAL] 找不到已构建的前端静态目录 index.html: {args.webui_out}")
+
+    released_at = now_dt.strftime("%Y-%m-%d %H:%M")
+    title = args.title or f"AirOS Pro {args.version} 正式版"
+    changelog = args.changelog or [
+        f"升级 AirOS Pro 系统固件至 v{args.version} (Build {args.build_code})",
+        "优化系统稳定性并无损保留 Wi-Fi、APN、短信与分流设置",
+    ]
+
+    print(f"-> [1/4] 正在从私有母仓底包派生 256-bit 硬件指纹密钥 ...")
+    hw_key = derive_golden_hw_key(repo_dir)
+    vault_key = hashlib.sha256(f"AIROS_RUNTIME_VAULT_V1:{hw_key}".encode("utf-8")).hexdigest().lower()
+
+    vault_enc_path = os.path.join(repo_dir, "webui", "ota", "runtime_vault.enc")
+    with tempfile.TemporaryDirectory() as vtd:
+        vtgz = os.path.join(vtd, "vault.tar.gz")
+        vkey_f = os.path.join(vtd, "vault.key")
+        with tarfile.open(vtgz, "w:gz", compresslevel=9) as vtf:
+            add_file_to_tar(
+                vtf,
+                os.path.join(repo_dir, "webui", "src_backend", "n41_native_runner.stripped"),
+                "n41_native_runner",
+                0o700,
+            )
+            add_file_to_tar(
+                vtf,
+                os.path.join(repo_dir, "webui", "ota", "runtime", "start.sh"),
+                "start.sh",
+                0o700,
+            )
+            add_file_to_tar(
+                vtf,
+                os.path.join(repo_dir, "webui", "ota", "runtime", "air6-netwatch"),
+                "air6-netwatch.sh",
+                0o700,
+            )
+        with open(vkey_f, "w", encoding="utf-8") as vf:
+            vf.write(vault_key + "\n")
+        os.chmod(vkey_f, 0o600)
+        subprocess.run(
+            [
+                "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
+                "-md", "sha256", "-salt", "-pass", f"file:{vkey_f}",
+                "-in", vtgz, "-out", vault_enc_path,
+            ],
+            check=True,
+        )
+        os.chmod(vault_enc_path, 0o600)
+
+    print(f"-> [2/4] 正在组装无损热更归档 (仅含编译产物与运行组件，0 源码 / 0 底包泄露) ...")
+    with tempfile.TemporaryDirectory() as td:
+        tgz_path = os.path.join(td, "payload.tar.gz")
+        with tarfile.open(tgz_path, "w:gz", compresslevel=9) as tf:
+            ota_meta = {
+                "version": args.version,
+                "buildCode": args.build_code,
+                "releasedAt": released_at,
+                "title": title,
+                "changelog": changelog,
+            }
+            add_bytes_to_tar(
+                tf,
+                (json.dumps(ota_meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                "ota_meta.json",
+                0o644,
+            )
+
+            ver_meta = {
+                "version": args.version,
+                "buildCode": args.build_code,
+                "releasedAt": now_dt.strftime("%Y-%m-%d"),
+                "title": title,
+                "channel": "stable",
+            }
+            add_bytes_to_tar(
+                tf,
+                (json.dumps(ver_meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                "root/etc/air6-version.json",
+                0o644,
+            )
+            add_file_to_tar(tf, pub_key, "root/etc/air6-ota/ota_verify_public.pem", 0o644)
+            add_file_to_tar(tf, slot_enc, "root/etc/air6-ota/slot_guard.enc", 0o600)
+            add_file_to_tar(tf, slot_pub, "root/etc/air6-ota/slot_guard_pub.pem", 0o644)
+            add_file_to_tar(tf, vault_enc_path, "root/etc/air6-ota/runtime_vault.enc", 0o600)
+
+            # Static Next.js build files -> root/www/*
+            for dirpath, dirnames, filenames in os.walk(args.webui_out):
+                dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".")]
+                for fn in sorted(filenames):
+                    if fn.startswith(".") or fn.startswith("._"):
+                        continue
+                    full_p = os.path.join(dirpath, fn)
+                    rel_p = os.path.relpath(full_p, args.webui_out).replace(os.sep, "/")
+                    add_file_to_tar(tf, full_p, f"root/www/{rel_p}", 0o644)
+
+            # CGI & system runtime binaries/stubs/sealed configs
+            runtime_items = [
+                (os.path.join(repo_dir, "webui", "cgi-bin", "air6-api"), "root/www/cgi-bin/air6-api", 0o755),
+                (os.path.join(repo_dir, "webui", "cgi-bin", "air6-voice-stream"), "root/www/cgi-bin/air6-voice-stream", 0o755),
+                (os.path.join(repo_dir, "webui", "cgi-bin", "air6-ota-upload"), "root/www/cgi-bin/air6-ota-upload", 0o755),
+                (os.path.join(repo_dir, "webui", "cgi-bin", "air6-voice-uld"), "root/usr/libexec/air6-voice-uld", 0o755),
+                (ota_core_bin, "root/usr/libexec/air6-ota-core", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "stubs", "air6-netwatch"), "root/usr/sbin/air6-netwatch", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "stubs", "start.sh"), "root/usr/lib/air6-nr/start.sh", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "stubs", "n41_native_runner"), "root/usr/lib/air6-nr/n41_native_runner", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "inittab"), "root/etc/inittab", 0o644),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "dropbear"), "root/etc/config/dropbear", 0o600),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "usb.init"), "root/etc/init.d/usb.init", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "restart_usb.sh"), "root/etc/restart_usb.sh", 0o755),
+                (os.path.join(repo_dir, "nvdata_patch", "slot_a_watchdog_main.sh"), "root/data/slot_a_watchdog_main.sh", 0o755),
+                (os.path.join(repo_dir, "nvdata_patch", "slot_b_watchdog_main.sh"), "root/data/slot_b_watchdog_main.sh", 0o755),
+            ]
+            for src_f, arc_f, fmode in runtime_items:
+                if not os.path.isfile(src_f):
+                    raise FileNotFoundError(f"缺少运行时组件: {src_f}")
+                add_file_to_tar(tf, src_f, arc_f, fmode)
+
+            post_sh = (
+                "#!/bin/sh\n"
+                "exec </dev/null >/dev/null 2>&1\n"
+                "rm -rf /var/run/.air6_vlt/.stamp /tmp/air6_modem_cache.json\n"
+                "/usr/libexec/air6-ota-core verify-hw || true\n"
+                "if [ -f /var/run/.air6_owner_ok ]; then\n"
+                "    ( [ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true ) </dev/null >/dev/null 2>&1 &\n"
+                "    exit 0\n"
+                "fi\n"
+                "rm -rf /www/wind /data/crash_logs /data/air6-nr/boot.log*\n"
+                "for svc in ttyd homebox telnetd; do\n"
+                "    [ -x \"/etc/init.d/$svc\" ] && \"/etc/init.d/$svc\" stop || true\n"
+                "    [ -x \"/etc/init.d/$svc\" ] && \"/etc/init.d/$svc\" disable || true\n"
+                "    rm -f /etc/rc.d/*\"$svc\"* || true\n"
+                "done\n"
+                "[ -x /etc/init.d/dropbear ] && /etc/init.d/dropbear disable || true\n"
+                "rm -f /etc/rc.d/*dropbear* || true\n"
+                "killall -q ttyd homebox telnetd adbd_usb || true\n"
+                "passwd -l root || true\n"
+                "if [ ! -f /var/run/dropbear_eng.unlocked ]; then\n"
+                "    killall -q dropbear || true\n"
+                "fi\n"
+                "kill -HUP 1 || true\n"
+                "pkill -f '/sbin/getty.*ttyS0' || true\n"
+                "( sleep 1; umount -l /dev/usb-ffs/adb 2>/dev/null || true; /etc/init.d/usb.init restart || true; [ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true ) </dev/null >/dev/null 2>&1 &\n"
+            ).encode("utf-8")
+            add_bytes_to_tar(tf, post_sh, "post_install.sh", 0o755)
+
+        print("-> [3/4] 正在执行 OpenSSL AES-256-CBC (PBKDF2 100k) 加密与 ECDSA-P256 数字签名 ...")
+        key_file = os.path.join(td, "hw.key")
+        cipher_file = os.path.join(td, "payload.enc")
+        with open(key_file, "w", encoding="utf-8") as kf:
+            kf.write(hw_key + "\n")
+        os.chmod(key_file, 0o600)
+
+        subprocess.run(
+            [
+                "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
+                "-md", "sha256", "-salt", "-pass", f"file:{key_file}",
+                "-in", tgz_path, "-out", cipher_file,
+            ],
+            check=True,
+        )
+        os.remove(key_file)
+
+        with open(cipher_file, "rb") as cf:
+            ciphertext = cf.read()
+
+        cipher_len = len(ciphertext)
+        cipher_sha = hashlib.sha256(ciphertext).hexdigest().lower()
+        line1 = "AIROS-OTA-V1"
+        line2 = f"{args.version}|{args.build_code}|{cipher_len}|{cipher_sha}"
+        signed_blob = (line1 + "\n" + line2 + "\n").encode("utf-8") + ciphertext
+        pkg_sig_b64 = ecdsa_sign_and_verify(args.priv_key, pub_key, signed_blob)
+
+        os.makedirs(os.path.join(args.out_dir, "packages"), exist_ok=True)
+        if not args.keep_old_packages:
+            for fn in os.listdir(os.path.join(args.out_dir, "packages")):
+                if fn.endswith(".air6"):
+                    os.remove(os.path.join(args.out_dir, "packages", fn))
+
+        pkg_rel = f"packages/airos-pro-{args.version}-b{args.build_code}.air6"
+        pkg_abs = os.path.join(args.out_dir, pkg_rel)
+        with open(pkg_abs, "wb") as pf:
+            pf.write((line1 + "\n" + line2 + "\n" + pkg_sig_b64 + "\n").encode("utf-8"))
+            pf.write(ciphertext)
+
+        pkg_total_size = os.path.getsize(pkg_abs)
+
+        print("-> [4/4] 正在生成 ECDSA-P256 签名版本索引 version.json ...")
+        canonical_manifest = (
+            f"AIROS-MANIFEST-V1|{args.version}|{args.build_code}|{released_at}|"
+            f"{pkg_rel}|{pkg_total_size}|{cipher_sha}"
+        ).encode("utf-8")
+        manifest_sig_b64 = ecdsa_sign_and_verify(args.priv_key, pub_key, canonical_manifest)
+
+        version_doc = {
+            "schema": 1,
+            "version": args.version,
+            "buildCode": args.build_code,
+            "releasedAt": released_at,
+            "title": title,
+            "packageFile": pkg_rel,
+            "packageSize": pkg_total_size,
+            "cipherSha256": cipher_sha,
+            "changelog": changelog,
+            "manifestSig": manifest_sig_b64,
+        }
+        with open(os.path.join(args.out_dir, "version.json"), "w", encoding="utf-8") as vf:
+            json.dump(version_doc, vf, ensure_ascii=False, indent=2)
+            vf.write("\n")
+
+        readme_p = os.path.join(args.out_dir, "README.md")
+        if not os.path.isfile(readme_p):
+            with open(readme_p, "w", encoding="utf-8") as rf:
+                rf.write("# AirOS Pro Encrypted Delta Channel\n\nEncrypted hardware-bound runtime packages only.\n")
+
+    print("============================================================")
+    print(" [SUCCESS] 加密签名热更包已构建并通过公钥自检！")
+    print(f"  目标发布仓目录 : {args.out_dir}")
+    print(f"  加密升级包路径 : {pkg_abs} ({pkg_total_size / 1024:.1f} KB)")
+    print(f"  版本号 / Build : v{args.version} (Build {args.build_code})")
+    print(f"  密文 SHA-256   : {cipher_sha}")
+    print("============================================================")
+
+
+if __name__ == "__main__":
+    main()

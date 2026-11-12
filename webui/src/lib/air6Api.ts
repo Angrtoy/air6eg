@@ -1,0 +1,916 @@
+export interface Air6Carrier {
+  role: string;
+  roleLabel: string;
+  band: string;
+  bandNum: number;
+  freqDesc: string;
+  bwMhz: number;
+  arfcn: number;
+  pci: number;
+  mimo: string;
+  rsrp: number;
+  sinr: number;
+  status: string;
+  active: boolean;
+}
+
+export interface Air6Modem {
+  operator: string;
+  operatorShort: string;
+  mccmnc: string;
+  badge: string;
+  signalBars: number;
+  simReady: boolean;
+  simStatus: string;
+  radioOn: boolean;
+  ratCode: number;
+  ratCur: string;
+  registered: boolean;
+  roaming: boolean;
+  regStateText: string;
+  imsOn: boolean;
+  imsReg: boolean;
+  imei: string;
+  iccid: string;
+  imsi: string;
+  apn: string;
+  pdpType: string;
+  sbpId: number;
+  drdiSet: number;
+  nl06Ok: boolean;
+  nlcaOk: boolean;
+  rsrp: number;
+  sinr: number;
+  rsrq: number;
+  band: string;
+  bandNum: number;
+  bwMhz: number;
+  arfcn: number;
+  pci: number;
+  tacHex: string;
+  tacDec: number;
+  cellHex: string;
+  gnbId: number;
+  caCount: number;
+  caTotalBwMhz: number;
+  carriers: Air6Carrier[];
+  nrBandsLocked: string[];
+  epbsehRaw: string;
+  cellLocked: boolean;
+  cellLockArfcn: string;
+  cellLockPci: string;
+  wanIface: string;
+  wanIpv4: string;
+  wanIpv6: string;
+  wanMtu: number;
+  dlMbps: number;
+  ulMbps: number;
+  peakDlMbps: number;
+  peakUlMbps: number;
+  rxGb: number;
+  txGb: number;
+  totalGb: number;
+}
+
+export interface Air6WifiBand {
+  device: string;
+  iface: string;
+  enabled: boolean;
+  ssid: string;
+  key: string;
+  encryption: string;
+  channel: string;
+  htmode: string;
+  txpower: number;
+  phyMbps: number;
+  assocCount: number;
+}
+
+export interface Air6Wifi {
+  mloEnabled: boolean;
+  mloSsid: string;
+  efuseMounted: boolean;
+  maxPhyMbps: number;
+  driver: {
+    emlTransTo: string;
+    t2lmNego: string;
+    rekeyMeth: string;
+    airtimeFairness: string;
+  };
+  bands: {
+    b5g: Air6WifiBand;
+    b24g: Air6WifiBand;
+    b6g: Air6WifiBand;
+  };
+}
+
+export interface Air6Client {
+  id: string;
+  kind: "iphone" | "ipad" | "macbook" | "nas";
+  name: string;
+  ip: string;
+  mac: string;
+  isWireless: boolean;
+  iface: string;
+  badge: string;
+  badgeColor: string;
+  phyTxMbps: number;
+  phyRxMbps: number;
+  rssi: string;
+  isStatic: boolean;
+  leaseMin: number;
+}
+
+export interface Air6MihomoCandidate {
+  name: string;
+  delay: number;
+}
+
+export interface Air6MihomoGroup {
+  name: string;
+  type: string;
+  now: string;
+  candidates: Air6MihomoCandidate[];
+}
+
+export interface Air6Mihomo {
+  enabled: boolean;
+  running: boolean;
+  starting: boolean;
+  mode: "rule" | "global" | "direct" | string;
+  cnPort: number;
+  secret: string;
+  subName: string;
+  subUrl: string;
+  nodeCount: number;
+  subUpdatedAt: string;
+  subUsedGb: number;
+  subTotalGb: number;
+  subExpireStr: string;
+  groups: Air6MihomoGroup[];
+}
+
+export interface Air6StaticLease {
+  id: string;
+  name: string;
+  mac: string;
+  ip: string;
+}
+
+export interface Air6Lan {
+  ipaddr: string;
+  netmask: string;
+  dhcpIgnore: boolean;
+  dhcpStart: number;
+  dhcpLimit: number;
+  dhcpLeasetime: string;
+  ipv6Ra: boolean;
+  dns1: string;
+  dns2: string;
+  staticLeases: Air6StaticLease[];
+}
+
+export interface Air6PortForward {
+  id: string;
+  name: string;
+  proto: string;
+  srcDport: string;
+  destIp: string;
+  destPort: string;
+  enabled: boolean;
+}
+
+export interface Air6Firewall {
+  synFlood: boolean;
+  dropInvalid: boolean;
+  wanPing: boolean;
+  flowOffloading: boolean;
+  dmzIp: string;
+  portForwards: Air6PortForward[];
+}
+
+export interface Air6System {
+  distro: string;
+  kernel: string;
+  soc: string;
+  activeSlot: string;
+  uptimeStr: string;
+  loadAvg: string;
+  cpuPct: number;
+  ramUsedMb: number;
+  ramTotalMb: number;
+  ramPct: number;
+  overlayFreeText: string;
+  watchdogRunning: boolean;
+  engMaintOpen?: boolean;
+  ownerMode?: boolean;
+  unreadSms: number;
+  temps: {
+    socC: number;
+    cpuC: number;
+    modemC: number;
+    paC: number;
+    wifiC: number;
+  };
+}
+
+export interface Air6SpeedPoint {
+  time: string;
+  dl: number;
+  ul: number;
+}
+
+export interface Air6TelephonySummary {
+  activeCallCount: number;
+  hasIncoming: boolean;
+  primaryStateLabel: string;
+}
+
+export interface Air6ActiveCall {
+  id: number;
+  direction: "MO" | "MT" | string;
+  stateCode: number;
+  stateLabel: string;
+  number: string;
+  multiparty: boolean;
+}
+
+export interface Air6CallHistoryItem {
+  id: string;
+  phone: string;
+  direction: "MO" | "MT" | string;
+  status: "dialed" | "answered" | "missed" | "failed" | string;
+  note: string;
+  timestamp: number;
+  timeStr: string;
+}
+
+export interface Air6TelephonyStatus {
+  imsEnabled: boolean;
+  imsModeText: string;
+  imsRegistered: boolean;
+  imsStatusText: string;
+  activeCallCount: number;
+  hasIncoming: boolean;
+  callResultCode: number;
+  callStatusRaw: string;
+  activeCalls: Air6ActiveCall[];
+  speechDaemonRunning: boolean;
+  speechOn: boolean;
+  ulMuted: boolean;
+  dlMuted: boolean;
+  volumeLevel: number;
+  imsApn: string;
+  lastDtmf: string;
+  lastDetect: string;
+  history: Air6CallHistoryItem[];
+}
+
+export interface Air6Telemetry {
+  ok: boolean;
+  isLive: boolean;
+  modem: Air6Modem;
+  wifi: Air6Wifi;
+  clients: Air6Client[];
+  clientCounts: {
+    total: number;
+    wireless: number;
+    wired: number;
+  };
+  mihomo: Air6Mihomo;
+  lan: Air6Lan;
+  firewall: Air6Firewall;
+  system: Air6System;
+  telephonySummary: Air6TelephonySummary;
+  throughputHistory: Air6SpeedPoint[];
+}
+
+export interface Air6SmsMessage {
+  id: number;
+  type: "received" | "sent" | string;
+  phone: string;
+  timestamp: number;
+  timeStr: string;
+  read: boolean;
+  text: string;
+}
+
+export interface Air6AntennaBranch {
+  id: string;
+  label: string;
+  rsrp: number;
+  sinr: number;
+  rssi: number;
+}
+
+export interface Air6ScannedCell {
+  key: string;
+  act: number;
+  rat: string;
+  band: string;
+  bandNum: number;
+  freqMhz: number;
+  bwMhz: number;
+  layerTag: string;
+  carrierOwner: string;
+  is100M: boolean;
+  arfcn: number;
+  pci: number;
+  cellHex: string;
+  gnbId: number;
+  tacHex: string;
+  tacDec: number;
+  plmn: string;
+  rsrp: number;
+  rsrq: number;
+  sinr: number;
+  cqi?: number;
+  ta?: number;
+  role: string;
+  isServing: boolean;
+  isScc: boolean;
+  isLocked: boolean;
+  source: "live" | "probed" | "cached" | "history" | string;
+  caHint: string;
+  coSiteCaReady: boolean;
+  measuredMbps?: number;
+  qualityScore: number;
+  seenAt: number;
+}
+
+export interface Air6CaSegment {
+  band: string;
+  detail: string;
+  bwMhz: number;
+  tone: "indigo" | "emerald" | "amber" | "sky" | string;
+}
+
+export interface Air6CarrierCaCombo {
+  id: string;
+  title: string;
+  subtitle: string;
+  ccLabel: string;
+  totalBwMhz: number;
+  peakGbps: string;
+  preferredArfcn: number;
+  requiredBands: string[];
+  bandsReady: boolean;
+  recommended: boolean;
+  segments: Air6CaSegment[];
+  desc: string;
+}
+
+export interface Air6CarrierCaProfile {
+  id: "CMCC" | "CU" | "CT" | string;
+  name: string;
+  shortName: string;
+  badge: string;
+  isCurrentSim: boolean;
+  combos: Air6CarrierCaCombo[];
+}
+
+export interface Air6ScanDiagnosis {
+  level: "good" | "info" | "warn" | string;
+  title: string;
+  detail: string;
+  suggestedAction: string;
+}
+
+export interface Air6CellScanResult {
+  scannedAt: string;
+  scanMode: "fast" | "deep" | string;
+  probedArfcn?: number;
+  simCarrierKey: string;
+  totalCount: number;
+  intraCount: number;
+  interCount: number;
+  lockActive: boolean;
+  lockArfcn: number;
+  lockPci: number;
+  lockFreqOnly: boolean;
+  diagnosis: Air6ScanDiagnosis;
+  antennas: Air6AntennaBranch[];
+  antennaSpreadDb: number;
+  cells: Air6ScannedCell[];
+  carrierMatrix: Air6CarrierCaProfile[];
+}
+
+function asArray<T>(val: unknown): T[] {
+  if (Array.isArray(val)) return val as T[];
+  return [];
+}
+
+function getApiEndpoint(): string {
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return "http://192.168.1.100/cgi-bin/air6-api";
+    }
+  }
+  return "/cgi-bin/air6-api";
+}
+
+export function getVoiceStreamEndpoint(dir: "dl" | "ul" | "stop"): string {
+  let prefix = "";
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      prefix = "http://192.168.1.100";
+    }
+  }
+  const suffix = dir === "dl" ? `&_t=${Date.now()}` : "";
+  return `${prefix}/cgi-bin/air6-voice-stream?dir=${dir}${suffix}`;
+}
+
+export const INITIAL_TELEPHONY_STATUS: Air6TelephonyStatus = {
+  imsEnabled: true,
+  imsModeText: "同步中...",
+  imsRegistered: false,
+  imsStatusText: "正在同步 IMS 状态...",
+  activeCallCount: 0,
+  hasIncoming: false,
+  callResultCode: 0,
+  callStatusRaw: "result:0,count:0",
+  activeCalls: [],
+  speechDaemonRunning: true,
+  speechOn: false,
+  ulMuted: false,
+  dlMuted: false,
+  volumeLevel: 5,
+  imsApn: "ims",
+  lastDtmf: "",
+  lastDetect: "",
+  history: [],
+};
+
+export const INITIAL_TELEMETRY: Air6Telemetry = {
+  ok: true,
+  isLive: false,
+  modem: {
+    operator: "正在同步基带状态...",
+    operatorShort: "同步中",
+    mccmnc: "",
+    badge: "同步中",
+    signalBars: 0,
+    simReady: false,
+    simStatus: "正在检测...",
+    radioOn: true,
+    ratCode: 21,
+    ratCur: "3/4/5G",
+    registered: false,
+    roaming: false,
+    regStateText: "正在读取基带注册状态...",
+    imsOn: true,
+    imsReg: false,
+    imei: "",
+    iccid: "",
+    imsi: "",
+    apn: "",
+    pdpType: "IPV4V6",
+    sbpId: 0,
+    drdiSet: 8,
+    nl06Ok: true,
+    nlcaOk: true,
+    rsrp: 0,
+    sinr: 0.0,
+    rsrq: 0.0,
+    band: "--",
+    bandNum: 0,
+    bwMhz: 0,
+    arfcn: 0,
+    pci: 0,
+    tacHex: "--",
+    tacDec: 0,
+    cellHex: "--",
+    gnbId: 0,
+    caCount: 0,
+    caTotalBwMhz: 0,
+    carriers: [],
+    nrBandsLocked: ["N3", "N28", "N41", "N77", "N78", "N79"],
+    epbsehRaw: '"00000002","00000080","0000008100000300","080000040000010000007000"',
+    cellLocked: false,
+    cellLockArfcn: "",
+    cellLockPci: "",
+    wanIface: "ccmni2",
+    wanIpv4: "",
+    wanIpv6: "",
+    wanMtu: 1500,
+    dlMbps: 0.0,
+    ulMbps: 0.0,
+    peakDlMbps: 0.0,
+    peakUlMbps: 0.0,
+    rxGb: 0.0,
+    txGb: 0.0,
+    totalGb: 0.0,
+  },
+  wifi: {
+    mloEnabled: true,
+    mloSsid: "AP_MTK_MLO",
+    efuseMounted: true,
+    maxPhyMbps: 2882,
+    driver: {
+      emlTransTo: "8",
+      t2lmNego: "0",
+      rekeyMeth: "DISABLE",
+      airtimeFairness: "0",
+    },
+    bands: {
+      b5g: {
+        device: "MT7990_1_2",
+        iface: "rai0",
+        enabled: true,
+        ssid: "AP_MTK_MLO",
+        key: "",
+        encryption: "sae-mixed",
+        channel: "auto",
+        htmode: "EHT160",
+        txpower: 100,
+        phyMbps: 2882,
+        assocCount: 0,
+      },
+      b24g: {
+        device: "MT7990_1_1",
+        iface: "ra0",
+        enabled: true,
+        ssid: "AP_MTK_2.4G",
+        key: "",
+        encryption: "sae-mixed",
+        channel: "auto",
+        htmode: "EHT40",
+        txpower: 100,
+        phyMbps: 688,
+        assocCount: 0,
+      },
+      b6g: {
+        device: "MT7990_1_3",
+        iface: "rax0",
+        enabled: false,
+        ssid: "AP_MTK_MT7990_6G",
+        key: "",
+        encryption: "sae",
+        channel: "auto",
+        htmode: "EHT160",
+        txpower: 100,
+        phyMbps: 2882,
+        assocCount: 0,
+      },
+    },
+  },
+  clients: [],
+  clientCounts: {
+    total: 0,
+    wireless: 0,
+    wired: 0,
+  },
+  mihomo: {
+    enabled: true,
+    running: true,
+    starting: false,
+    mode: "rule",
+    cnPort: 9090,
+    secret: "admin",
+    subName: "JMS_Sub",
+    subUrl: "",
+    nodeCount: 0,
+    subUpdatedAt: "--",
+    subUsedGb: 0,
+    subTotalGb: 0,
+    subExpireStr: "",
+    groups: [],
+  },
+  lan: {
+    ipaddr: "192.168.1.100",
+    netmask: "255.255.255.0",
+    dhcpIgnore: false,
+    dhcpStart: 100,
+    dhcpLimit: 150,
+    dhcpLeasetime: "12h",
+    ipv6Ra: true,
+    dns1: "",
+    dns2: "",
+    staticLeases: [],
+  },
+  firewall: {
+    synFlood: true,
+    dropInvalid: false,
+    wanPing: false,
+    flowOffloading: false,
+    dmzIp: "",
+    portForwards: [],
+  },
+  system: {
+    distro: "SoftBank AirOS Pro 2.4",
+    kernel: "Linux 5.15",
+    soc: "MediaTek T830 (MT6990 四核 A55)",
+    activeSlot: "Slot B",
+    uptimeStr: "同步中",
+    loadAvg: "0.10 / 0.10 / 0.10",
+    cpuPct: 6.5,
+    ramUsedMb: 620,
+    ramTotalMb: 1702,
+    ramPct: 36.4,
+    overlayFreeText: "2.28 / 2.59 GB",
+    watchdogRunning: true,
+    engMaintOpen: false,
+    ownerMode: false,
+    unreadSms: 0,
+    temps: {
+      socC: 47.0,
+      cpuC: 46.5,
+      modemC: 43.5,
+      paC: 38.0,
+      wifiC: 47.5,
+    },
+  },
+  telephonySummary: {
+    activeCallCount: 0,
+    hasIncoming: false,
+    primaryStateLabel: "空闲待机",
+  },
+  throughputHistory: [],
+};
+
+export async function fetchAir6Telemetry(forceModem = false): Promise<Air6Telemetry> {
+  const base = getApiEndpoint();
+  const qs = forceModem ? "?action=telemetry&force=1" : "?action=telemetry";
+  const res = await fetch(`${base}${qs}`, {
+    method: "GET",
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const raw = await res.json();
+  if (!raw || !raw.ok) {
+    throw new Error(raw?.error || "Telemetry error");
+  }
+
+  const modem: Air6Modem = {
+    ...INITIAL_TELEMETRY.modem,
+    ...(raw.modem || {}),
+    carriers: asArray<Air6Carrier>(raw.modem?.carriers),
+    nrBandsLocked: asArray<string>(raw.modem?.nrBandsLocked),
+  };
+
+  const groupsRaw = asArray<Air6MihomoGroup>(raw.mihomo?.groups).map((g) => ({
+    ...g,
+    candidates: asArray<Air6MihomoCandidate>(g.candidates),
+  }));
+
+  return {
+    ok: true,
+    isLive: true,
+    modem,
+    wifi: {
+      ...INITIAL_TELEMETRY.wifi,
+      ...(raw.wifi || {}),
+      driver: {
+        ...INITIAL_TELEMETRY.wifi.driver,
+        ...(raw.wifi?.driver || {}),
+      },
+      bands: {
+        b5g: { ...INITIAL_TELEMETRY.wifi.bands.b5g, ...(raw.wifi?.bands?.b5g || {}) },
+        b24g: { ...INITIAL_TELEMETRY.wifi.bands.b24g, ...(raw.wifi?.bands?.b24g || {}) },
+        b6g: { ...INITIAL_TELEMETRY.wifi.bands.b6g, ...(raw.wifi?.bands?.b6g || {}) },
+      },
+    },
+    clients: asArray<Air6Client>(raw.clients),
+    clientCounts: raw.clientCounts || {
+      total: asArray(raw.clients).length,
+      wireless: 0,
+      wired: 0,
+    },
+    mihomo: {
+      ...INITIAL_TELEMETRY.mihomo,
+      ...(raw.mihomo || {}),
+      groups: groupsRaw,
+    },
+    lan: {
+      ...INITIAL_TELEMETRY.lan,
+      ...(raw.lan || {}),
+      staticLeases: asArray<Air6StaticLease>(raw.lan?.staticLeases),
+    },
+    firewall: {
+      ...INITIAL_TELEMETRY.firewall,
+      ...(raw.firewall || {}),
+      portForwards: asArray<Air6PortForward>(raw.firewall?.portForwards),
+    },
+    system: {
+      ...INITIAL_TELEMETRY.system,
+      ...(raw.system || {}),
+      temps: {
+        ...INITIAL_TELEMETRY.system.temps,
+        ...(raw.system?.temps || {}),
+      },
+    },
+    telephonySummary: {
+      ...INITIAL_TELEMETRY.telephonySummary,
+      ...(raw.telephonySummary || {}),
+    },
+    throughputHistory: asArray<Air6SpeedPoint>(raw.throughputHistory),
+  };
+}
+
+export async function fetchAir6TelephonyStatus(): Promise<Air6TelephonyStatus> {
+  const base = getApiEndpoint();
+  const res = await fetch(`${base}?action=telephony_status`, {
+    method: "GET",
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const raw = await res.json();
+  const t = raw?.telephony || {};
+  return {
+    ...INITIAL_TELEPHONY_STATUS,
+    ...t,
+    activeCalls: asArray<Air6ActiveCall>(t.activeCalls),
+    history: asArray<Air6CallHistoryItem>(t.history),
+  };
+}
+
+export async function fetchAir6SmsList(): Promise<Air6SmsMessage[]> {
+  const base = getApiEndpoint();
+  const res = await fetch(`${base}?action=sms_list`, {
+    method: "GET",
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const raw = await res.json();
+  return asArray<Air6SmsMessage>(raw?.messages);
+}
+
+export function normalizeCellScanResult(rawScan: unknown): Air6CellScanResult {
+  const s = (rawScan && typeof rawScan === "object" ? rawScan : {}) as Record<
+    string,
+    unknown
+  >;
+  const rawMatrix = asArray<Record<string, unknown>>(s.carrierMatrix);
+  const carrierMatrix: Air6CarrierCaProfile[] = rawMatrix.map((prof) => ({
+    id: String(prof.id || "CMCC"),
+    name: String(prof.name || "中国移动"),
+    shortName: String(prof.shortName || "中国移动"),
+    badge: String(prof.badge || ""),
+    isCurrentSim: Boolean(prof.isCurrentSim),
+    combos: asArray<Record<string, unknown>>(prof.combos).map((cb) => ({
+      id: String(cb.id || ""),
+      title: String(cb.title || ""),
+      subtitle: String(cb.subtitle || ""),
+      ccLabel: String(cb.ccLabel || "2CC"),
+      totalBwMhz: Number(cb.totalBwMhz) || 100,
+      peakGbps: String(cb.peakGbps || "2.00 Gbps"),
+      preferredArfcn: Number(cb.preferredArfcn) || 0,
+      requiredBands: asArray<string>(cb.requiredBands),
+      bandsReady: Boolean(cb.bandsReady),
+      recommended: Boolean(cb.recommended),
+      segments: asArray<Air6CaSegment>(cb.segments),
+      desc: String(cb.desc || ""),
+    })),
+  }));
+
+  const diagObj = (
+    s.diagnosis && typeof s.diagnosis === "object" ? s.diagnosis : {}
+  ) as Record<string, unknown>;
+
+  return {
+    scannedAt: String(s.scannedAt || "--:--:--"),
+    scanMode: String(s.scanMode || "fast"),
+    probedArfcn: s.probedArfcn ? Number(s.probedArfcn) : undefined,
+    simCarrierKey: String(s.simCarrierKey || "UNKNOWN"),
+    totalCount: Number(s.totalCount) || 0,
+    intraCount: Number(s.intraCount) || 0,
+    interCount: Number(s.interCount) || 0,
+    lockActive: Boolean(s.lockActive),
+    lockArfcn: Number(s.lockArfcn) || 0,
+    lockPci: Number(s.lockPci) || 0,
+    lockFreqOnly: Boolean(s.lockFreqOnly),
+    diagnosis: {
+      level: String(diagObj.level || "good"),
+      title: String(diagObj.title || "正在读取周边基站与频谱状态..."),
+      detail: String(diagObj.detail || ""),
+      suggestedAction: String(diagObj.suggestedAction || "none"),
+    },
+    antennas: asArray<Air6AntennaBranch>(s.antennas),
+    antennaSpreadDb: Number(s.antennaSpreadDb) || 0,
+    cells: asArray<Air6ScannedCell>(s.cells),
+    carrierMatrix,
+  };
+}
+
+export async function fetchAir6CellScan(
+  mode: "fast" | "deep" = "fast"
+): Promise<Air6CellScanResult> {
+  const base = getApiEndpoint();
+  const res = await fetch(`${base}?action=cell_scan&mode=${mode}`, {
+    method: "GET",
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const raw = await res.json();
+  if (!raw || !raw.ok) {
+    throw new Error(raw?.error || "基站扫描请求失败");
+  }
+  return normalizeCellScanResult(raw.scan);
+}
+
+export async function postAir6Api<T = Record<string, unknown>>(
+  payload: Record<string, unknown>
+): Promise<{ ok: boolean; message?: string; error?: string } & T> {
+  const base = getApiEndpoint();
+  const res = await fetch(base, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || `操作失败 (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export interface Air6OtaVersionInfo {
+  version: string;
+  buildCode: number;
+  releasedAt: string;
+  title: string;
+  channel: string;
+}
+
+export interface Air6OtaCheckInfo {
+  checkedAt: string;
+  reachable: boolean;
+  signatureVerified?: boolean;
+  hasUpdate: boolean;
+  latestVersion?: string;
+  latestBuildCode?: number;
+  releasedAt?: string;
+  title?: string;
+  packageSize?: number;
+  cipherSha256?: string;
+  changelog?: string[];
+  notice?: string;
+}
+
+export interface Air6OtaStatus {
+  ok: boolean;
+  message?: string;
+  current: Air6OtaVersionInfo;
+  channel: {
+    name: string;
+    hasCustomFeed?: boolean;
+    hasAuthToken?: boolean;
+  };
+  lastCheck?: Air6OtaCheckInfo | null;
+  lastUpgrade?: {
+    version: string;
+    buildCode: number;
+    upgradedAt: string;
+    title: string;
+  } | null;
+}
+
+function getOtaUploadEndpoint(): string {
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return "http://192.168.1.100/cgi-bin/air6-ota-upload";
+    }
+  }
+  return "/cgi-bin/air6-ota-upload";
+}
+
+export async function fetchAir6OtaStatus(): Promise<Air6OtaStatus> {
+  const base = getApiEndpoint();
+  const res = await fetch(`${base}?action=ota_status&_t=${Date.now()}`, {
+    method: "GET",
+    cache: "no-store",
+  });
+  const raw = await res.json();
+  if (!res.ok || !raw?.ok) {
+    throw new Error(raw?.error || `获取版本状态失败 (HTTP ${res.status})`);
+  }
+  return raw as Air6OtaStatus;
+}
+
+export async function uploadAir6OtaPackage(file: File): Promise<Air6OtaStatus> {
+  const res = await fetch(getOtaUploadEndpoint(), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+    },
+    body: file,
+  });
+  const raw = await res.json();
+  if (!res.ok || !raw?.ok) {
+    throw new Error(raw?.error || `加密包验签或安装失败 (HTTP ${res.status})`);
+  }
+  return raw as Air6OtaStatus;
+}

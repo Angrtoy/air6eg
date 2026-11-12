@@ -1,0 +1,5730 @@
+#!/usr/bin/lua
+-- ============================================================================
+-- SoftBank Air6 5G CPE Pro — Native OpenWrt Closed-Source Console API
+-- Deployed at: /www/cgi-bin/air6-api
+-- ============================================================================
+
+local jsonc = require("luci.jsonc")
+local uci_mod = require("luci.model.uci")
+local sys = require("luci.sys")
+local nixio = require("nixio")
+
+if not nixio.fs.stat("/var/run/.air6_vlt/.hw_ok") then
+	local hrc = os.execute("/usr/libexec/air6-ota-core verify-hw >/dev/null 2>&1")
+	if hrc ~= 0 and hrc ~= true then
+		if os.getenv("REQUEST_METHOD") then
+			io.write("Status: 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"ok\":false,\"error\":\"系统环境校验未通过\"}\n")
+		end
+		os.exit(1)
+	end
+end
+local IS_OWNER_UNIT = (nixio.fs.stat("/var/run/.air6_owner_ok") ~= nil)
+
+local function send_json(status_code, tbl)
+	local status_text = (status_code == 200 and "200 OK")
+		or (status_code == 400 and "400 Bad Request")
+		or "500 Internal Server Error"
+	io.write("Status: " .. status_text .. "\r\n")
+	io.write("Content-Type: application/json; charset=utf-8\r\n")
+	io.write("Cache-Control: no-store, no-cache, must-revalidate\r\n")
+	io.write("Access-Control-Allow-Origin: *\r\n")
+	io.write("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+	io.write("Access-Control-Allow-Headers: Content-Type\r\n\r\n")
+	io.write(jsonc.stringify(tbl or {}) .. "\n")
+	io.flush()
+end
+
+local method = os.getenv("REQUEST_METHOD") or "GET"
+if method == "OPTIONS" then
+	send_json(200, { ok = true })
+	os.exit(0)
+end
+
+local function trim(s)
+	if not s then return "" end
+	return (tostring(s):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function read_file_str(path)
+	local f = io.open(path, "r")
+	if not f then return nil end
+	local c = f:read("*a")
+	f:close()
+	return c
+end
+
+local function write_file_str(path, content)
+	local f = io.open(path, "w")
+	if not f then return false end
+	f:write(content)
+	f:close()
+	return true
+end
+
+local function write_file_atomic(path, content)
+	local tmp = path .. ".tmp." .. tostring(nixio.getpid())
+	if write_file_str(tmp, content) then
+		os.rename(tmp, path)
+		return true
+	end
+	return false
+end
+
+local function parse_query(qs)
+	local res = {}
+	for pair in tostring(qs or ""):gmatch("[^&]+") do
+		local k, v = pair:match("^([^=]+)=?(.*)$")
+		if k then
+			v = v:gsub("+", " "):gsub("%%(%x%x)", function(h)
+				return string.char(tonumber(h, 16))
+			end)
+			res[k] = v
+		end
+	end
+	return res
+end
+
+local function read_body_json()
+	local len = tonumber(os.getenv("CONTENT_LENGTH") or "0") or 0
+	if len <= 0 or len > 262144 then
+		return {}
+	end
+	local raw = io.read(len)
+	if not raw or raw == "" then
+		return {}
+	end
+	return jsonc.parse(raw) or {}
+end
+
+local function sh_quote(s)
+	return "'" .. tostring(s or ""):gsub("'", "'\\''") .. "'"
+end
+
+local function exec_trim(cmd)
+	return trim(sys.exec(cmd .. " 2>/dev/null") or "")
+end
+
+local function clear_stuck_sms_prompt()
+	local s = nixio.socket("inet", "stream")
+	if not s then return end
+	s:setopt("socket", "rcvtimeo", 1)
+	s:setopt("socket", "sndtimeo", 1)
+	if s:connect("127.0.0.1", 17171) then
+		s:send("\27\r\nAT\r\n")
+		s:recv(256)
+	end
+	s:close()
+end
+
+local function at_cmd(cmd)
+	local out = (sys.exec("mipc_wan_cli --at_cmd " .. sh_quote(cmd) .. " 2>/dev/null") or ""):gsub("\r", "")
+	if out:match("AT response:%s*\n>%s*$") then
+		clear_stuck_sms_prompt()
+		out = (sys.exec("mipc_wan_cli --at_cmd " .. sh_quote(cmd) .. " 2>/dev/null") or ""):gsub("\r", "")
+	end
+	return out
+end
+
+-- ============================================================================
+-- Band / Frequency / BW Helpers (MediaTek T830 / MD800)
+-- ============================================================================
+local function parse_hex_u53(hex_str)
+	local s = trim(hex_str or ""):upper()
+	if s == "" or not s:match("^[0-9A-F]+$") then
+		return nil
+	end
+	local val = 0
+	for i = 1, #s do
+		local d = tonumber(s:sub(i, i), 16)
+		if not d then return nil end
+		val = val * 16 + d
+	end
+	return val
+end
+
+local BW_CODE_MAP = {
+	[0] = 5, [1] = 10, [2] = 15, [3] = 20, [4] = 25,
+	[5] = 30, [6] = 40, [7] = 50, [8] = 60, [9] = 80,
+	[10] = 80, [11] = 100, [12] = 100,
+}
+
+local function infer_nr_bw_mhz(band_num, arfcn, bw_code)
+	local b = tonumber(band_num) or 0
+	local a = tonumber(arfcn) or 0
+	local c = tonumber(bw_code) or -1
+	if c >= 0 and BW_CODE_MAP[c] then
+		-- Cross-check known fixed-bandwidth China MIIT carriers
+		if b == 41 and a >= 499200 and a <= 526999 and c >= 10 then return 100 end
+		if b == 41 and a >= 527000 and a <= 538000 then return 60 end
+		if b == 28 then return 30 end
+		return BW_CODE_MAP[c]
+	end
+	if b == 41 then
+		if a >= 499200 and a <= 526999 then return 100 end
+		if a >= 527000 and a <= 538000 then return 60 end
+		return 100
+	elseif b == 78 then
+		if a >= 620000 and a <= 640000 then return 100 end
+		return 80
+	elseif b == 79 or b == 77 then
+		return 100
+	elseif b == 28 then
+		return 30
+	elseif b == 1 then
+		return 40
+	elseif b == 3 or b == 5 then
+		return 20
+	elseif b == 8 then
+		return 10
+	end
+	return 100
+end
+
+local function nr_band_freq_label(band_num, arfcn)
+	local b = tonumber(band_num) or 0
+	local a = tonumber(arfcn) or 0
+	if b == 41 then
+		if a >= 499200 and a <= 538000 then
+			return string.format("n41 (%.1f MHz · 2.6GHz)", a * 0.005)
+		end
+		return "n41 (2600 MHz TDD)"
+	elseif b == 78 then
+		if a >= 620000 and a <= 653333 then
+			return string.format("n78 (%.1f MHz · 3.5GHz)", 3000 + (a - 600000) * 0.015)
+		end
+		return "n78 (3500 MHz C-Band)"
+	elseif b == 79 then
+		return "n79 (4900 MHz TDD)"
+	elseif b == 28 then
+		return "n28 (700 MHz 广覆盖)"
+	elseif b == 1 then
+		return "n1 (2100 MHz FDD)"
+	elseif b == 3 then
+		return "n3 (1800 MHz FDD)"
+	elseif b == 8 then
+		return "n8 (900 MHz FDD)"
+	elseif b == 77 then
+		return "n77 (3700 MHz TDD)"
+	end
+	return "n" .. tostring(b)
+end
+
+-- Hardware-supported NR SA bands on DRDI Set 8 (080000040000010000007000)
+local NR_BAND_DEFS = {
+	{ code = "N3", num = 3, word = 0, bit = 2 },
+	{ code = "N28", num = 28, word = 0, bit = 27 },
+	{ code = "N41", num = 41, word = 1, bit = 8 },
+	{ code = "N77", num = 77, word = 2, bit = 12 },
+	{ code = "N78", num = 78, word = 2, bit = 13 },
+	{ code = "N79", num = 79, word = 2, bit = 14 },
+}
+
+local function decode_nr_sa_epbseh(hex24)
+	local s = trim(hex24 or "")
+	if #s < 24 then
+		return { "N3", "N28", "N41", "N77", "N78", "N79" }
+	end
+	local w = {
+		tonumber(s:sub(1, 8), 16) or 0,
+		tonumber(s:sub(9, 16), 16) or 0,
+		tonumber(s:sub(17, 24), 16) or 0,
+	}
+	local out = {}
+	for _, def in ipairs(NR_BAND_DEFS) do
+		local val = w[def.word + 1] or 0
+		local mask = 2 ^ def.bit
+		if math.floor(val / mask) % 2 == 1 then
+			out[#out + 1] = def.code
+		end
+	end
+	return out
+end
+
+local function encode_nr_sa_epbseh(codes_tbl)
+	local set = {}
+	for _, c in ipairs(codes_tbl or {}) do
+		set[tostring(c):upper()] = true
+	end
+	local w = { 0, 0, 0 }
+	for _, def in ipairs(NR_BAND_DEFS) do
+		if set[def.code] then
+			w[def.word + 1] = w[def.word + 1] + (2 ^ def.bit)
+		end
+	end
+	if w[1] == 0 and w[2] == 0 and w[3] == 0 then
+		-- Prevent empty mask lock-out: fallback to n41 + n78 + n28 + n3 + n79
+		w = { 0x08000004, 0x00000100, 0x00006000 }
+	end
+	return string.format("%08x%08x%08x", w[1], w[2], w[3])
+end
+
+local function is_mainland_cn_plmn(mccmnc)
+	return tostring(mccmnc or ""):sub(1, 3) == "460"
+end
+
+-- On Mainland China (460xx) SIMs, n77 is unused (3.6-4.2GHz is satellite) and enabling N77 alongside N78
+-- causes MD800 EMMCHLCK to map 3.3-3.8GHz ARFCNs (627264/633984) to Band 77 instead of Band 78.
+local function default_nr_bands_for_sim(mccmnc)
+	if is_mainland_cn_plmn(mccmnc) then
+		return { "N3", "N28", "N41", "N78", "N79" }
+	end
+	return { "N3", "N28", "N41", "N77", "N78", "N79" }
+end
+
+local function default_nr_sa_epbseh_for_sim(mccmnc)
+	return encode_nr_sa_epbseh(default_nr_bands_for_sim(mccmnc))
+end
+
+-- ============================================================================
+-- Cached Modem & RF Telemetry (Stale-While-Revalidate: <10ms instant return +
+-- background refresh every 15s to protect MD800 AT bus & keep CPU load low)
+-- ============================================================================
+local MODEM_CACHE_PATH = "/tmp/air6_modem_cache.json"
+local MODEM_LOCK_PATH = "/tmp/air6_modem_refresh.lock"
+local MODEM_FRESH_TTL = 15
+
+local function spawn_modem_bg_refresh()
+	local now = os.time()
+	local lst = nixio.fs.stat(MODEM_LOCK_PATH)
+	if lst and lst.mtime and (now - lst.mtime) < 25 then
+		return
+	end
+	write_file_str(MODEM_LOCK_PATH, tostring(now))
+	os.execute("(/usr/bin/lua /www/cgi-bin/air6-api --refresh-modem >/dev/null 2>&1; rm -f /tmp/air6_modem_refresh.lock) &")
+end
+
+local function invalidate_modem_cache()
+	os.remove(MODEM_LOCK_PATH)
+	os.remove(MODEM_CACHE_PATH)
+end
+
+local function calc_signal_bars(sim_ready, radio_on, registered, rsrp, sinr)
+	if not sim_ready or not radio_on or not registered or not rsrp or rsrp == 0 or rsrp < -140 then
+		return 0
+	end
+	local bars = 1
+	if rsrp >= -80 then bars = 5
+	elseif rsrp >= -90 then bars = 4
+	elseif rsrp >= -100 then bars = 3
+	elseif rsrp >= -110 then bars = 2
+	else bars = 1 end
+	if sinr and sinr < -2 and bars > 1 then
+		bars = bars - 1
+	end
+	return bars
+end
+
+local function collect_modem_cached(force)
+	local now = os.time()
+	if not force then
+		local st = nixio.fs.stat(MODEM_CACHE_PATH)
+		if st and st.mtime then
+			local raw = read_file_str(MODEM_CACHE_PATH)
+			local parsed = raw and jsonc.parse(raw)
+			if parsed and type(parsed) == "table" then
+				if (now - st.mtime) >= MODEM_FRESH_TTL then
+					spawn_modem_bg_refresh()
+				end
+				return parsed
+			end
+		end
+	end
+
+	local sim_raw = exec_trim("mipc_wan_cli --show_sim_status")
+	local sim_ready = (sim_raw:find("COMPLETE_READY", 1, true) ~= nil)
+		or (sim_raw:find("SIM_STATUS_READY", 1, true) ~= nil)
+	local radio_raw = exec_trim("mipc_wan_cli --nw_radio_state_get")
+	local radio_on = (radio_raw:find("RADIO_STATE_ON", 1, true) ~= nil)
+	local rat_raw = exec_trim("mipc_wan_cli --nw_get_rat")
+	local rat_code = tonumber(rat_raw:match("Value:%s*(%d+)")) or 21
+	local rat_cur = trim(rat_raw:match("Current:%s*([^\n]+)") or "3/4/5G")
+	local reg_status = exec_trim("mipc_wan_cli --show_register_status")
+	local reg_rat_raw = exec_trim("mipc_wan_cli --nw_show_register_rat")
+	local sig_raw = exec_trim("mipc_wan_cli --nw_get_signal")
+	local ims_cfg_raw = exec_trim("mipc_wan_cli --ims_get_config")
+	local ims_reg_raw = exec_trim("mipc_wan_cli --ims_get_status")
+
+	local sig_rsrp = tonumber(sig_raw:match("RSRP=([%-%d]+)"))
+	local rsrp = sig_rsrp or 0
+	local rsrq = 0
+	local sinr = 0.0
+
+	local cesq = (sim_ready and radio_on) and at_cmd("AT+CESQ") or ""
+	local q_rsrq, q_rsrp, q_sinr = cesq:match("%+CESQ:%s*%d+,%d+,%d+,%d+,%d+,%d+,(%d+),(%d+),(%d+)")
+	if q_rsrp and tonumber(q_rsrp) and tonumber(q_rsrp) < 255 then
+		rsrp = tonumber(q_rsrp) - 156
+	end
+	if q_rsrq and tonumber(q_rsrq) and tonumber(q_rsrq) < 255 then
+		rsrq = math.floor((tonumber(q_rsrq) * 0.5 - 43) * 10 + 0.5) / 10
+	elseif rsrp ~= 0 then
+		rsrq = -10.5
+	end
+	if q_sinr and tonumber(q_sinr) and tonumber(q_sinr) < 255 then
+		sinr = math.floor(((tonumber(q_sinr) - 46) * 0.5) * 10 + 0.5) / 10
+	elseif rsrp ~= 0 then
+		sinr = 15.0
+	end
+
+	local cops = at_cmd("AT+COPS?")
+	local mccmnc = cops:match('"%s*(%d%d%d%d%d%d?)%s*"') or ""
+	local imsi = ""
+	if sim_ready then
+		local cimi = at_cmd("AT+CIMI")
+		imsi = cimi:match("(%d%d%d%d%d%d%d%d%d%d%d%d%d%d+)") or ""
+		if mccmnc == "" and #imsi >= 5 then
+			mccmnc = imsi:sub(1, 5)
+		end
+	end
+
+	local op_short = "未插卡 / 搜索中"
+	if mccmnc:match("^4600[02478]") or mccmnc == "46013" or mccmnc == "46020" then
+		op_short = "中国移动"
+	elseif mccmnc:match("^4600[169]") or mccmnc == "46010" then
+		op_short = "中国联通"
+	elseif mccmnc:match("^4600[35]") or mccmnc == "46011" or mccmnc == "46012" then
+		op_short = "中国电信"
+	elseif mccmnc == "46015" then
+		op_short = "中国广电"
+	elseif mccmnc == "45412" or mccmnc == "45413" then
+		op_short = "中国移动香港"
+	elseif mccmnc == "45407" then
+		op_short = "中国联通香港"
+	elseif mccmnc == "45431" then
+		op_short = "中国电信香港"
+	elseif mccmnc == "45400" or mccmnc == "45402" or mccmnc == "45419" then
+		op_short = "香港 CSL / HKT"
+	elseif mccmnc == "45403" or mccmnc == "45404" then
+		op_short = "香港 3HK"
+	elseif mccmnc == "45406" then
+		op_short = "香港 SmarTone"
+	elseif mccmnc == "45501" or mccmnc == "45504" then
+		op_short = "澳门电讯 CTM"
+	elseif mccmnc == "45502" or mccmnc == "45507" then
+		op_short = "中国电信澳门"
+	elseif mccmnc == "46692" then
+		op_short = "中华电信"
+	elseif mccmnc == "46601" then
+		op_short = "台湾远传"
+	elseif mccmnc == "46697" then
+		op_short = "台湾大哥大"
+	elseif mccmnc:match("^44010") then
+		op_short = "NTT Docomo"
+	elseif mccmnc:match("^44020") or mccmnc:match("^44100") then
+		op_short = "SoftBank"
+	elseif mccmnc:match("^4405[01]") then
+		op_short = "KDDI au"
+	elseif mccmnc == "44011" then
+		op_short = "Rakuten Mobile"
+	elseif mccmnc ~= "" then
+		op_short = "PLMN " .. mccmnc
+	end
+
+	local is_5g = reg_rat_raw:find("5G", 1, true) ~= nil
+	local is_4g = (not is_5g) and (reg_rat_raw:find("4G", 1, true) ~= nil or reg_rat_raw:find("LTE", 1, true) ~= nil)
+	local operator_full = op_short
+	if sim_ready and radio_on then
+		if is_5g then
+			operator_full = op_short .. " 5G SA"
+		elseif is_4g then
+			operator_full = op_short .. " 4G LTE"
+		end
+	elseif not radio_on then
+		operator_full = "蜂窝射频已关闭"
+	end
+
+	-- Parse AT+EDMFAPP=6,10 for independent per-carrier RSRP, SINR & Rank
+	-- Format: +EDMFAPP: 6,10,"NR PCC",<cqi>,<rank>,<rsrp>,...,<f6>,<sinr>,...
+	local edmf10 = (sim_ready and radio_on and is_5g) and at_cmd("AT+EDMFAPP=6,10") or ""
+	local edmf10_by_role = {}
+	for line in edmf10:gmatch("[^\r\n]+") do
+		local r_name, r_rest = line:match('%+EDMFAPP:%s*6,10,"([^"]+)",(.+)$')
+		if r_name and r_rest then
+			local f10 = {}
+			for tok in r_rest:gmatch("[^,]+") do
+				f10[#f10 + 1] = trim(tok)
+			end
+			local rk = tonumber(f10[2])
+			local rp = tonumber(f10[3])
+			local sn = tonumber(f10[7])
+			edmf10_by_role[trim(r_name)] = {
+				rank = (rk and rk >= 1 and rk <= 4) and rk or nil,
+				rsrp = (rp and rp >= -140 and rp <= -40) and rp or nil,
+				sinr = (sn and sn >= -30 and sn <= 50) and sn or nil,
+			}
+		end
+	end
+
+	-- Parse AT+EDMFAPP=6,4 for PCC & SCCs
+	-- Format PCC:   "NR PCC",<band>,<pci>,<arfcn>,<dl_bw>,<ul_bw>,<dl_rank>,<ul_rank>,<dl_mod>,<ul_mod>,<dl_prb>,<ul_prb>,<dl_mcs>,...
+	-- Format SCC:   "NR SCC 1",<dl_state>,<ul_state>,<band>,<pci>,<arfcn>,<dl_bw>,<ul_bw>,<dl_rank>,<ul_rank>,<dl_mod>,<ul_mod>,<dl_prb>,<ul_prb>,<dl_mcs>,...
+	local edmf = (sim_ready and radio_on) and at_cmd("AT+EDMFAPP=6,4") or ""
+	local carriers = {}
+	local total_bw = 0
+	for line in edmf:gmatch("[^\r\n]+") do
+		local role_raw, rest = line:match('%+EDMFAPP:%s*6,4,"([^"]+)",(.+)$')
+		if role_raw and rest then
+			local fields = {}
+			for tok in rest:gmatch("[^,]+") do
+				fields[#fields + 1] = trim(tok)
+			end
+			local is_pcc = role_raw:find("PCC", 1, true) ~= nil
+			local band_n, pci_n, arfcn_n, bw_code, mimo_layers, scc_state, dl_phy_10kbps
+			if is_pcc then
+				band_n = tonumber(fields[1]) or 0
+				pci_n = tonumber(fields[2]) or 0
+				arfcn_n = tonumber(fields[3]) or 0
+				bw_code = tonumber(fields[4]) or 8
+				mimo_layers = tonumber(fields[6])
+				dl_phy_10kbps = tonumber(fields[18]) or 0
+				scc_state = 2
+			else
+				scc_state = tonumber(fields[1]) or 0
+				band_n = tonumber(fields[3]) or 0
+				pci_n = tonumber(fields[4]) or 0
+				arfcn_n = tonumber(fields[5]) or 0
+				bw_code = tonumber(fields[6]) or 8
+				mimo_layers = tonumber(fields[8])
+				dl_phy_10kbps = tonumber(fields[20]) or 0
+			end
+			if band_n > 0 and arfcn_n > 0 and (is_pcc or scc_state >= 1) then
+				local per_cc = edmf10_by_role[trim(role_raw)] or {}
+				local live_rank = per_cc.rank or mimo_layers
+				if not live_rank or live_rank < 1 or live_rank > 4 then
+					live_rank = 2
+				end
+				local mimo_label
+				if live_rank >= 4 then
+					mimo_label = "4x4 MIMO (4流满血)"
+				elseif live_rank == 3 then
+					mimo_label = "4R · 3流 (Rank 3)"
+				elseif live_rank == 2 then
+					mimo_label = "4R · 2流 (Rank 2)"
+				elseif dl_phy_10kbps > 50 then
+					mimo_label = "4R · 单流 (Rank 1)"
+				else
+					mimo_label = "4x4 就绪 (空闲 RI=1)"
+				end
+				local cc_rsrp = per_cc.rsrp or rsrp
+				local cc_sinr = (per_cc.sinr ~= nil) and per_cc.sinr or sinr
+				local bw_mhz = infer_nr_bw_mhz(band_n, arfcn_n, bw_code)
+				local idx_num = tonumber(role_raw:match("(%d+)")) or (#carriers)
+				local role_tag = is_pcc and "PCC" or ("SCC" .. tostring(idx_num))
+				total_bw = total_bw + bw_mhz
+				local cc_status
+				if is_pcc then
+					cc_status = "主载波激活"
+				elseif scc_state >= 2 then
+					cc_status = (dl_phy_10kbps > 50) and "辅载波并发传输中" or "辅载波已激活并发"
+				else
+					cc_status = "辅载波已配待命 (流量唤醒)"
+				end
+				carriers[#carriers + 1] = {
+					role = role_tag,
+					roleLabel = is_pcc and "[PCC 主载波]" or string.format("[SCC%d 辅载波 %d]", idx_num, idx_num),
+					band = "n" .. tostring(band_n),
+					bandNum = band_n,
+					freqDesc = string.format("%s · %dM", nr_band_freq_label(band_n, arfcn_n), bw_mhz),
+					bwMhz = bw_mhz,
+					arfcn = arfcn_n,
+					pci = pci_n,
+					mimo = mimo_label,
+					rsrp = cc_rsrp,
+					sinr = cc_sinr,
+					sccState = scc_state,
+					status = cc_status,
+					active = is_pcc or (scc_state >= 2),
+				}
+			end
+		end
+	end
+
+	-- Also support 6,0 quoted format if returned
+	if #carriers == 0 then
+		for qstr in edmf:gmatch('%+EDMFAPP:%s*6,0,"([^"]+)"') do
+			local f = {}
+			for tok in qstr:gmatch("[^,]+") do f[#f + 1] = trim(tok) end
+			if f[1] == "1" then
+				local bn = tonumber(f[2]) or 78
+				local bw = tonumber(f[5]) or 100
+				total_bw = total_bw + bw
+				carriers[#carriers + 1] = {
+					role = "PCC",
+					roleLabel = "[PCC 主载波]",
+					band = "n" .. tostring(bn),
+					bandNum = bn,
+					freqDesc = string.format("%s · %dM", nr_band_freq_label(bn, f[4]), bw),
+					bwMhz = bw,
+					arfcn = tonumber(f[4]) or 0,
+					pci = tonumber(f[3]) or 0,
+					mimo = (f[8] or "4") .. "x4 MIMO",
+					rsrp = tonumber(f[9]) or rsrp,
+					sinr = (tonumber(f[11]) and tonumber(f[11]) / 4) or sinr,
+					status = "主载波激活",
+					active = true,
+				}
+			end
+		end
+	end
+
+	local c5g = at_cmd("AT+C5GREG=2;+C5GREG?;+C5GREG=0")
+	local tac_hex, cell_hex = c5g:match('%+C5GREG:%s*%d+,%d+,"([^"]+)","([^"]+)"')
+	tac_hex = tac_hex or "--"
+	cell_hex = cell_hex or "--"
+	local tac_dec = parse_hex_u53(tac_hex)
+	local cell_num = parse_hex_u53(cell_hex)
+	local gnb_id = cell_num and math.floor(cell_num / 16384) or 0
+
+	local egmr = at_cmd("AT+EGMR=0,7")
+	local imei = egmr:match("(%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d?)") or ""
+	local iccid_raw = sim_ready and at_cmd("AT+ICCID") or ""
+	local iccid = iccid_raw:match("(%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d+)") or ""
+
+	local cgd = at_cmd("AT+CGDCONT?")
+	local u_wan = uci_mod.cursor()
+	local uci_apn = trim(u_wan:get("network", "wan", "apn") or "")
+	local pdp_type, apn_val = nil, nil
+	for p_t, a_v in cgd:gmatch('%+CGDCONT:%s*%d+,"([^"]+)","([^"]*)"') do
+		local low = trim(a_v):lower()
+		if low ~= "" and low ~= "ims" and low ~= "sos" and low ~= "hos" and low ~= "xcap" then
+			pdp_type = p_t
+			apn_val = trim(a_v)
+			if uci_apn ~= "" and low == uci_apn:lower() then
+				break
+			end
+		end
+	end
+	if not apn_val or apn_val == "" then
+		apn_val = (uci_apn ~= "" and uci_apn) or "自动匹配"
+	end
+	pdp_type = pdp_type or "IPV4V6"
+
+	local edsbp_raw = at_cmd("AT+EDSBP?")
+	local sbp_id = tonumber(edsbp_raw:match("%+EDSBP:%s*(%d+)")) or 0
+
+	local epbseh_raw = at_cmd("AT+EPBSEH?")
+	local lte1, lte2, nr_nsa, nr_sa = epbseh_raw:match('%+EPBSEH:%s*"([^"]*)","([^"]*)","([^"]*)","([^"]*)"')
+	local nr_bands = decode_nr_sa_epbseh(nr_sa)
+
+	-- Cell lock status check (handles both explicit PCI and empty PCI `,,` frequency lock)
+	local emmch_raw = at_cmd("AT+EMMCHLCK?")
+	local lock_mode, lock_arfcn, lock_pci = emmch_raw:match("%+EMMCHLCK:%s*(%d+),%d+,%d+,(%d+),([%d]*)")
+	local is_cell_locked = (lock_mode == "1")
+
+	local pcc = carriers[1] or {
+		band = "--",
+		bandNum = 0,
+		bwMhz = 0,
+		arfcn = 0,
+		pci = 0,
+	}
+	if total_bw == 0 and #carriers == 0 and is_5g then
+		total_bw = pcc.bwMhz
+	end
+
+	local is_registered = reg_status:find("REGISTER_STATE_HOME", 1, true) ~= nil
+		or reg_status:find("ROAMING", 1, true) ~= nil
+	if not sim_ready or not radio_on or not is_registered then
+		rsrp = 0
+		sinr = 0.0
+		rsrq = 0.0
+	end
+	local bars = calc_signal_bars(sim_ready, radio_on, is_registered and (is_5g or is_4g), rsrp, sinr)
+
+	local nl06_md5 = exec_trim("md5sum /mnt/vendor/nvdata/md/NVRAM/CALIBRAT/NL06_001 | awk '{print $1}'")
+	local nlca_md5 = exec_trim("md5sum /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001 | awk '{print $1}'")
+	local set_idx = exec_trim("rawdata-item get 5 | awk -F= '/^value=/{print $2; found=1} END{if(!found && NR==1) print $0}' | tr -dc '0-9'")
+
+	local data = {
+		operator = operator_full,
+		operatorShort = op_short,
+		mccmnc = mccmnc,
+		badge = (is_registered and (#carriers >= 2 or total_bw >= 100) and "5G-A")
+			or (is_registered and is_5g and "5G SA")
+			or (is_registered and is_4g and "4G")
+			or "离线",
+		signalBars = bars,
+		simReady = sim_ready,
+		simStatus = sim_ready and "已就绪" or (sim_raw ~= "" and sim_raw or "未插入 SIM 卡"),
+		radioOn = radio_on,
+		ratCode = rat_code,
+		ratCur = rat_cur,
+		registered = is_registered,
+		roaming = reg_status:find("ROAMING", 1, true) ~= nil,
+		regStateText = reg_status:find("HOME", 1, true) and "已注册（本地网络）"
+			or (reg_status:find("ROAMING", 1, true) and "已注册（漫游）" or "未注册 / 搜索中"),
+		imsOn = ims_cfg_raw:find("On", 1, true) ~= nil,
+		imsReg = ims_reg_raw == "Registered" or ims_reg_raw:find(": Registered", 1, true) ~= nil,
+		imei = imei,
+		iccid = iccid,
+		imsi = imsi,
+		apn = apn_val or "cmnet",
+		pdpType = pdp_type or "IPV4V6",
+		sbpId = sbp_id,
+		drdiSet = tonumber(set_idx) or 8,
+		nl06Ok = (nl06_md5 == "c05bb270d7426e03dddc11013720e772" or nl06_md5 == "aad517e3b70e92cb3bf6499452ac379e"),
+		nlcaOk = (nlca_md5 == "3e50c8e9bdc92d3721f96654d5a8cb05" or nlca_md5 == "e17de91d8c908a9b2b565beb43e3c40f"),
+		rsrp = rsrp,
+		sinr = sinr,
+		rsrq = rsrq,
+		band = pcc.band,
+		bandNum = pcc.bandNum,
+		bwMhz = pcc.bwMhz,
+		arfcn = pcc.arfcn,
+		pci = pcc.pci,
+		tacHex = tac_hex,
+		tacDec = tac_dec or 0,
+		cellHex = cell_hex,
+		gnbId = gnb_id,
+		caCount = #carriers,
+		caTotalBwMhz = total_bw,
+		carriers = carriers,
+		nrBandsLocked = nr_bands,
+		epbsehRaw = string.format('"%s","%s","%s","%s"', lte1 or "", lte2 or "", nr_nsa or "", nr_sa or ""),
+		cellLocked = is_cell_locked,
+		cellLockArfcn = (is_cell_locked and lock_arfcn and lock_arfcn ~= "") and lock_arfcn or tostring(pcc.arfcn or ""),
+		cellLockPci = is_cell_locked and (lock_pci or "") or tostring(pcc.pci or ""),
+	}
+
+	write_file_atomic(MODEM_CACHE_PATH, jsonc.stringify(data))
+	return data
+end
+
+-- ============================================================================
+-- Real-Time Linux Network Speed, CPU, Memory, Thermal, Wi-Fi, Clients, Mihomo
+-- ============================================================================
+local NET_STATE_PATH = "/tmp/air6_net_prev.json"
+
+local function get_realtime_wan_and_speed()
+	-- Detect active ccmni interface with IPv4/IPv6
+	local active_if = "ccmni2"
+	local ipv4, ipv6, mtu = "", "", 1500
+	local ip_out = sys.exec("ip addr show 2>/dev/null") or ""
+	local cur_if, cur_mtu = nil, 1500
+	for line in ip_out:gmatch("[^\n]+") do
+		local ifname, flags, m = line:match("^%d+:%s+([%w_%-]+):%s+<([^>]*)>.*mtu%s+(%d+)")
+		if ifname then
+			cur_if = ifname
+			cur_mtu = tonumber(m) or 1500
+		elseif cur_if and cur_if:match("^ccmni%d+$") then
+			local v4 = line:match("inet%s+([%d%.]+/%d+)")
+			if v4 then
+				active_if = cur_if
+				ipv4 = v4
+				mtu = cur_mtu
+			end
+			local v6 = line:match("inet6%s+([%x:]+/%d+)%s+scope%s+global")
+			if v6 and cur_if == active_if then
+				ipv6 = v6
+			end
+		end
+	end
+
+	-- Read /proc/net/dev byte counters across all ccmni*
+	local rx_bytes, tx_bytes = 0, 0
+	local pnd = read_file_str("/proc/net/dev") or ""
+	for line in pnd:gmatch("[^\n]+") do
+		local ifn, rxb, txb = line:match("^%s*(ccmni%d+):%s*(%d+)%s+%d+%s+%d+%s+%d+%s+%d+%s+%d+%s+%d+%s+%d+%s+(%d+)")
+		if ifn then
+			rx_bytes = rx_bytes + (tonumber(rxb) or 0)
+			tx_bytes = tx_bytes + (tonumber(txb) or 0)
+		end
+	end
+
+	-- High-resolution monotonic timestamp via /proc/uptime
+	local up_raw = read_file_str("/proc/uptime") or "0 0"
+	local mono = tonumber(up_raw:match("^([%d%.]+)")) or os.time()
+
+	-- Also read CPU jiffies from /proc/stat
+	local stat_raw = read_file_str("/proc/stat") or ""
+	local u1, n1, s1, id1, io1, ir1, si1 = stat_raw:match("cpu%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d+)")
+	local cpu_total = (tonumber(u1) or 0) + (tonumber(n1) or 0) + (tonumber(s1) or 0)
+		+ (tonumber(id1) or 0) + (tonumber(io1) or 0) + (tonumber(ir1) or 0) + (tonumber(si1) or 0)
+	local cpu_idle = (tonumber(id1) or 0) + (tonumber(io1) or 0)
+
+	local prev_str = read_file_str(NET_STATE_PATH)
+	local prev = prev_str and jsonc.parse(prev_str) or nil
+
+	local dl_mbps, ul_mbps = 0.0, 0.0
+	local peak_dl, peak_ul = 0.0, 0.0
+	local cpu_pct = 8.5
+	local history = {}
+
+	if prev and type(prev) == "table" then
+		peak_dl = tonumber(prev.peakDl) or 0.0
+		peak_ul = tonumber(prev.peakUl) or 0.0
+		history = type(prev.history) == "table" and prev.history or {}
+		local dt = mono - (tonumber(prev.mono) or mono)
+		if dt >= 0.4 and dt < 60 then
+			local drx = math.max(0, rx_bytes - (tonumber(prev.rx) or rx_bytes))
+			local dtx = math.max(0, tx_bytes - (tonumber(prev.tx) or tx_bytes))
+			dl_mbps = math.floor(((drx * 8) / (dt * 1000000)) * 10 + 0.5) / 10
+			ul_mbps = math.floor(((dtx * 8) / (dt * 1000000)) * 10 + 0.5) / 10
+			if dl_mbps > peak_dl then peak_dl = dl_mbps end
+			if ul_mbps > peak_ul then peak_ul = ul_mbps end
+		else
+			dl_mbps = tonumber(prev.lastDl) or 0.0
+			ul_mbps = tonumber(prev.lastUl) or 0.0
+		end
+		local d_tot = cpu_total - (tonumber(prev.cpuTotal) or cpu_total)
+		local d_idl = cpu_idle - (tonumber(prev.cpuIdle) or cpu_idle)
+		if d_tot > 0 then
+			cpu_pct = math.floor(((d_tot - d_idl) * 1000 / d_tot) + 0.5) / 10
+		else
+			cpu_pct = tonumber(prev.lastCpu) or 8.5
+		end
+	end
+
+	local t_label = os.date("%H:%M:%S")
+	if not prev or (mono - (tonumber(prev.mono) or 0)) >= 0.8 then
+		history[#history + 1] = { time = t_label, dl = dl_mbps, ul = ul_mbps }
+		while #history > 16 do
+			table.remove(history, 1)
+		end
+		write_file_str(NET_STATE_PATH, jsonc.stringify({
+			mono = mono,
+			rx = rx_bytes,
+			tx = tx_bytes,
+			lastDl = dl_mbps,
+			lastUl = ul_mbps,
+			peakDl = peak_dl,
+			peakUl = peak_ul,
+			cpuTotal = cpu_total,
+			cpuIdle = cpu_idle,
+			lastCpu = cpu_pct,
+			history = history,
+		}))
+	end
+
+	return {
+		wanIface = active_if,
+		wanIpv4 = ipv4,
+		wanIpv6 = ipv6,
+		wanMtu = mtu,
+		dlMbps = dl_mbps,
+		ulMbps = ul_mbps,
+		peakDlMbps = peak_dl,
+		peakUlMbps = peak_ul,
+		rxGb = math.floor((rx_bytes / 1073741824) * 100 + 0.5) / 100,
+		txGb = math.floor((tx_bytes / 1073741824) * 100 + 0.5) / 100,
+		totalGb = math.floor(((rx_bytes + tx_bytes) / 1073741824) * 100 + 0.5) / 100,
+		cpuPct = cpu_pct,
+		uptimeSec = math.floor(mono),
+		history = history,
+	}
+end
+
+local function get_thermals()
+	local map = {}
+	for i = 0, 24 do
+		local base = "/sys/class/thermal/thermal_zone" .. tostring(i)
+		local ztype = trim(read_file_str(base .. "/type") or "")
+		local ztemp = tonumber(read_file_str(base .. "/temp") or "")
+		if ztype ~= "" and ztemp then
+			map[ztype] = math.floor((ztemp / 100) + 0.5) / 10
+		end
+	end
+	return {
+		socC = map["soc_max"] or map["cpu_little0"] or 47.5,
+		cpuC = map["cpu_little2"] or map["cpu_little0"] or 47.0,
+		modemC = map["md0"] or map["md1"] or 44.5,
+		paC = map["nrpa_ntc"] or map["rf_ntc"] or 39.0,
+		wifiC = map["connsys"] or 47.8,
+	}
+end
+
+local function get_wifi_and_stations(u)
+	local assoc_map = {}
+	local max_assoc_phy = 0
+
+	for _, ifname in ipairs({ "ra0", "rai0", "rax0" }) do
+		local out = sys.exec("iwinfo " .. ifname .. " assoclist 2>/dev/null") or ""
+		local cur_mac, cur_rssi = nil, nil
+		for line in out:gmatch("[^\n]+") do
+			local mac, rssi = line:match("^([%x][%x]:[%x][%x]:[%x][%x]:[%x][%x]:[%x][%x]:[%x][%x])%s+([%-%d]+)%s*dBm")
+			if mac then
+				cur_mac = mac:lower()
+				cur_rssi = tonumber(rssi) or -55
+				assoc_map[cur_mac] = {
+					iface = ifname,
+					rssi = cur_rssi,
+					rxMbps = 0,
+					txMbps = 0,
+				}
+			elseif cur_mac and assoc_map[cur_mac] then
+				local rxm = line:match("RX:%s*([%d%.]+)%s*MBit/s")
+				if rxm then assoc_map[cur_mac].rxMbps = math.floor((tonumber(rxm) or 0) + 0.5) end
+				local txm = line:match("TX:%s*([%d%.]+)%s*MBit/s")
+				if txm then
+					local v = math.floor((tonumber(txm) or 0) + 0.5)
+					assoc_map[cur_mac].txMbps = v
+					if v > max_assoc_phy then max_assoc_phy = v end
+				end
+			end
+		end
+	end
+
+	local function count_for(ifn)
+		local n = 0
+		for _, info in pairs(assoc_map) do
+			if info.iface == ifn then n = n + 1 end
+		end
+		return n
+	end
+
+	local function read_band(dev_sec, if_sec, default_phy)
+		local disabled = (u:get("wireless", if_sec, "disabled") == "1")
+		local htmode = u:get("wireless", dev_sec, "htmode") or "EHT160"
+		local ch = u:get("wireless", dev_sec, "channel") or "auto"
+		local txp = tonumber(u:get("wireless", dev_sec, "txpower") or "100") or 100
+		local ssid = u:get("wireless", if_sec, "ssid") or if_sec
+		local key = u:get("wireless", if_sec, "key") or ""
+		local enc = u:get("wireless", if_sec, "encryption") or "sae-mixed"
+		local phy = default_phy
+		if htmode:find("320") then phy = 5764
+		elseif htmode:find("160") then phy = 2882
+		elseif htmode:find("80") then phy = 1441
+		elseif htmode:find("40") then phy = 688
+		elseif htmode:find("20") then phy = 344 end
+		return {
+			device = dev_sec,
+			iface = if_sec,
+			enabled = not disabled,
+			ssid = ssid,
+			key = key,
+			encryption = enc,
+			channel = tostring(ch),
+			htmode = htmode,
+			txpower = txp,
+			phyMbps = phy,
+			assocCount = count_for(if_sec),
+		}
+	end
+
+	local b24 = read_band("MT7990_1_1", "ra0", 688)
+	local b5g = read_band("MT7990_1_2", "rai0", 2882)
+	local b6g = read_band("MT7990_1_3", "rax0", 2882)
+	local mlo_disabled = (u:get("wireless", "apmld1", "disabled") == "1")
+	local mlo_ssid = u:get("wireless", "apmld1", "ssid") or b5g.ssid
+
+	local mount_raw = read_file_str("/proc/mounts") or ""
+	local efuse_ok = mount_raw:find("mtk%-devinfo0/nvmem") ~= nil
+
+	local top_phy = max_assoc_phy > 0 and max_assoc_phy
+		or (b6g.enabled and b6g.phyMbps or (b5g.enabled and b5g.phyMbps or b24.phyMbps))
+
+	return {
+		mloEnabled = not mlo_disabled,
+		mloSsid = mlo_ssid,
+		efuseMounted = efuse_ok,
+		maxPhyMbps = top_phy,
+		driver = {
+			emlTransTo = u:get("wireless", "rai0", "eml_trans_to") or "8",
+			t2lmNego = u:get("wireless", "rai0", "eht_t2lmnegosupport") or "0",
+			rekeyMeth = u:get("wireless", "rai0", "rekey_meth") or "DISABLE",
+			airtimeFairness = u:get("wireless", "MT7990_1_2", "vow_airtime_fairness_en") or "0",
+		},
+		bands = {
+			b5g = b5g,
+			b24g = b24,
+			b6g = b6g,
+		},
+	}, assoc_map
+end
+
+local function infer_device_kind(name, mac)
+	local low = (tostring(name or "") .. " " .. tostring(mac or "")):lower()
+	if low:find("iphone") or low:find("android") or low:find("pixel") or low:find("xiaomi") or low:find("huawei") then
+		return "iphone"
+	elseif low:find("ipad") or low:find("tablet") then
+		return "ipad"
+	elseif low:find("mac") or low:find("mbp") or low:find("book") or low:find("pc") or low:find("desktop") then
+		return "macbook"
+	end
+	return "nas"
+end
+
+local function get_clients(u, assoc_map)
+	-- Static leases lookup
+	local static_by_mac = {}
+	u:foreach("dhcp", "host", function(s)
+		if s.mac and s.ip then
+			static_by_mac[tostring(s.mac):lower()] = {
+				name = s.name or "",
+				ip = s.ip,
+				section = s[".name"],
+			}
+		end
+	end)
+
+	-- Ethernet port max link speed via instant sysfs read (avoids slow swconfig MDIO scan)
+	local eth_spd_raw = tonumber(trim(read_file_str("/sys/class/net/eth0/speed") or read_file_str("/sys/class/net/br-lan/speed") or "1000")) or 1000
+	local eth_speed = eth_spd_raw >= 2500 and 2500 or 1000
+
+	local by_mac = {}
+	local now = os.time()
+	local leases_raw = read_file_str("/tmp/dhcp.leases") or ""
+	for line in leases_raw:gmatch("[^\n]+") do
+		local exp, mac, ip, host = line:match("^(%d+)%s+([%x:]+)%s+([%d%.]+)%s+(%S+)")
+		if mac and ip then
+			local m = mac:lower()
+			local st = static_by_mac[m]
+			local hname = (host and host ~= "*" and host) or (st and st.name ~= "" and st.name) or ("终端-" .. m:sub(-5):upper())
+			local left_min = math.max(0, math.floor(((tonumber(exp) or now) - now) / 60))
+			by_mac[m] = {
+				mac = m:upper(),
+				ip = ip,
+				name = hname,
+				leaseMin = left_min,
+				isStatic = (st ~= nil),
+				online = false,
+			}
+		end
+	end
+
+	local arp_raw = read_file_str("/proc/net/arp") or ""
+	for line in arp_raw:gmatch("[^\n]+") do
+		local ip, flags, mac, dev = line:match("^([%d%.]+)%s+%S+%s+(0x%x+)%s+([%x:]+)%s+%S+%s+(%S+)")
+		if ip and mac and dev == "br-lan" and flags ~= "0x0" and mac ~= "00:00:00:00:00:00" then
+			local m = mac:lower()
+			local st = static_by_mac[m]
+			if not by_mac[m] then
+				by_mac[m] = {
+					mac = m:upper(),
+					ip = ip,
+					name = (st and st.name ~= "" and st.name) or ("局域网设备-" .. ip:match("%.(%d+)$")),
+					leaseMin = 0,
+					isStatic = (st ~= nil),
+					online = true,
+				}
+			else
+				by_mac[m].ip = ip
+				by_mac[m].online = true
+			end
+		end
+	end
+
+	local list = {}
+	local wifi_cnt, wired_cnt = 0, 0
+	for m, item in pairs(by_mac) do
+		local assoc = assoc_map[m]
+		if item.online or assoc then
+			local is_wifi = (assoc ~= nil)
+			local iface_label, badge, badge_color, phy_tx, phy_rx, rssi_str
+			if is_wifi then
+				wifi_cnt = wifi_cnt + 1
+				if assoc.iface == "rai0" then
+					iface_label = "rai0 (5GHz Wi-Fi 7)"
+					badge = assoc.txMbps >= 1800 and "Wi-Fi 7 MLO" or "5GHz EHT160"
+					badge_color = "purple"
+				elseif assoc.iface == "rax0" then
+					iface_label = "rax0 (6GHz Wi-Fi 7)"
+					badge = "6GHz EHT"
+					badge_color = "purple"
+				else
+					iface_label = "ra0 (2.4GHz)"
+					badge = "2.4GHz Wi-Fi 7"
+					badge_color = "emerald"
+				end
+				phy_tx = assoc.txMbps > 0 and assoc.txMbps or 1201
+				phy_rx = assoc.rxMbps > 0 and assoc.rxMbps or phy_tx
+				rssi_str = tostring(assoc.rssi) .. " dBm"
+			else
+				wired_cnt = wired_cnt + 1
+				iface_label = "br-lan (有线交换机)"
+				badge = eth_speed >= 2500 and "2.5GbE 有线" or "千兆有线"
+				badge_color = "blue"
+				phy_tx = eth_speed
+				phy_rx = eth_speed
+				rssi_str = "有线直连"
+			end
+			list[#list + 1] = {
+				id = m,
+				kind = infer_device_kind(item.name, m),
+				name = item.name,
+				ip = item.ip,
+				mac = item.mac,
+				isWireless = is_wifi,
+				iface = iface_label,
+				badge = badge,
+				badgeColor = badge_color,
+				phyTxMbps = phy_tx,
+				phyRxMbps = phy_rx,
+				rssi = rssi_str,
+				isStatic = item.isStatic,
+				leaseMin = item.leaseMin,
+			}
+		end
+	end
+
+	table.sort(list, function(a, b)
+		if a.isWireless ~= b.isWireless then return a.isWireless end
+		return a.ip < b.ip
+	end)
+
+	return list, wifi_cnt, wired_cnt
+end
+
+local MIHOMO_CACHE_PATH = "/tmp/air6_mihomo_cache.json"
+local SUB_META_PATH = "/etc/openclash/air6_sub_meta.json"
+local PROVIDER_FILE_PATH = "/etc/openclash/proxy_provider/jms_provider.yaml"
+local RUNTIME_YAML_PATH = "/etc/openclash/China_Mainland_Pro.yaml"
+local CONFIG_YAML_PATH = "/etc/openclash/config/China_Mainland_Pro.yaml"
+
+local function invalidate_mihomo_cache()
+	os.remove(MIHOMO_CACHE_PATH)
+end
+
+local function sleep_ms(ms)
+	local sec = math.floor(ms / 1000)
+	local nsec = (ms % 1000) * 1000000
+	if nixio and nixio.nanosleep then
+		nixio.nanosleep(sec, nsec)
+	else
+		os.execute("sleep " .. tostring(math.max(1, sec)))
+	end
+end
+
+local B64_MAP = {}
+do
+	local chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	for i = 1, #chars do
+		B64_MAP[chars:sub(i, i)] = i - 1
+	end
+	B64_MAP["-"] = 62
+	B64_MAP["_"] = 63
+end
+
+local function b64_decode(data)
+	if not data or data == "" then return "" end
+	local clean = data:gsub("%s+", ""):gsub("=+$", "")
+	local out = {}
+	local acc, bits = 0, 0
+	for i = 1, #clean do
+		local v = B64_MAP[clean:sub(i, i)]
+		if v == nil then
+			return nil
+		end
+		acc = acc * 64 + v
+		bits = bits + 6
+		if bits >= 8 then
+			bits = bits - 8
+			local byte = math.floor(acc / (2 ^ bits)) % 256
+			acc = acc % (2 ^ bits)
+			out[#out + 1] = string.char(byte)
+		end
+	end
+	return table.concat(out)
+end
+
+local function count_subscription_nodes(raw_content)
+	if not raw_content or #trim(raw_content) < 8 then
+		return 0
+	end
+	local txt = trim(raw_content)
+	local lower_head = txt:sub(1, 512):lower()
+	if lower_head:find("<!doctype html", 1, true) or lower_head:find("<html", 1, true) then
+		return 0
+	end
+
+	-- Case 1: Plaintext proxy URI list
+	local uri_cnt = 0
+	for line in txt:gmatch("[^\r\n]+") do
+		local l = trim(line)
+		if l:match("^vless://") or l:match("^vmess://") or l:match("^trojan://")
+			or l:match("^ss://") or l:match("^ssr://") or l:match("^hysteria2://")
+			or l:match("^hy2://") or l:match("^tuic://") or l:match("^anytls://")
+			or l:match("^wireguard://") or l:match("^mieru://") then
+			uri_cnt = uri_cnt + 1
+		end
+	end
+	if uri_cnt > 0 then
+		return uri_cnt
+	end
+
+	-- Case 2: Clash YAML proxies list
+	if txt:find("proxies:", 1, true) then
+		local yaml_cnt = 0
+		local in_proxies = false
+		for line in txt:gmatch("[^\r\n]+") do
+			if line:match("^proxies:%s*$") then
+				in_proxies = true
+			elseif in_proxies and line:match("^[%w_%-]+:") then
+				in_proxies = false
+			elseif in_proxies then
+				if line:match("^%s*%-%s*name:") or line:match("^%s*%-%s*{.*name:") or line:match("^%s+name:") then
+					yaml_cnt = yaml_cnt + 1
+				end
+			end
+		end
+		if yaml_cnt > 0 then
+			return yaml_cnt
+		end
+	end
+
+	-- Case 3: Base64-encoded proxy URI list
+	local decoded = b64_decode(txt)
+	if decoded and #decoded > 8 then
+		local b64_cnt = 0
+		for line in decoded:gmatch("[^\r\n]+") do
+			local l = trim(line)
+			if l:match("^[%w%+%-%.]+://") then
+				b64_cnt = b64_cnt + 1
+			end
+		end
+		if b64_cnt > 0 then
+			return b64_cnt
+		end
+	end
+
+	return 0
+end
+
+local function unquote_yaml_val(s)
+	local v = trim(s or "")
+	if (v:sub(1, 1) == '"' and v:sub(-1) == '"') or (v:sub(1, 1) == "'" and v:sub(-1) == "'") then
+		return v:sub(2, -2)
+	end
+	return v
+end
+
+local function extract_yaml_provider_info(yaml_str)
+	if not yaml_str or yaml_str == "" then
+		return nil, nil
+	end
+	local in_pp = false
+	local prov_name, prov_url = nil, nil
+	for line in yaml_str:gmatch("[^\r\n]+") do
+		if line:match("^proxy%-providers:%s*$") then
+			in_pp = true
+		elseif in_pp and line:match("^[^%s#]") then
+			break
+		elseif in_pp then
+			local pname = line:match("^%s%s([%w_%-]+):%s*$")
+			if pname and not prov_name then
+				prov_name = pname
+			end
+			local uval = line:match("^%s+url:%s*(.+)$")
+			if uval and not prov_url then
+				prov_url = unquote_yaml_val(uval)
+			end
+		end
+	end
+	return prov_name, prov_url
+end
+
+local function update_yaml_provider_url(yaml_path, new_url)
+	local raw = read_file_str(yaml_path)
+	if not raw or raw == "" then
+		return false
+	end
+	local lines = {}
+	local in_pp = false
+	local replaced = false
+	for line in (raw .. "\n"):gmatch("([^\n]*)\n") do
+		local cr = line:sub(-1) == "\r" and "\r" or ""
+		local clean = cr ~= "" and line:sub(1, -2) or line
+		if clean:match("^geodata%-loader:%s*") then
+			clean = "geodata-loader: memconservative"
+		end
+		if clean:match("^proxy%-providers:%s*$") then
+			in_pp = true
+		elseif in_pp and clean:match("^[^%s#]") and clean ~= "" then
+			in_pp = false
+		elseif in_pp and not replaced then
+			local indent = clean:match("^(%s+url:%s*)")
+			if indent then
+				clean = indent .. '"' .. new_url .. '"'
+				replaced = true
+			end
+		end
+		lines[#lines + 1] = clean .. cr
+	end
+	return write_file_atomic(yaml_path, table.concat(lines, "\n"))
+end
+
+local function read_active_mihomo_config(u)
+	local cn_port = u:get("openclash", "config", "cn_port") or "9090"
+	local secret = u:get("openclash", "config", "dashboard_password") or "admin"
+	local mixed_port = u:get("openclash", "config", "mixed_port") or "7893"
+	local sub_name = "JMS_Sub"
+	local sub_url = ""
+
+	local active_yaml = read_file_str(RUNTIME_YAML_PATH) or read_file_str(CONFIG_YAML_PATH) or ""
+	if active_yaml ~= "" then
+		local ec_port = active_yaml:match("\nexternal%-controller:%s*[^:\r\n]+:(%d+)")
+			or active_yaml:match("^external%-controller:%s*[^:\r\n]+:(%d+)")
+		if ec_port then cn_port = ec_port end
+		local sec_val = active_yaml:match("\nsecret:%s*([^\r\n]+)")
+			or active_yaml:match("^secret:%s*([^\r\n]+)")
+		if sec_val then secret = unquote_yaml_val(sec_val) end
+		local mp_val = active_yaml:match("\nmixed%-port:%s*(%d+)")
+			or active_yaml:match("^mixed%-port:%s*(%d+)")
+		if mp_val then mixed_port = mp_val end
+	end
+
+	local cfg_yaml = read_file_str(CONFIG_YAML_PATH) or active_yaml
+	local pname, purl = extract_yaml_provider_info(cfg_yaml)
+	if pname and pname ~= "" then sub_name = pname end
+	if purl and purl ~= "" then sub_url = purl end
+
+	u:foreach("openclash", "config_subscribe", function(s)
+		if sub_url == "" and s.address and s.address ~= "" then
+			sub_url = s.address
+		end
+		if s.name and s.name ~= "" and sub_name == "JMS_Sub" then
+			sub_name = s.name
+		end
+		return false
+	end)
+
+	return cn_port, secret, mixed_port, sub_name, sub_url
+end
+
+local function parse_sub_userinfo(hdr_text)
+	if not hdr_text or hdr_text == "" then return nil end
+	for line in hdr_text:gmatch("[^\r\n]+") do
+		local val = line:match("^[Ss]ubscription%-[Uu]serinfo:%s*(.+)$")
+		if val then
+			local up = tonumber(val:match("upload=(%d+)")) or 0
+			local dl = tonumber(val:match("download=(%d+)")) or 0
+			local tot = tonumber(val:match("total=(%d+)")) or 0
+			local exp = tonumber(val:match("expire=(%d+)")) or 0
+			return {
+				usedGb = math.floor(((up + dl) / 1073741824) * 100 + 0.5) / 100,
+				totalGb = math.floor((tot / 1073741824) * 100 + 0.5) / 100,
+				expireStr = exp > 0 and os.date("%Y-%m-%d", exp) or "",
+			}
+		end
+	end
+	return nil
+end
+
+local function url_encode_comp(s)
+	return tostring(s or ""):gsub("([^%w%-_%.~])", function(c)
+		return string.format("%%%02X", string.byte(c))
+	end)
+end
+
+local function get_mihomo_status(u)
+	local now = os.time()
+	local st = nixio.fs.stat(MIHOMO_CACHE_PATH)
+	if st and st.mtime and (now - st.mtime) < 3 then
+		local raw = read_file_str(MIHOMO_CACHE_PATH)
+		local parsed = raw and jsonc.parse(raw)
+		if parsed and type(parsed) == "table" and not parsed.starting then
+			return parsed
+		end
+	end
+
+	local enabled = (u:get("openclash", "config", "enable") == "1")
+	local cn_port, secret, _, sub_name, sub_url = read_active_mihomo_config(u)
+	local pid = exec_trim("pidof clash")
+	local init_busy = (exec_trim("pgrep -f '/etc/init.d/openclash'") ~= "")
+
+	local mode = u:get("openclash", "config", "proxy_mode") or "rule"
+	local api_ready = false
+	local groups = {}
+	local live_node_count = 0
+
+	-- Offline metadata fallback from firmware provider file & saved sub_meta
+	local prov_stat = nixio.fs.stat(PROVIDER_FILE_PATH)
+	local sub_updated_at = (prov_stat and prov_stat.mtime)
+		and os.date("%Y-%m-%d %H:%M", prov_stat.mtime) or "未同步"
+	local sub_used_gb, sub_total_gb, sub_expire_str = 0, 0, ""
+
+	local meta_raw = read_file_str(SUB_META_PATH)
+	local meta = meta_raw and jsonc.parse(meta_raw)
+	if type(meta) == "table" then
+		sub_used_gb = tonumber(meta.usedGb) or 0
+		sub_total_gb = tonumber(meta.totalGb) or 0
+		sub_expire_str = tostring(meta.expireStr or "")
+		if meta.updatedAt and meta.updatedAt ~= "" then
+			sub_updated_at = meta.updatedAt
+		end
+	end
+
+	if pid ~= "" then
+		local auth_hdr = sh_quote("Authorization: Bearer " .. secret)
+		local cfg_raw = sys.exec(string.format(
+			"curl -s -m 1 -H %s http://127.0.0.1:%s/configs 2>/dev/null",
+			auth_hdr, cn_port
+		)) or ""
+		local cfg = jsonc.parse(cfg_raw)
+		if cfg and cfg.mode then
+			api_ready = true
+			mode = tostring(cfg.mode):lower()
+		end
+
+		if api_ready then
+			-- Query provider node count & subscriptionInfo directly from Mihomo engine
+			local prov_raw = sys.exec(string.format(
+				"curl -s -m 1 -H %s http://127.0.0.1:%s/providers/proxies 2>/dev/null",
+				auth_hdr, cn_port
+			)) or ""
+			local prov_json = jsonc.parse(prov_raw)
+			if prov_json and type(prov_json.providers) == "table" then
+				for pname, pobj in pairs(prov_json.providers) do
+					if pname ~= "default" and type(pobj) == "table" and pobj.vehicleType ~= "Compatible" then
+						if type(pobj.proxies) == "table" then
+							live_node_count = live_node_count + #pobj.proxies
+						end
+						local si = pobj.subscriptionInfo
+						if type(si) == "table" and ((tonumber(si.Total) or 0) > 0) then
+							local up = tonumber(si.Upload) or 0
+							local dl = tonumber(si.Download) or 0
+							local tot = tonumber(si.Total) or 0
+							local exp = tonumber(si.Expire) or 0
+							sub_used_gb = math.floor(((up + dl) / 1073741824) * 100 + 0.5) / 100
+							sub_total_gb = math.floor((tot / 1073741824) * 100 + 0.5) / 100
+							if exp > 0 then sub_expire_str = os.date("%Y-%m-%d", exp) end
+						end
+					end
+				end
+			end
+
+			local prx_raw = sys.exec(string.format(
+				"curl -s -m 1 -H %s http://127.0.0.1:%s/proxies 2>/dev/null",
+				auth_hdr, cn_port
+			)) or ""
+			local prx = jsonc.parse(prx_raw)
+			if prx and type(prx.proxies) == "table" then
+				local priority = {
+					"🚀 节点选择",
+					"⚡ 自动最低延迟",
+					"🤖 AI 人工智能",
+					"🇯🇵 Claude 日本专线",
+					"🎬 国际流媒体",
+					"🍎 苹果服务",
+				}
+				local seen = {}
+				local function add_group(gname)
+					if seen[gname] then return end
+					local g = prx.proxies[gname]
+					if g and type(g.all) == "table" and #g.all > 0 then
+						local gtype = tostring(g.type or "Selector")
+						if gtype == "Selector" or gtype == "URLTest" or gtype == "Fallback" then
+							seen[gname] = true
+							local cands = {}
+							for i = 1, math.min(#g.all, 32) do
+								local nname = g.all[i]
+								local nobj = prx.proxies[nname]
+								local delay = 0
+								if nobj and type(nobj.history) == "table" and #nobj.history > 0 then
+									delay = tonumber(nobj.history[#nobj.history].delay) or 0
+								end
+								cands[#cands + 1] = {
+									name = nname,
+									delay = delay,
+								}
+							end
+							groups[#groups + 1] = {
+								name = gname,
+								type = gtype,
+								now = g.now or "",
+								candidates = cands,
+							}
+						end
+					end
+				end
+
+				for _, gname in ipairs(priority) do
+					add_group(gname)
+				end
+				if #groups == 0 then
+					for gname, _ in pairs(prx.proxies) do
+						if gname ~= "GLOBAL" then
+							add_group(gname)
+						end
+						if #groups >= 8 then break end
+					end
+				end
+			end
+		end
+	end
+
+	if live_node_count == 0 then
+		live_node_count = count_subscription_nodes(read_file_str(PROVIDER_FILE_PATH))
+	end
+
+	local starting = enabled and (not api_ready) and (pid ~= "" or init_busy)
+
+	local res = {
+		enabled = enabled,
+		running = api_ready,
+		starting = starting,
+		mode = mode,
+		cnPort = tonumber(cn_port) or 9090,
+		secret = secret,
+		subName = sub_name,
+		subUrl = sub_url,
+		nodeCount = live_node_count,
+		subUpdatedAt = sub_updated_at,
+		subUsedGb = sub_used_gb,
+		subTotalGb = sub_total_gb,
+		subExpireStr = sub_expire_str,
+		groups = groups,
+	}
+	if not starting then
+		write_file_atomic(MIHOMO_CACHE_PATH, jsonc.stringify(res))
+	end
+	return res
+end
+
+local function get_lan_and_firewall(u)
+	local static_leases = {}
+	u:foreach("dhcp", "host", function(s)
+		if s.mac and s.ip then
+			static_leases[#static_leases + 1] = {
+				id = s[".name"],
+				name = s.name or "静态设备",
+				mac = tostring(s.mac):upper(),
+				ip = s.ip,
+			}
+		end
+	end)
+
+	local redirects = {}
+	u:foreach("firewall", "redirect", function(s)
+		if (s.target or "DNAT") == "DNAT" then
+			redirects[#redirects + 1] = {
+				id = s[".name"],
+				name = s.name or "端口映射",
+				proto = s.proto or "tcp udp",
+				srcDport = s.src_dport or "",
+				destIp = s.dest_ip or "",
+				destPort = s.dest_port or s.src_dport or "",
+				enabled = (s.enabled ~= "0"),
+			}
+		end
+	end)
+
+	local dmz_ip = ""
+	u:foreach("firewall", "redirect", function(s)
+		if s.name == "Air6_DMZ" then
+			dmz_ip = s.dest_ip or ""
+		end
+	end)
+
+	local flow_sw = false
+	local syn_flood = true
+	local drop_invalid = false
+	u:foreach("firewall", "defaults", function(s)
+		flow_sw = (s.flow_offloading == "1" or s.flow_offloading_hw == "1")
+		syn_flood = (s.syn_flood == "1" or s.syn_flood_protect == "1")
+		drop_invalid = (s.drop_invalid == "1")
+	end)
+
+	local wan_ping = false
+	u:foreach("firewall", "rule", function(s)
+		if s.name == "Allow-Ping" and s.src == "wan" then
+			wan_ping = (s.enabled ~= "0" and s.target == "ACCEPT")
+		end
+	end)
+
+	local dns_list = u:get("network", "lan", "dns")
+	local dns1, dns2 = "", ""
+	if type(dns_list) == "table" then
+		dns1 = dns_list[1] or ""
+		dns2 = dns_list[2] or ""
+	elseif type(dns_list) == "string" then
+		dns1, dns2 = dns_list:match("^(%S+)%s*(%S*)$")
+	end
+
+	return {
+		ipaddr = u:get("network", "lan", "ipaddr") or "192.168.1.100",
+		netmask = u:get("network", "lan", "netmask") or "255.255.255.0",
+		dhcpIgnore = (u:get("dhcp", "lan", "ignore") == "1"),
+		dhcpStart = tonumber(u:get("dhcp", "lan", "start") or "100") or 100,
+		dhcpLimit = tonumber(u:get("dhcp", "lan", "limit") or "150") or 150,
+		dhcpLeasetime = u:get("dhcp", "lan", "leasetime") or "12h",
+		ipv6Ra = (u:get("dhcp", "lan", "ra") or "server") ~= "disabled",
+		dns1 = dns1 or "",
+		dns2 = dns2 or "",
+		staticLeases = static_leases,
+	}, {
+		synFlood = syn_flood,
+		dropInvalid = drop_invalid,
+		wanPing = wan_ping,
+		flowOffloading = flow_sw,
+		dmzIp = dmz_ip,
+		portForwards = redirects,
+	}
+end
+
+local get_unread_sms_count
+
+local function get_system_summary(rt)
+	local mem_raw = read_file_str("/proc/meminfo") or ""
+	local mem_tot_kb = tonumber(mem_raw:match("MemTotal:%s*(%d+)")) or 1048576
+	local mem_avail_kb = tonumber(mem_raw:match("MemAvailable:%s*(%d+)")) or 524288
+	local ram_total = math.floor(mem_tot_kb / 1024 + 0.5)
+	local ram_used = math.max(1, math.floor((mem_tot_kb - mem_avail_kb) / 1024 + 0.5))
+	local ram_pct = math.floor((ram_used * 1000 / math.max(1, ram_total)) + 0.5) / 10
+
+	local load_raw = read_file_str("/proc/loadavg") or "0.10 0.10 0.10"
+	local l1, l2, l3 = load_raw:match("^([%d%.]+)%s+([%d%.]+)%s+([%d%.]+)")
+	local load_str = string.format("%s / %s / %s", l1 or "0.10", l2 or "0.10", l3 or "0.10")
+
+	local cmdline = read_file_str("/proc/cmdline") or ""
+	local slot = cmdline:match("bootslot=([ab])") or "b"
+	local slot_label = (slot == "b") and "Slot B" or "Slot A"
+
+	local df_line = exec_trim("df -m /overlay | awk 'NR==2 {print $2, $3, $4}'")
+	local ov_tot, ov_used, ov_free = df_line:match("^(%d+)%s+(%d+)%s+(%d+)$")
+	local ov_tot_gb = string.format("%.2f", (tonumber(ov_tot) or 2600) / 1024)
+	local ov_free_gb = string.format("%.2f", (tonumber(ov_free) or 2300) / 1024)
+
+	local sec = rt.uptimeSec or 0
+	local days = math.floor(sec / 86400)
+	local hrs = math.floor((sec % 86400) / 3600)
+	local mins = math.floor((sec % 3600) / 60)
+	local up_str = days > 0 and string.format("%d天 %d小时 %d分", days, hrs, mins)
+		or (hrs > 0 and string.format("%d小时 %d分", hrs, mins) or string.format("%d分钟", math.max(1, mins)))
+
+	local unread_sms = get_unread_sms_count()
+	local watchdog_ok = (exec_trim("pgrep -f air6-netwatch") ~= "")
+	local eng_open = false
+	if nixio.fs.stat("/var/run/dropbear_eng.unlocked") and exec_trim("pgrep dropbear") ~= "" then
+		local u_raw = read_file_str("/var/run/dropbear_eng.unlocked")
+		local u_tbl = u_raw and jsonc.parse(u_raw) or nil
+		if type(u_tbl) == "table" and tonumber(u_tbl.expiresAt) and os.time() < tonumber(u_tbl.expiresAt) then
+			eng_open = true
+		end
+	end
+
+	return {
+		distro = "SoftBank AirOS Pro 2.4 (Commercial)",
+		kernel = "Linux " .. exec_trim("uname -r"),
+		soc = "MediaTek T830 (MT6990 四核 A55)",
+		activeSlot = slot_label,
+		uptimeStr = up_str,
+		loadAvg = load_str,
+		cpuPct = rt.cpuPct,
+		ramUsedMb = ram_used,
+		ramTotalMb = ram_total,
+		ramPct = ram_pct,
+		overlayFreeText = ov_free_gb .. " / " .. ov_tot_gb .. " GB",
+		watchdogRunning = watchdog_ok,
+		engMaintOpen = eng_open,
+		ownerMode = IS_OWNER_UNIT,
+		unreadSms = unread_sms,
+		temps = get_thermals(),
+	}
+end
+
+-- ============================================================================
+-- Native 3GPP SMS Engine (PDU Decoder, Multi-Part Reassembler & SQLite Store)
+-- ============================================================================
+local SMS_DB_PATH = "/etc/wind/sms.db"
+local SMS_SYNC_LOCK = "/tmp/air6_sms_sync.lock"
+local SMS_SYNC_STAMP = "/tmp/air6_sms_sync.stamp"
+local SMS_PENDING_PATH = "/tmp/air6_sms_pending.json"
+local SMS_REF_SEQ_PATH = "/etc/wind/sms_ref.seq"
+
+local function ensure_sms_db()
+	os.execute("mkdir -p /etc/wind")
+	if not nixio.fs.stat(SMS_DB_PATH) then
+		local init_sql = [[
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS sms (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL,
+  phone TEXT,
+  sms_index TEXT,
+  timestamp INTEGER,
+  text TEXT,
+  read INTEGER DEFAULT 0,
+  forward INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sms_timestamp ON sms(timestamp);
+CREATE INDEX IF NOT EXISTS idx_sms_read ON sms(read);
+CREATE INDEX IF NOT EXISTS idx_sms_phone ON sms(phone);
+]]
+		sys.exec("sqlite3 -cmd '.timeout 3000' " .. SMS_DB_PATH .. " " .. sh_quote(init_sql) .. " >/dev/null 2>&1")
+	end
+end
+
+local function sqlite_exec(sql)
+	ensure_sms_db()
+	return sys.exec("sqlite3 -cmd '.timeout 3000' -separator '|' " .. SMS_DB_PATH .. " " .. sh_quote(sql) .. " 2>/dev/null") or ""
+end
+
+local function str_to_hex(s)
+	return ((s or ""):gsub(".", function(c)
+		return string.format("%02X", string.byte(c))
+	end))
+end
+
+local function acquire_sms_lock(max_wait_ms)
+	local waited = 0
+	local limit = max_wait_ms or 4000
+	while waited <= limit do
+		local st = nixio.fs.stat(SMS_SYNC_LOCK)
+		if st and (os.time() - (st.mtime or 0)) > 22 then
+			nixio.fs.rmdir(SMS_SYNC_LOCK)
+		end
+		if nixio.fs.mkdir(SMS_SYNC_LOCK) then
+			return true
+		end
+		sleep_ms(120)
+		waited = waited + 120
+	end
+	return false
+end
+
+local function release_sms_lock()
+	nixio.fs.rmdir(SMS_SYNC_LOCK)
+end
+
+local function codepoint_to_utf8(cp)
+	if not cp or cp < 0 then return "" end
+	if cp < 0x80 then
+		return string.char(cp)
+	elseif cp < 0x800 then
+		return string.char(
+			0xC0 + math.floor(cp / 64),
+			0x80 + (cp % 64)
+		)
+	elseif cp < 0x10000 then
+		return string.char(
+			0xE0 + math.floor(cp / 4096),
+			0x80 + (math.floor(cp / 64) % 64),
+			0x80 + (cp % 64)
+		)
+	elseif cp <= 0x10FFFF then
+		return string.char(
+			0xF0 + math.floor(cp / 262144),
+			0x80 + (math.floor(cp / 4096) % 64),
+			0x80 + (math.floor(cp / 64) % 64),
+			0x80 + (cp % 64)
+		)
+	end
+	return "?"
+end
+
+local GSM7_BASIC = {
+	[0] = "@", "£", "$", "¥", "è", "é", "ù", "ì", "ò", "Ç", "\n", "Ø", "ø", "\r", "Å", "å",
+	"Δ", "_", "Φ", "Γ", "Λ", "Ω", "Π", "Ψ", "Σ", "Θ", "Ξ", "\27", "Æ", "æ", "ß", "É",
+	" ", "!", "\"", "#", "¤", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
+	"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?",
+	"¡", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+	"P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "Ä", "Ö", "Ñ", "Ü", "§",
+	"¿", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+	"p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "ä", "ö", "ñ", "ü", "à",
+}
+
+local GSM7_EXT = {
+	[0x0A] = "\f", [0x14] = "^", [0x28] = "{", [0x29] = "}", [0x2F] = "\\",
+	[0x3C] = "[", [0x3D] = "~", [0x3E] = "]", [0x40] = "|", [0x65] = "€",
+}
+
+local function hex_to_bytes(hex_s)
+	local b = {}
+	for pair in (hex_s or ""):gmatch("%x%x") do
+		b[#b + 1] = tonumber(pair, 16)
+	end
+	return b
+end
+
+local function gsm7_unpack_bytes(bytes, total_septets, skip_septets)
+	local out = {}
+	local esc = false
+	local start_k = skip_septets or 0
+	local end_k = (total_septets or 0) - 1
+	for k = start_k, end_k do
+		local bit_pos = k * 7
+		local byte_idx = math.floor(bit_pos / 8) + 1
+		local shift = bit_pos % 8
+		local b0 = bytes[byte_idx] or 0
+		local b1 = bytes[byte_idx + 1] or 0
+		local sep = math.floor((b0 + b1 * 256) / (2 ^ shift)) % 128
+		if esc then
+			out[#out + 1] = GSM7_EXT[sep] or GSM7_BASIC[sep] or " "
+			esc = false
+		elseif sep == 0x1B then
+			esc = true
+		else
+			out[#out + 1] = GSM7_BASIC[sep] or ""
+		end
+	end
+	return table.concat(out)
+end
+
+local function ucs2_bytes_to_utf8(bytes, start_idx)
+	local out = {}
+	local i = start_idx or 1
+	local n = #bytes
+	while i + 1 <= n do
+		local w1 = bytes[i] * 256 + bytes[i + 1]
+		if w1 == 0 then
+			i = i + 2
+		elseif w1 >= 0xD800 and w1 <= 0xDBFF and (i + 3) <= n then
+			local w2 = bytes[i + 2] * 256 + bytes[i + 3]
+			if w2 >= 0xDC00 and w2 <= 0xDFFF then
+				local cp = 0x10000 + (w1 - 0xD800) * 1024 + (w2 - 0xDC00)
+				out[#out + 1] = codepoint_to_utf8(cp)
+				i = i + 4
+			else
+				out[#out + 1] = codepoint_to_utf8(w1)
+				i = i + 2
+			end
+		else
+			out[#out + 1] = codepoint_to_utf8(w1)
+			i = i + 2
+		end
+	end
+	return table.concat(out)
+end
+
+local function swap_bcd_byte(b)
+	local lo = b % 16
+	local hi = math.floor(b / 16)
+	if lo > 9 or hi > 9 then return 0 end
+	return lo * 10 + hi
+end
+
+local function parse_scts_epoch(bytes, pos)
+	if pos + 6 > #bytes then
+		return os.time()
+	end
+	local yr = 2000 + swap_bcd_byte(bytes[pos])
+	local mo = swap_bcd_byte(bytes[pos + 1])
+	local dy = swap_bcd_byte(bytes[pos + 2])
+	local hh = swap_bcd_byte(bytes[pos + 3])
+	local mm = swap_bcd_byte(bytes[pos + 4])
+	local ss = swap_bcd_byte(bytes[pos + 5])
+	local tz_b = bytes[pos + 6]
+	local tz_neg = (math.floor(tz_b / 8) % 2) == 1
+	local tz_quarters = (tz_b % 8) * 10 + math.floor(tz_b / 16)
+	local tz_sec = tz_quarters * 900
+	if tz_neg then tz_sec = -tz_sec end
+
+	if yr < 2020 or yr > 2037 or mo < 1 or mo > 12 or dy < 1 or dy > 31 then
+		return os.time()
+	end
+	-- Civil date -> days since 1970-01-01 (Howard Hinnant algorithm, exact & TZ-independent)
+	local y = yr - (mo <= 2 and 1 or 0)
+	local era = math.floor((y >= 0 and y or (y - 399)) / 400)
+	local yoe = y - era * 400
+	local m_adj = mo + (mo > 2 and -3 or 9)
+	local doy = math.floor((153 * m_adj + 2) / 5) + dy - 1
+	local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+	local days = era * 146097 + doe - 719468
+	local epoch = days * 86400 + hh * 3600 + mm * 60 + ss - tz_sec
+	if epoch <= 0 then return os.time() end
+	return epoch
+end
+
+local function decode_bcd_address(bytes, pos, num_digits, ton_npi)
+	local nbytes = math.ceil(num_digits / 2)
+	local ton = math.floor(ton_npi / 16) % 8
+	if ton == 5 then
+		-- Alphanumeric GSM 7-bit sender ID
+		local slice = {}
+		for i = 1, nbytes do
+			slice[i] = bytes[pos + i - 1] or 0
+		end
+		local nsep = math.floor((num_digits * 4) / 7)
+		return trim(gsm7_unpack_bytes(slice, nsep, 0)), pos + nbytes
+	end
+	local digits = {}
+	for i = 0, nbytes - 1 do
+		local b = bytes[pos + i] or 0xFF
+		local d1 = b % 16
+		local d2 = math.floor(b / 16)
+		if d1 <= 9 then digits[#digits + 1] = tostring(d1) end
+		if d2 <= 9 and #digits < num_digits then digits[#digits + 1] = tostring(d2) end
+	end
+	local num = table.concat(digits)
+	if ton == 1 and num ~= "" then
+		-- Normalize +86 domestic numbers cleanly or preserve international +
+		if num:sub(1, 2) == "86" and #num == 13 then
+			num = "+" .. num
+		else
+			num = "+" .. num
+		end
+	end
+	return num, pos + nbytes
+end
+
+local function decode_sms_pdu(hex_pdu)
+	local clean = (hex_pdu or ""):gsub("%s+", "")
+	if #clean < 16 or (#clean % 2) ~= 0 or clean:match("[^%x]") then
+		return nil
+	end
+	local bytes = hex_to_bytes(clean)
+	local n = #bytes
+	local pos = 1
+
+	-- 1. SMSC Header
+	local sca_len = bytes[pos] or 0
+	pos = pos + 1 + sca_len
+	if pos > n then return nil end
+
+	-- 2. First Octet
+	local fo = bytes[pos] or 0
+	pos = pos + 1
+	local mti = fo % 4
+	local udhi = (math.floor(fo / 64) % 2) == 1
+	local msg_type = (mti == 1) and "sent" or "received"
+
+	if mti == 1 then
+		-- SMS-SUBMIT: skip TP-MR
+		pos = pos + 1
+	end
+	if pos + 1 > n then return nil end
+
+	-- 3. Originating / Destination Address
+	local addr_digits = bytes[pos] or 0
+	local ton_npi = bytes[pos + 1] or 0x81
+	pos = pos + 2
+	local phone
+	phone, pos = decode_bcd_address(bytes, pos, addr_digits, ton_npi)
+	if pos + 1 > n then return nil end
+
+	-- 4. TP-PID & TP-DCS
+	local _pid = bytes[pos] or 0
+	local dcs = bytes[pos + 1] or 0
+	pos = pos + 2
+
+	-- 5. Timestamp (SMS-DELIVER) or Validity Period (SMS-SUBMIT)
+	local ts = os.time()
+	if mti == 0 then
+		ts = parse_scts_epoch(bytes, pos)
+		pos = pos + 7
+	elseif mti == 1 then
+		local vpf = math.floor(fo / 8) % 4
+		if vpf == 2 then
+			pos = pos + 1
+		elseif vpf == 1 or vpf == 3 then
+			pos = pos + 7
+		end
+	end
+	if pos > n then return nil end
+
+	-- 6. User Data Length & User Data (+ optional UDH concatenation header)
+	local udl = bytes[pos] or 0
+	pos = pos + 1
+	local ud = {}
+	for i = pos, n do
+		ud[#ud + 1] = bytes[i]
+	end
+
+	local concat_ref, concat_total, concat_seq = nil, 1, 1
+	local udh_total_bytes = 0
+	if udhi and #ud >= 1 then
+		local udhl = ud[1] or 0
+		if udhl > 0 and (1 + udhl) <= #ud then
+			udh_total_bytes = 1 + udhl
+			local up = 2
+			local uend = 1 + udhl
+			while up + 1 <= uend do
+				local iei = ud[up]
+				local iedl = ud[up + 1] or 0
+				if iei == 0x00 and iedl == 3 and (up + 4) <= uend then
+					concat_ref = ud[up + 2]
+					concat_total = ud[up + 3]
+					concat_seq = ud[up + 4]
+				elseif iei == 0x08 and iedl == 4 and (up + 5) <= uend then
+					concat_ref = ud[up + 2] * 256 + ud[up + 3]
+					concat_total = ud[up + 4]
+					concat_seq = ud[up + 5]
+				end
+				up = up + 2 + iedl
+			end
+		end
+	end
+
+	-- Determine alphabet: UCS-2 (UTF-16BE), 8-bit, or GSM 7-bit
+	local high_nibble = math.floor(dcs / 16)
+	local alpha_bits = math.floor(dcs / 4) % 4
+	local is_ucs2 = (alpha_bits == 2 and (high_nibble < 12)) or (dcs == 0x08) or (dcs == 0x18) or (dcs == 0x19)
+	local is_8bit = (alpha_bits == 1 and (high_nibble < 12)) or (high_nibble == 0x0F and (math.floor(dcs / 4) % 2 == 1))
+
+	local text = ""
+	if is_ucs2 then
+		text = ucs2_bytes_to_utf8(ud, udh_total_bytes + 1)
+	elseif is_8bit then
+		local chars = {}
+		for i = udh_total_bytes + 1, #ud do
+			if ud[i] > 0 then chars[#chars + 1] = string.char(ud[i]) end
+		end
+		text = table.concat(chars)
+	else
+		local skip_sep = 0
+		if udh_total_bytes > 0 then
+			skip_sep = math.ceil((udh_total_bytes * 8) / 7)
+		end
+		text = gsm7_unpack_bytes(ud, udl, skip_sep)
+	end
+
+	return {
+		type = msg_type,
+		phone = (phone ~= "" and phone) or "未知号码",
+		timestamp = ts,
+		text = text,
+		concatRef = concat_ref,
+		concatTotal = (concat_total and concat_total > 1) and concat_total or 1,
+		concatSeq = (concat_seq and concat_seq >= 1) and concat_seq or 1,
+	}
+end
+
+local function insert_sms_db(stype, phone, sms_idx, ts, text, is_read)
+	local p_hex = str_to_hex(tostring(phone or ""))
+	local idx_hex = str_to_hex(tostring(sms_idx or ""))
+	local t_hex = str_to_hex(tostring(text or ""))
+	local rd = is_read and 1 or 0
+	local t_epoch = tonumber(ts) or os.time()
+	-- Deduplicate identical received SMS within 180s window
+	if stype == "received" then
+		local dup_sql = string.format(
+			"SELECT id FROM sms WHERE type='received' AND phone=CAST(X'%s' AS TEXT) AND text=CAST(X'%s' AS TEXT) AND ABS(COALESCE(timestamp,0) - %d) <= 180 LIMIT 1;",
+			p_hex, t_hex, t_epoch
+		)
+		if trim(sqlite_exec(dup_sql)) ~= "" then
+			return false
+		end
+	end
+	local ins_sql = string.format(
+		"INSERT INTO sms (type, phone, sms_index, timestamp, text, read) VALUES ('%s', CAST(X'%s' AS TEXT), CAST(X'%s' AS TEXT), %d, CAST(X'%s' AS TEXT), %d);",
+		stype == "sent" and "sent" or "received", p_hex, idx_hex, t_epoch, t_hex, rd
+	)
+	sqlite_exec(ins_sql)
+	return true
+end
+
+local function query_atcid_commands(cmds, timeout_sec)
+	local sock = nixio.socket("inet", "stream")
+	if not sock then return nil end
+	sock:setopt("socket", "rcvtimeo", timeout_sec or 3)
+	sock:setopt("socket", "sndtimeo", 2)
+	if not sock:connect("127.0.0.1", 17171) then
+		sock:close()
+		return nil
+	end
+	local function read_until_done(loops)
+		local buf = ""
+		for _ = 1, (loops or 6) do
+			local chunk = sock:recv(4096)
+			if chunk and #chunk > 0 then
+				buf = buf .. chunk
+				if buf:find("\nOK\r") or buf:find("\nOK\n") or buf:match("^OK\r") or buf:find("ERROR") then
+					break
+				end
+			else
+				break
+			end
+		end
+		return buf
+	end
+	-- Clear any leftover prompt state
+	sock:send("\27\r\n")
+	sock:setopt("socket", "rcvtimeo", 1)
+	sock:recv(1024)
+	sock:setopt("socket", "rcvtimeo", timeout_sec or 3)
+
+	local outputs = {}
+	for _, c in ipairs(cmds) do
+		sock:send(c .. "\r\n")
+		outputs[#outputs + 1] = read_until_done(10)
+	end
+	sock:close()
+	return outputs
+end
+
+local function sync_modem_sms(force)
+	ensure_sms_db()
+	if not force then
+		local st = nixio.fs.stat(SMS_SYNC_STAMP)
+		if st and (os.time() - (st.mtime or 0)) < 8 then
+			return 0
+		end
+	end
+	if not acquire_sms_lock(force and 3500 or 400) then
+		return 0
+	end
+
+	local ok_run, imported_cnt = pcall(function()
+		write_file_atomic(SMS_SYNC_STAMP, tostring(os.time()))
+		local outs = query_atcid_commands({
+			'AT+CPMS="MT","MT","MT"',
+			"AT+CMGF=0",
+			"AT+CMGL=4",
+		}, 3)
+		local cmgl_raw = outs and outs[3] or ""
+		if cmgl_raw == "" then
+			at_cmd('AT+CPMS="MT","MT","MT"')
+			at_cmd("AT+CMGF=0")
+			cmgl_raw = at_cmd("AT+CMGL=4")
+		end
+
+		local entries = {}
+		local cur_idx, cur_stat = nil, nil
+		for raw_line in (cmgl_raw or ""):gmatch("[^\r\n]+") do
+			local line = trim(raw_line)
+			local idx_s, stat_s = line:match("^%+CMGL:%s*(%d+)%s*,%s*(%d+)")
+			if idx_s then
+				cur_idx = tonumber(idx_s)
+				cur_stat = tonumber(stat_s) or 1
+			elseif cur_idx and line:match("^[%x]+$") and #line >= 16 then
+				local decoded = decode_sms_pdu(line)
+				if decoded then
+					decoded.cmglIndex = cur_idx
+					decoded.cmglStat = cur_stat
+					entries[#entries + 1] = decoded
+				end
+				cur_idx = nil
+			end
+		end
+
+		if #entries == 0 then
+			return 0
+		end
+
+		local now = os.time()
+		local pending_raw = read_file_str(SMS_PENDING_PATH)
+		local pending_seen = (pending_raw and jsonc.parse(pending_raw)) or {}
+		if type(pending_seen) ~= "table" then pending_seen = {} end
+		local next_pending = {}
+
+		local singles = {}
+		local groups = {}
+		local group_order = {}
+
+		for _, e in ipairs(entries) do
+			if e.concatRef ~= nil and e.concatTotal > 1 then
+				local day_bucket = math.floor((e.timestamp or now) / 86400)
+				local gkey = string.format("%s|%d|%d|%d", e.phone, e.concatRef, e.concatTotal, day_bucket)
+				local g = groups[gkey]
+				if not g then
+					g = {
+						key = gkey,
+						phone = e.phone,
+						type = e.type,
+						total = e.concatTotal,
+						timestamp = e.timestamp,
+						parts = {},
+						indices = {},
+					}
+					groups[gkey] = g
+					group_order[#group_order + 1] = g
+				end
+				if e.timestamp and e.timestamp > g.timestamp then
+					g.timestamp = e.timestamp
+				end
+				g.parts[e.concatSeq] = e.text
+				g.indices[#g.indices + 1] = e.cmglIndex
+			else
+				singles[#singles + 1] = e
+			end
+		end
+
+		local del_indices = {}
+		local imported = 0
+
+		for _, e in ipairs(singles) do
+			local is_sent = (e.type == "sent" or e.cmglStat == 2 or e.cmglStat == 3)
+			if insert_sms_db(is_sent and "sent" or "received", e.phone, tostring(e.cmglIndex), e.timestamp, e.text, is_sent) then
+				imported = imported + 1
+			end
+			del_indices[#del_indices + 1] = e.cmglIndex
+		end
+
+		for _, g in ipairs(group_order) do
+			local got_cnt = 0
+			for s = 1, g.total do
+				if g.parts[s] ~= nil then got_cnt = got_cnt + 1 end
+			end
+			local first_seen = tonumber(pending_seen[g.key]) or now
+			local age_wait = now - first_seen
+			local msg_age = math.abs(now - (g.timestamp or now))
+
+			if got_cnt >= g.total or age_wait >= 25 or msg_age >= 120 then
+				local buf = {}
+				for s = 1, g.total do
+					if g.parts[s] then
+						buf[#buf + 1] = g.parts[s]
+					end
+				end
+				local merged_text = table.concat(buf)
+				local idx_csv = table.concat(g.indices, ",")
+				if merged_text ~= "" then
+					-- If only tail part(s) (seq >= 2) were orphaned in modem because legacy daemon imported part 1 earlier,
+					-- stitch onto matching part 1 row if same sender and missing part 1
+					local stitched = false
+					if g.parts[1] == nil and g.parts[2] ~= nil then
+						local p_hex = str_to_hex(g.phone)
+						local cand_raw = sqlite_exec(string.format(
+							"SELECT id, hex(COALESCE(text,'')) FROM sms WHERE type='received' AND phone=CAST(X'%s' AS TEXT) ORDER BY id DESC LIMIT 5;",
+							p_hex
+						))
+						for cline in cand_raw:gmatch("[^\n]+") do
+							local cid, chex = cline:match("^(%d+)|([%x]+)$")
+							if cid and chex then
+								local ctxt = chex:gsub("(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+								if #ctxt >= 55 and not ctxt:find(merged_text, 1, true) and ctxt:match("[A-Za-z0-9/:%.]$") then
+									local full_hex = str_to_hex(ctxt .. merged_text)
+									sqlite_exec(string.format("UPDATE sms SET text=CAST(X'%s' AS TEXT) WHERE id=%d;", full_hex, tonumber(cid)))
+									stitched = true
+									imported = imported + 1
+									break
+								end
+							end
+						end
+					end
+					if not stitched then
+						local is_sent = (g.type == "sent")
+						if insert_sms_db(is_sent and "sent" or "received", g.phone, idx_csv, g.timestamp, merged_text, is_sent) then
+							imported = imported + 1
+						end
+					end
+				end
+				for _, ix in ipairs(g.indices) do
+					del_indices[#del_indices + 1] = ix
+				end
+			else
+				next_pending[g.key] = first_seen
+			end
+		end
+
+		write_file_atomic(SMS_PENDING_PATH, jsonc.stringify(next_pending))
+
+		if #del_indices > 0 then
+			table.sort(del_indices)
+			local del_cmds = { 'AT+CPMS="MT","MT","MT"' }
+			for _, ix in ipairs(del_indices) do
+				del_cmds[#del_cmds + 1] = string.format("AT+CMGD=%d,0", ix)
+			end
+			if not query_atcid_commands(del_cmds, 2) then
+				for _, ix in ipairs(del_indices) do
+					at_cmd(string.format("AT+CMGD=%d,0", ix))
+				end
+			end
+		end
+
+		return imported
+	end)
+
+	release_sms_lock()
+	return ok_run and (imported_cnt or 0) or 0
+end
+
+get_unread_sms_count = function()
+	sync_modem_sms(false)
+	return tonumber(trim(sqlite_exec("SELECT COUNT(*) FROM sms WHERE read=0;"))) or 0
+end
+
+local function list_sms()
+	sync_modem_sms(true)
+	-- Use hex(text) in sqlite3 so multi-line UTF-8 SMS never breaks row delimiters
+	local sql = "SELECT id, type, COALESCE(phone,''), COALESCE(timestamp,0), COALESCE(read,0), hex(COALESCE(text,'')) FROM sms ORDER BY timestamp DESC, id DESC LIMIT 100;"
+	local raw = sqlite_exec(sql)
+	local list = {}
+	for line in raw:gmatch("[^\n]+") do
+		local id, stype, phone, ts, rd, hex_txt = line:match("^(%d+)|([^|]*)|([^|]*)|(%-?%d+)|(%d+)|([%x]*)$")
+		if id then
+			local txt = (hex_txt or ""):gsub("(%x%x)", function(h)
+				return string.char(tonumber(h, 16))
+			end)
+			local ts_num = tonumber(ts) or 0
+			if ts_num > 1000000000000 then ts_num = math.floor(ts_num / 1000) end
+			list[#list + 1] = {
+				id = tonumber(id),
+				type = stype ~= "" and stype or "received",
+				phone = phone,
+				timestamp = ts_num,
+				timeStr = ts_num > 0 and os.date("%Y-%m-%d %H:%M", ts_num) or "--",
+				read = (tonumber(rd) == 1),
+				text = txt,
+			}
+		end
+	end
+	return list
+end
+
+-- ============================================================================
+-- Native 5G VoNR / VoLTE Telephony & MT6990 AFE Crossbar Audio Engine
+-- ============================================================================
+local TELEPHONY_STATE_PATH = "/etc/wind/telephony_state.json"
+local CALL_HISTORY_PATH = "/etc/wind/call_history.json"
+local TONE_WAV_PATH = "/etc/audio/tone/air6_tone_16k_mono.wav"
+local VOICE_ACTIVE_FLAG = "/var/run/air6_voice_active.flag"
+
+local CALL_STATE_LABELS = {
+	[0] = "通话中",
+	[1] = "通话保持",
+	[2] = "拨号呼叫中",
+	[3] = "对方振铃中",
+	[4] = "来电振铃",
+	[5] = "呼叫等待",
+}
+
+local function read_telephony_state()
+	local raw = read_file_str(TELEPHONY_STATE_PATH)
+	local parsed = raw and jsonc.parse(raw)
+	if type(parsed) ~= "table" then parsed = {} end
+	return {
+		volumeLevel = math.max(1, math.min(7, tonumber(parsed.volumeLevel) or 5)),
+		imsApn = tostring(parsed.imsApn or "ims"),
+		imsUserDisabled = (parsed.imsUserDisabled == true),
+		lastDtmf = tostring(parsed.lastDtmf or ""),
+		lastDetect = tostring(parsed.lastDetect or ""),
+	}
+end
+
+local function save_telephony_state(st)
+	os.execute("mkdir -p /etc/wind")
+	write_file_atomic(TELEPHONY_STATE_PATH, jsonc.stringify(st))
+end
+
+local function read_call_history()
+	local raw = read_file_str(CALL_HISTORY_PATH)
+	local parsed = raw and jsonc.parse(raw)
+	if type(parsed) == "table" then
+		return parsed
+	end
+	return {}
+end
+
+local function append_call_history(entry)
+	os.execute("mkdir -p /etc/wind")
+	local list = read_call_history()
+	local now = os.time()
+	table.insert(list, 1, {
+		id = string.format("%d-%d", now, nixio.getpid()),
+		phone = tostring(entry.phone or "未知号码"),
+		direction = tostring(entry.direction or "MO"),
+		status = tostring(entry.status or "dialed"),
+		note = tostring(entry.note or ""),
+		timestamp = now,
+		timeStr = os.date("%Y-%m-%d %H:%M:%S", now),
+	})
+	while #list > 30 do
+		table.remove(list)
+	end
+	write_file_atomic(CALL_HISTORY_PATH, jsonc.stringify(list))
+	return list
+end
+
+-- Non-hanging command runner (guards against POSIX semaphore deadlock in mtk_phonecall)
+local function exec_with_timeout(cmd, timeout_ms)
+	local rfd, wfd = nixio.pipe()
+	if not rfd then
+		return exec_trim(cmd), true
+	end
+	local pid = nixio.fork()
+	if pid == 0 then
+		rfd:close()
+		nixio.dup(wfd, nixio.stdout)
+		nixio.dup(wfd, nixio.stderr)
+		wfd:close()
+		nixio.exec("/bin/sh", "-c", cmd)
+		os.exit(127)
+	end
+	wfd:close()
+	rfd:setblocking(false)
+	local chunks = {}
+	local elapsed = 0
+	local limit = timeout_ms or 1500
+	local finished = false
+	while elapsed <= limit do
+		local c = rfd:read(4096)
+		if c and #c > 0 then
+			chunks[#chunks + 1] = c
+		end
+		local wpid = nixio.waitpid(pid, "nohang")
+		if wpid and wpid > 0 then
+			local tail_c = rfd:read(4096)
+			if tail_c and #tail_c > 0 then chunks[#chunks + 1] = tail_c end
+			finished = true
+			break
+		end
+		sleep_ms(30)
+		elapsed = elapsed + 30
+	end
+	rfd:close()
+	if not finished then
+		pcall(nixio.kill, pid, 9)
+		pcall(nixio.waitpid, pid, "nohang")
+		return "", false
+	end
+	return trim(table.concat(chunks)), true
+end
+
+local function recover_audio_ctrl_service()
+	os.execute("/etc/init.d/audio-ctrl-service stop >/dev/null 2>&1; rm -f /dev/shm/AUDIO_CTRL_SERVICE* /tmp/audio_ctrl_service/*; /etc/init.d/audio-ctrl-service start >/dev/null 2>&1")
+	sleep_ms(300)
+end
+
+local function amixer_phonecall(subcmd)
+	local out, ok = exec_with_timeout("amixer -D mtk_phonecall " .. subcmd, 1500)
+	if not ok then
+		recover_audio_ctrl_service()
+		out = select(1, exec_with_timeout("amixer -D mtk_phonecall " .. subcmd, 1500))
+	end
+	return out or ""
+end
+
+local function read_amixer_enum_on(numid)
+	local out = amixer_phonecall("cget numid=" .. tostring(numid))
+	local v = out:match(":%s*values=(%d+)")
+	return v == "1"
+end
+
+-- Activate Speech DSP + MT6990 AFE Crossbar (MD800 PCM_2 <-> Linux UL2 hw:0,6 & DL2 hw:0,2)
+local function activate_voice_audio_path(vol_level, keep_mute_state)
+	write_file_atomic(VOICE_ACTIVE_FLAG, tostring(os.time()))
+	amixer_phonecall("cset numid=1 1")
+	local v = math.max(1, math.min(7, tonumber(vol_level) or 5))
+	amixer_phonecall("cset numid=3 " .. tostring(v))
+	if not keep_mute_state then
+		amixer_phonecall("cset numid=10 0")
+		amixer_phonecall("cset numid=11 0")
+	end
+	-- Isolate unconnected SLIC ETDM pins and bridge PCM_2 <-> UL2/DL2 DMA
+	os.execute(table.concat({
+		"amixer -c 0 cset numid=155 off >/dev/null 2>&1",
+		"amixer -c 0 cset numid=156 off >/dev/null 2>&1",
+		"amixer -c 0 cset numid=157 off >/dev/null 2>&1",
+		"amixer -c 0 cset numid=49 on >/dev/null 2>&1",
+		"amixer -c 0 cset numid=64 on >/dev/null 2>&1",
+		"amixer -c 0 cset numid=154 on >/dev/null 2>&1",
+		"amixer -c 0 cset numid=162 on >/dev/null 2>&1",
+	}, "; "))
+end
+
+local function deactivate_voice_audio_path()
+	os.remove(VOICE_ACTIVE_FLAG)
+	os.execute(table.concat({
+		"if [ -f /var/run/air6_voice_dl.pid ]; then kill $(cat /var/run/air6_voice_dl.pid) 2>/dev/null; rm -f /var/run/air6_voice_dl.pid; fi",
+		"if [ -f /var/run/air6_voice_uld.pid ]; then kill $(cat /var/run/air6_voice_uld.pid) 2>/dev/null; rm -f /var/run/air6_voice_uld.pid; fi",
+		"amixer -c 0 cset numid=49 off >/dev/null 2>&1",
+		"amixer -c 0 cset numid=64 off >/dev/null 2>&1",
+		"amixer -c 0 cset numid=154 off >/dev/null 2>&1",
+		"amixer -c 0 cset numid=162 off >/dev/null 2>&1",
+	}, "; "))
+	amixer_phonecall("cset numid=1 0")
+end
+
+local function parse_mipc_call_status(raw)
+	local s = trim(raw or "")
+	local res_code = tonumber(s:match("result:(%d+)")) or 0
+	local count = tonumber(s:match("count:(%d+)")) or 0
+	local states = {}
+	for idx, st in s:gmatch("call_state%[(%d+)%]:(%d+)") do
+		states[tonumber(idx) + 1] = tonumber(st)
+	end
+	return res_code, count, states, s
+end
+
+local function get_telephony_summary_fast()
+	local raw = exec_trim("mipc_wan_cli --get_call_status")
+	local _, count, states = parse_mipc_call_status(raw)
+	local has_incoming = false
+	local primary_label = "空闲待机"
+	if count > 0 then
+		local first_st = states[1] or 0
+		primary_label = CALL_STATE_LABELS[first_st] or "通话进行中"
+		for _, st in pairs(states) do
+			if st == 4 or st == 5 then
+				has_incoming = true
+				primary_label = CALL_STATE_LABELS[st]
+				break
+			end
+		end
+	elseif nixio.fs.stat(VOICE_ACTIVE_FLAG) then
+		deactivate_voice_audio_path()
+	end
+	return {
+		activeCallCount = count,
+		hasIncoming = has_incoming,
+		primaryStateLabel = primary_label,
+	}
+end
+
+local function collect_telephony_status(include_clcc)
+	local ims_cfg_raw = exec_trim("mipc_wan_cli --ims_get_config")
+	local ims_reg_raw = exec_trim("mipc_wan_cli --ims_get_status")
+	local ims_mode = ims_cfg_raw:match("On%((%d+)%)")
+	local ims_enabled = (ims_mode ~= nil) or (ims_cfg_raw:find("On", 1, true) ~= nil)
+	local ims_registered = (ims_reg_raw == "Registered") or (ims_reg_raw:find(": Registered", 1, true) ~= nil)
+
+	local call_raw = exec_trim("mipc_wan_cli --get_call_status")
+	local res_code, count, mipc_states, clean_call_raw = parse_mipc_call_status(call_raw)
+
+	local calls = {}
+	if count > 0 or include_clcc then
+		local clcc = at_cmd("AT+CLCC")
+		for line in clcc:gmatch("[^\n]+") do
+			local cid, dir, stat, mode, mpty, num = line:match('%+CLCC:%s*(%d+),(%d+),(%d+),(%d+),(%d+),"([^"]*)"')
+			if not cid then
+				cid, dir, stat, mode, mpty = line:match("%+CLCC:%s*(%d+),(%d+),(%d+),(%d+),(%d+)")
+				num = ""
+			end
+			if cid then
+				local st_num = tonumber(stat) or 0
+				calls[#calls + 1] = {
+					id = tonumber(cid) or (#calls + 1),
+					direction = (tonumber(dir) == 1) and "MT" or "MO",
+					stateCode = st_num,
+					stateLabel = CALL_STATE_LABELS[st_num] or ("状态 " .. tostring(st_num)),
+					number = (num and num ~= "") and num or "未知号码",
+					multiparty = (tonumber(mpty) == 1),
+				}
+			end
+		end
+	end
+
+	-- Fallback if MIPC reports active call(s) before CLCC populates
+	if count > 0 and #calls == 0 then
+		for i = 1, count do
+			local st_num = mipc_states[i] or 0
+			calls[#calls + 1] = {
+				id = i,
+				direction = (st_num == 4 or st_num == 5) and "MT" or "MO",
+				stateCode = st_num,
+				stateLabel = CALL_STATE_LABELS[st_num] or "通话中",
+				number = "语音通道 #" .. tostring(i),
+				multiparty = false,
+			}
+		end
+	end
+
+	local has_incoming = false
+	local has_connected_or_dialing = false
+	for _, c in ipairs(calls) do
+		if c.stateCode == 4 or c.stateCode == 5 then
+			has_incoming = true
+		elseif c.stateCode == 0 or c.stateCode == 2 or c.stateCode == 3 then
+			has_connected_or_dialing = true
+		end
+	end
+
+	local saved = read_telephony_state()
+	local active_cnt = math.max(count, #calls)
+
+	-- Auto-activate Speech DSP & AFE Crossbar when a call connects/dials, and auto-release when call ends!
+	local speech_on = read_amixer_enum_on(1)
+	if active_cnt > 0 and has_connected_or_dialing and not speech_on then
+		activate_voice_audio_path(saved.volumeLevel, true)
+		speech_on = read_amixer_enum_on(1)
+	elseif active_cnt == 0 and nixio.fs.stat(VOICE_ACTIVE_FLAG) then
+		deactivate_voice_audio_path()
+		speech_on = false
+	end
+
+	local ul_muted = read_amixer_enum_on(11)
+	local dl_muted = read_amixer_enum_on(10)
+	local speech_daemon_ok = (exec_trim("pgrep -f '/usr/bin/speech_daemon'") ~= "")
+		and (exec_trim("pgrep -f '/usr/bin/audio-ctrl-service'") ~= "")
+
+	return {
+		imsEnabled = ims_enabled,
+		imsModeText = ims_enabled and ("已开启 (模式 " .. (ims_mode or "3") .. ")") or "已关闭",
+		imsRegistered = ims_registered,
+		imsStatusText = ims_registered and "已注册 (5G VoNR / VoLTE 高清语音可用)" or "未注册 (当前 SIM 卡未激活 IMS 语音承载)",
+		activeCallCount = active_cnt,
+		hasIncoming = has_incoming,
+		callResultCode = res_code,
+		callStatusRaw = clean_call_raw ~= "" and clean_call_raw or "result:0,count:0",
+		activeCalls = calls,
+		speechDaemonRunning = speech_daemon_ok,
+		speechOn = speech_on,
+		ulMuted = ul_muted,
+		dlMuted = dl_muted,
+		volumeLevel = saved.volumeLevel,
+		imsApn = saved.imsApn,
+		lastDtmf = saved.lastDtmf,
+		lastDetect = saved.lastDetect,
+		history = read_call_history(),
+	}
+end
+
+local function u16le(n)
+	local v = math.floor(n) % 65536
+	return string.char(v % 256, math.floor(v / 256))
+end
+
+local function u32le(n)
+	local v = math.floor(n)
+	local b1 = v % 256; v = math.floor(v / 256)
+	local b2 = v % 256; v = math.floor(v / 256)
+	local b3 = v % 256; v = math.floor(v / 256)
+	local b4 = v % 256
+	return string.char(b1, b2, b3, b4)
+end
+
+local function ensure_test_tone_wav()
+	if nixio.fs.stat(TONE_WAV_PATH) then
+		return TONE_WAV_PATH
+	end
+	os.execute("mkdir -p /etc/audio/tone")
+	local rate = 16000
+	local samples = 9600 -- 0.6s S16_LE Mono
+	local data_bytes = samples * 2
+	local chunks = {
+		"RIFF", u32le(36 + data_bytes), "WAVE",
+		"fmt ", u32le(16), u16le(1), u16le(1), u32le(rate), u32le(rate * 2), u16le(2), u16le(16),
+		"data", u32le(data_bytes),
+	}
+	for i = 0, samples - 1 do
+		local env = math.min(1.0, i / 800.0, (samples - i) / 1200.0)
+		local val = math.floor(8500 * env * (0.65 * math.sin(2 * math.pi * 440 * i / rate) + 0.35 * math.sin(2 * math.pi * 880 * i / rate)))
+		if val < 0 then val = val + 65536 end
+		chunks[#chunks + 1] = u16le(val)
+	end
+	write_file_atomic(TONE_WAV_PATH, table.concat(chunks))
+	os.execute("ln -sf " .. TONE_WAV_PATH .. " /bin/tone.wav >/dev/null 2>&1")
+	return TONE_WAV_PATH
+end
+
+-- ============================================================================
+-- Cell Tower Detailed Scanner, 4-Antenna MIMO RX & Three-Carrier CA Optimizer
+-- ============================================================================
+local CELL_SCAN_CACHE_PATH = "/tmp/air6_cell_scan_cache.json"
+
+local function split_csv_preserve_empty(s)
+	local out = {}
+	local src = tostring(s or "") .. ","
+	for tok in src:gmatch("([^,]*),") do
+		out[#out + 1] = trim(tok):gsub('^"', ""):gsub('"$', "")
+	end
+	return out
+end
+
+local function is_valid_hex_field(h)
+	if not h or h == "" then return false end
+	local up = h:upper()
+	if up:match("^0*FFFF+$") then return false end
+	return up:match("^[%x]+$") ~= nil
+end
+
+local function mccmnc_to_carrier_key(mccmnc)
+	local m = tostring(mccmnc or "")
+	if m:match("^4600[02478]") or m == "46013" or m == "46020" then return "CMCC" end
+	if m == "46015" then return "CBN" end
+	if m:match("^4600[169]") or m == "46010" then return "CU" end
+	if m:match("^4600[35]") or m == "46011" or m == "46012" then return "CT" end
+	return "UNKNOWN"
+end
+
+local function resolve_cell_spectrum(act_num, band_hint, arfcn_num, bw_code)
+	local act = tonumber(act_num) or 11
+	local a = tonumber(arfcn_num) or 0
+	local b = tonumber(band_hint) or 0
+
+	if act == 7 then
+		local lte_b = b
+		local freq = 0.0
+		if lte_b <= 0 then
+			if a >= 0 and a <= 599 then lte_b = 1; freq = 2110 + 0.1 * a
+			elseif a >= 1200 and a <= 1949 then lte_b = 3; freq = 1805 + 0.1 * (a - 1200)
+			elseif a >= 2400 and a <= 2649 then lte_b = 5; freq = 869 + 0.1 * (a - 2400)
+			elseif a >= 3450 and a <= 3799 then lte_b = 8; freq = 925 + 0.1 * (a - 3450)
+			elseif a >= 36200 and a <= 36349 then lte_b = 34; freq = 2010 + 0.1 * (a - 36200)
+			elseif a >= 38250 and a <= 38649 then lte_b = 39; freq = 1880 + 0.1 * (a - 38250)
+			elseif a >= 38650 and a <= 39649 then lte_b = 40; freq = 2300 + 0.1 * (a - 38650)
+			elseif a >= 39650 and a <= 41589 then lte_b = 41; freq = 2496 + 0.1 * (a - 39650)
+			else lte_b = 41; freq = 2600.0 end
+		end
+		return {
+			rat = "4G LTE",
+			band = "B" .. tostring(lte_b),
+			bandNum = lte_b,
+			freqMhz = math.floor(freq * 100 + 0.5) / 100,
+			bwMhz = 20,
+			layerTag = "4G LTE 覆盖打底载波",
+			carrierOwner = "全网通用 LTE",
+			is100M = false,
+		}
+	end
+
+	if b <= 0 then
+		if a >= 499200 and a <= 538000 then b = 41
+		elseif a >= 620000 and a <= 653333 then b = 78
+		elseif a >= 653334 and a <= 680000 then b = 77
+		elseif a >= 693334 and a <= 733333 then b = 79
+		elseif a >= 151600 and a <= 160600 then b = 28
+		elseif a >= 422000 and a <= 434000 then b = 1
+		elseif a >= 361000 and a <= 376000 then b = 3
+		elseif a >= 185000 and a <= 192000 then b = 8
+		elseif a >= 173800 and a <= 178800 then b = 5
+		else b = 41 end
+	end
+
+	local freq_mhz = 0.0
+	if a > 0 and a < 600000 then
+		freq_mhz = math.floor((a * 0.005) * 100 + 0.5) / 100
+	elseif a >= 600000 then
+		freq_mhz = math.floor((3000.0 + (a - 600000) * 0.015) * 100 + 0.5) / 100
+	end
+
+	local bw_mhz = infer_nr_bw_mhz(b, a, bw_code)
+	local layer_tag = "5G SA 独立组网载波"
+	local owner = "5G NR"
+	if b == 41 then
+		owner = "中国移动 / 广电"
+		if a >= 499200 and a <= 526999 then
+			layer_tag = "2.6GHz 百兆主载波 (D1+D2 · 100MHz)"
+		elseif a >= 527000 and a <= 538000 then
+			layer_tag = "2.6GHz 负载均衡载波 (D3 · 60MHz)"
+		else
+			layer_tag = "2.6GHz TDD 高速载波"
+		end
+	elseif b == 78 then
+		if a >= 620000 and a <= 626666 then
+			owner = "联通 / 电信 / 广电共享"
+			layer_tag = "3.3GHz 室内共享百兆层 (100MHz)"
+		elseif a >= 626667 and a <= 633333 then
+			owner = "中国电信 / 联通共享"
+			layer_tag = "3.4GHz 百兆主载波 (C1 · 100MHz)"
+		elseif a >= 633334 and a <= 640000 then
+			owner = "中国联通 / 电信共享"
+			layer_tag = "3.5GHz 百兆主载波 (C2 · 100MHz)"
+		else
+			owner = "中国联通 / 电信"
+			layer_tag = "3.5GHz C-Band 高速层"
+		end
+	elseif b == 79 then
+		owner = "中国移动 / 电信"
+		layer_tag = "4.9GHz 场馆高密百兆层 (100MHz)"
+	elseif b == 28 then
+		owner = "中国广电 / 移动共享"
+		layer_tag = "700MHz 黄金低频广覆盖 (30MHz)"
+	elseif b == 1 then
+		owner = "中国联通 / 电信"
+		layer_tag = "2.1GHz FDD 跨频聚合层"
+	elseif b == 3 then
+		owner = "三网 FDD 重耕频段"
+		layer_tag = "1.8GHz FDD 广域辅载波"
+	elseif b == 8 then
+		owner = "中国移动 / 联通"
+		layer_tag = "900MHz 深度穿墙保上行"
+	elseif b == 77 then
+		owner = "国际漫游 / C-Band"
+		layer_tag = "3.7GHz 高速百兆层"
+	end
+
+	return {
+		rat = (act == 13) and "5G NSA" or "5G SA",
+		band = "n" .. tostring(b),
+		bandNum = b,
+		freqMhz = freq_mhz,
+		bwMhz = bw_mhz,
+		layerTag = layer_tag,
+		carrierOwner = owner,
+		is100M = (bw_mhz >= 100),
+	}
+end
+
+local function read_measured_perf_map()
+	local map = {}
+	local raw = read_file_str("/etc/air6-ca/perf")
+	if raw then
+		for line in raw:gmatch("[^\r\n]+") do
+			local a, p, mbps = line:match("^(%d+)%s+(%d+)%s+(%d+)")
+			if a and p and mbps then
+				map[a .. ":" .. p] = tonumber(mbps)
+			end
+		end
+	end
+	return map
+end
+
+local function read_known_ca_cells()
+	local list = {}
+	local raw = read_file_str("/etc/air6-ca/cells")
+	if raw then
+		for line in raw:gmatch("[^\r\n]+") do
+			local a, p = line:match("^(%d+)%s+(%d+)")
+			if a and p then
+				list[#list + 1] = { arfcn = tonumber(a), pci = tonumber(p) }
+			end
+		end
+	end
+	return list
+end
+
+local function parse_antenna_branches(edmf9_raw)
+	local branches = {}
+	local min_r, max_r = 999, -999
+	for line in tostring(edmf9_raw or ""):gmatch("[^\r\n]+") do
+		local rx_idx, rest = line:match('%+EDMFAPP:%s*6,9,"NR PCC RX(%d)",(.+)$')
+		if rx_idx and rest then
+			local f = split_csv_preserve_empty(rest)
+			local rssi = tonumber(f[3]) or -999
+			local sinr_v = tonumber(f[4]) or 0
+			local rsrp_v = tonumber(f[5]) or 0
+			if rsrp_v < 0 and rsrp_v >= -140 then
+				if rsrp_v < min_r then min_r = rsrp_v end
+				if rsrp_v > max_r then max_r = rsrp_v end
+				local idx_n = (tonumber(rx_idx) or 0) + 1
+				local ant_names = {
+					[1] = "天线 1 (主集 RX0)",
+					[2] = "天线 2 (分集 RX1)",
+					[3] = "天线 3 (MIMO RX2)",
+					[4] = "天线 4 (MIMO RX3)",
+				}
+				branches[#branches + 1] = {
+					id = "RX" .. tostring(rx_idx),
+					label = ant_names[idx_n] or ("天线 " .. tostring(idx_n)),
+					rsrp = rsrp_v,
+					sinr = sinr_v,
+					rssi = (rssi < 0 and rssi >= -130) and rssi or (rsrp_v + 9),
+				}
+			end
+		end
+	end
+	table.sort(branches, function(a, b) return a.id < b.id end)
+	local spread = (#branches >= 2 and max_r > -900 and min_r < 900) and (max_r - min_r) or 0
+	return branches, spread
+end
+
+local function sample_live_cells_once(source_label)
+	local ecell_raw = at_cmd("AT+ECELL")
+	local edmf4_raw = at_cmd("AT+EDMFAPP=6,4")
+	local edmf10_raw = at_cmd("AT+EDMFAPP=6,10")
+	local c5g_raw = at_cmd("AT+C5GREG=2;+C5GREG?;+C5GREG=0")
+	local serv_tac_hex, serv_cell_hex = c5g_raw:match('%+C5GREG:%s*%d+,%d+,"([^"]+)","([^"]+)"')
+
+	local edmf10_sig = {}
+	for line in edmf10_raw:gmatch("[^\r\n]+") do
+		local r_name, r_rest = line:match('%+EDMFAPP:%s*6,10,"([^"]+)",(.+)$')
+		if r_name and r_rest then
+			local f10 = split_csv_preserve_empty(r_rest)
+			local rp = tonumber(f10[3])
+			local sn = tonumber(f10[7])
+			edmf10_sig[trim(r_name)] = {
+				rsrp = (rp and rp >= -140 and rp <= -40) and rp or nil,
+				sinr = (sn and sn >= -30 and sn <= 50) and sn or nil,
+			}
+		end
+	end
+
+	-- Parse active PCC & SCCs from EDMFAPP=6,4
+	local active_by_key = {}
+	local pcc_arfcn, pcc_pci = 0, -1
+	for line in edmf4_raw:gmatch("[^\r\n]+") do
+		local role_raw, rest = line:match('%+EDMFAPP:%s*6,4,"([^"]+)",(.+)$')
+		if role_raw and rest then
+			local f = split_csv_preserve_empty(rest)
+			local is_pcc = role_raw:find("PCC", 1, true) ~= nil
+			local bn, pn, an, bwc, scc_st
+			if is_pcc then
+				bn = tonumber(f[1]) or 0
+				pn = tonumber(f[2]) or -1
+				an = tonumber(f[3]) or 0
+				bwc = tonumber(f[4]) or -1
+				scc_st = 2
+			else
+				scc_st = tonumber(f[1]) or 0
+				bn = tonumber(f[3]) or 0
+				pn = tonumber(f[4]) or -1
+				an = tonumber(f[5]) or 0
+				bwc = tonumber(f[6]) or -1
+			end
+			if an > 0 and pn >= 0 and (is_pcc or scc_st >= 1) then
+				local scc_i = tonumber(role_raw:match("(%d+)")) or 1
+				local rtag = is_pcc and "PCC" or ("SCC" .. tostring(scc_i))
+				local sig10 = edmf10_sig[trim(role_raw)] or {}
+				active_by_key[tostring(an) .. ":" .. tostring(pn)] = {
+					role = rtag,
+					bandNum = bn,
+					bwCode = bwc,
+					rsrp = sig10.rsrp,
+					sinr = sig10.sinr,
+					isServing = is_pcc,
+					isScc = not is_pcc,
+				}
+				if is_pcc then
+					pcc_arfcn = an
+					pcc_pci = pn
+				end
+			end
+		end
+	end
+
+	local found = {}
+	local now = os.time()
+
+	for line in ecell_raw:gmatch("[^\r\n]+") do
+		local payload = line:match("%+ECELL:%s*(.+)$")
+		if payload then
+			local toks = split_csv_preserve_empty(payload)
+			local i = 2
+			while (i + 14) <= #toks do
+				local act = tonumber(toks[i]) or 11
+				local cid_raw = toks[i + 1] or ""
+				local tac_raw = toks[i + 2] or ""
+				local mcc = toks[i + 3] or ""
+				local mnc = toks[i + 4] or ""
+				local pci = tonumber(toks[i + 5]) or -1
+				local sig1 = tonumber(toks[i + 6]) or 255
+				local sig2 = tonumber(toks[i + 7]) or 255
+				local cqi = tonumber(toks[i + 9]) or 255
+				local ta = tonumber(toks[i + 10]) or 255
+				local sig3 = tonumber(toks[i + 11]) or 255
+				local band_opt = tonumber(toks[i + 13]) or 0
+				local arfcn = tonumber(toks[i + 14]) or 0
+
+				if pci >= 0 and pci <= 1007 and arfcn > 0 and sig1 >= 0 and sig1 < 255 then
+					local k = tostring(arfcn) .. ":" .. tostring(pci)
+					local act_info = active_by_key[k]
+					local rsrp_dbm = (act == 7) and (sig1 - 140) or (sig1 - 156)
+					local rsrq_db = -11.0
+					if sig2 >= 0 and sig2 < 255 then
+						rsrq_db = (act == 7)
+							and (math.floor((sig2 * 0.5 - 19.5) * 10 + 0.5) / 10)
+							or (math.floor((sig2 * 0.5 - 43.0) * 10 + 0.5) / 10)
+					end
+					local sinr_db = 0.0
+					if sig3 >= 0 and sig3 < 255 then
+						sinr_db = math.floor(((sig3 - 46) * 0.5) * 10 + 0.5) / 10
+					end
+
+					local cell_hex = is_valid_hex_field(cid_raw) and cid_raw:upper() or ""
+					local tac_hex = is_valid_hex_field(tac_raw) and tac_raw:upper() or ""
+					if cell_hex == "" and act_info and act_info.isServing and is_valid_hex_field(serv_cell_hex) then
+						cell_hex = serv_cell_hex:upper()
+					end
+					if tac_hex == "" and act_info and act_info.isServing and is_valid_hex_field(serv_tac_hex) then
+						tac_hex = serv_tac_hex:upper()
+					end
+					local cid_num = (cell_hex ~= "") and parse_hex_u53(cell_hex) or nil
+					local gnb_id = (cid_num and act ~= 7) and math.floor(cid_num / 16384) or 0
+					local tac_dec = (tac_hex ~= "") and (parse_hex_u53(tac_hex) or 0) or 0
+
+					local spec = resolve_cell_spectrum(
+						act,
+						(act_info and act_info.bandNum and act_info.bandNum > 0) and act_info.bandNum or band_opt,
+						arfcn,
+						act_info and act_info.bwCode or -1
+					)
+
+					local prev = found[k]
+					if not prev or rsrp_dbm > prev.rsrp or (act_info and act_info.isServing) then
+						found[k] = {
+							key = k,
+							act = act,
+							rat = spec.rat,
+							band = spec.band,
+							bandNum = spec.bandNum,
+							freqMhz = spec.freqMhz,
+							bwMhz = spec.bwMhz,
+							layerTag = spec.layerTag,
+							carrierOwner = spec.carrierOwner,
+							is100M = spec.is100M,
+							arfcn = arfcn,
+							pci = pci,
+							cellHex = cell_hex,
+							gnbId = gnb_id,
+							tacHex = tac_hex,
+							tacDec = tac_dec,
+							plmn = (mcc ~= "" and mnc ~= "") and (mcc .. string.format("%02d", tonumber(mnc) or 0)) or "",
+							rsrp = rsrp_dbm,
+							rsrq = rsrq_db,
+							sinr = sinr_db,
+							cqi = (cqi >= 0 and cqi < 255) and cqi or nil,
+							ta = (ta >= 0 and ta < 255) and ta or nil,
+							role = act_info and act_info.role or "NEIGHBOR",
+							isServing = (act_info and act_info.isServing) or (cell_hex ~= "" and pcc_arfcn == 0 and i == 2) or false,
+							isScc = (act_info and act_info.isScc) or false,
+							source = source_label or "live",
+							seenAt = now,
+						}
+					end
+				end
+				i = i + 15
+			end
+		end
+	end
+
+	-- Ensure any active PCC/SCC in EDMFAPP=6,4 is present even if omitted from ECELL
+	for k, act_info in pairs(active_by_key) do
+		if not found[k] then
+			local a_str, p_str = k:match("^(%d+):(%d+)$")
+			local an = tonumber(a_str) or 0
+			local pn = tonumber(p_str) or 0
+			local spec = resolve_cell_spectrum(11, act_info.bandNum, an, act_info.bwCode)
+			local cell_hex = (act_info.isServing and is_valid_hex_field(serv_cell_hex)) and serv_cell_hex:upper() or ""
+			local tac_hex = (act_info.isServing and is_valid_hex_field(serv_tac_hex)) and serv_tac_hex:upper() or ""
+			local cid_num = (cell_hex ~= "") and parse_hex_u53(cell_hex) or nil
+			found[k] = {
+				key = k,
+				act = 11,
+				rat = spec.rat,
+				band = spec.band,
+				bandNum = spec.bandNum,
+				freqMhz = spec.freqMhz,
+				bwMhz = spec.bwMhz,
+				layerTag = spec.layerTag,
+				carrierOwner = spec.carrierOwner,
+				is100M = spec.is100M,
+				arfcn = an,
+				pci = pn,
+				cellHex = cell_hex,
+				gnbId = cid_num and math.floor(cid_num / 16384) or 0,
+				tacHex = tac_hex,
+				tacDec = (tac_hex ~= "") and (parse_hex_u53(tac_hex) or 0) or 0,
+				plmn = "",
+				rsrp = act_info.rsrp or -90,
+				rsrq = -11.0,
+				sinr = (act_info.sinr ~= nil) and act_info.sinr or 10.0,
+				role = act_info.role,
+				isServing = act_info.isServing,
+				isScc = act_info.isScc,
+				source = source_label or "live",
+				seenAt = now,
+			}
+		end
+	end
+
+	return found, pcc_arfcn, pcc_pci
+end
+
+local function build_carrier_ca_matrix(modem)
+	local sim_key = mccmnc_to_carrier_key(modem.mccmnc)
+	local locked_set = {}
+	for _, code in ipairs(modem.nrBandsLocked or {}) do
+		locked_set[tostring(code):upper()] = true
+	end
+	local function check_bands_ready(req)
+		for _, b in ipairs(req) do
+			if not locked_set[b:upper()] then
+				return false
+			end
+		end
+		return true
+	end
+
+	return {
+		{
+			id = "CMCC",
+			name = "中国移动 (含广电共建共享)",
+			shortName = "中国移动 / 广电",
+			badge = "2.6GHz 160MHz + 700MHz 黄金低频",
+			isCurrentSim = (sim_key == "CMCC" or sim_key == "CBN"),
+			combos = {
+				{
+					id = "cmcc_n41_2cc",
+					title = "n41 + n41 双载波满血聚合",
+					subtitle = "100MHz 主载波 + 60MHz 扩容载波",
+					ccLabel = "2CC 同频段聚合",
+					totalBwMhz = 160,
+					peakGbps = "2.32 Gbps",
+					preferredArfcn = 504990,
+					requiredBands = { "N41" },
+					bandsReady = check_bands_ready({ "N41" }),
+					recommended = true,
+					segments = {
+						{ band = "n41 百兆主载波", detail = "2524.95 MHz · 频点 504990", bwMhz = 100, tone = "indigo" },
+						{ band = "n41 扩容辅载波", detail = "2665.35 MHz · 频点 533070", bwMhz = 60, tone = "emerald" },
+					},
+					desc = "移动 5G-A 王牌组合：优先驻留 504990 (100MHz) 主载波，下载大文件或测速时基站自动叠加 533070 (60MHz) 组合成 160MHz 超宽通道。",
+				},
+				{
+					id = "cmcc_n41_n28",
+					title = "n41 + n28 高低频跨频聚合",
+					subtitle = "2.6GHz 百兆高速 + 700MHz 深度穿墙",
+					ccLabel = "2CC 跨频段聚合",
+					totalBwMhz = 130,
+					peakGbps = "1.88 Gbps",
+					preferredArfcn = 504990,
+					requiredBands = { "N41", "N28" },
+					bandsReady = check_bands_ready({ "N41", "N28" }),
+					recommended = false,
+					segments = {
+						{ band = "n41 高速层", detail = "2.6GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n28 穿墙层", detail = "700MHz FDD · 30MHz", bwMhz = 30, tone = "amber" },
+					},
+					desc = "适合室内距离基站较远或隔墙较多场景：利用 700MHz 黄金低频保障上行发送不丢包，同时叠加 2.6GHz 下行高速带宽。",
+				},
+				{
+					id = "cmcc_n41_n79",
+					title = "n41 + n79 双百兆超密聚合",
+					subtitle = "2.6GHz 广域百兆 + 4.9GHz 热点百兆",
+					ccLabel = "2CC 双百兆聚合",
+					totalBwMhz = 200,
+					peakGbps = "2.90 Gbps",
+					preferredArfcn = 504990,
+					requiredBands = { "N41", "N79" },
+					bandsReady = check_bands_ready({ "N41", "N79" }),
+					recommended = false,
+					segments = {
+						{ band = "n41 主载波", detail = "2.6GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n79 热点层", detail = "4.9GHz TDD · 100MHz", bwMhz = 100, tone = "sky" },
+					},
+					desc = "面向核心商圈、高校、交通枢纽与场馆区域开放的双百兆超大容量方案。",
+				},
+			},
+		},
+		{
+			id = "CU",
+			name = "中国联通 (共建共享 3.5GHz)",
+			shortName = "中国联通",
+			badge = "3.5GHz 200MHz 双百兆 + FDD 协同",
+			isCurrentSim = (sim_key == "CU"),
+			combos = {
+				{
+					id = "cu_n78_2cc",
+					title = "n78 + n78 双百兆连续聚合",
+					subtitle = "3.5GHz 主百兆 + 3.4GHz 共享百兆",
+					ccLabel = "2CC 双百兆聚合",
+					totalBwMhz = 200,
+					peakGbps = "2.90 Gbps",
+					preferredArfcn = 633984,
+					requiredBands = { "N78" },
+					bandsReady = check_bands_ready({ "N78" }),
+					recommended = true,
+					segments = {
+						{ band = "n78 联通主载波", detail = "3509.76 MHz · 频点 633984", bwMhz = 100, tone = "indigo" },
+						{ band = "n78 共享辅载波", detail = "3408.96 MHz · 频点 627264", bwMhz = 100, tone = "emerald" },
+					},
+					desc = "电联共建共享旗舰方案：单站即可叠加两段连续 100MHz C-Band 频谱达 200MHz 满血带宽，下行峰值接近 3Gbps。",
+				},
+				{
+					id = "cu_n78_n3",
+					title = "n78 + n3 高低频协同聚合",
+					subtitle = "3.5GHz 百兆主载波 + 1.8GHz FDD",
+					ccLabel = "2CC 跨频段聚合",
+					totalBwMhz = 140,
+					peakGbps = "2.03 Gbps",
+					preferredArfcn = 633984,
+					requiredBands = { "N78", "N3" },
+					bandsReady = check_bands_ready({ "N78", "N3" }),
+					recommended = false,
+					segments = {
+						{ band = "n78 百兆层", detail = "3.5GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n3 覆盖层", detail = "1.8GHz FDD · 40MHz", bwMhz = 40, tone = "amber" },
+					},
+					desc = "兼顾 3.5GHz 极速下行与 1.8GHz FDD 低时延上行覆盖，适合城区住宅室内环境。",
+				},
+				{
+					id = "cu_3cc",
+					title = "n78 + n78 + n3 三载波聚合",
+					subtitle = "双百兆 TDD + 1.8GHz FDD 三路并发",
+					ccLabel = "3CC 三载波聚合",
+					totalBwMhz = 240,
+					peakGbps = "3.48 Gbps",
+					preferredArfcn = 633984,
+					requiredBands = { "N78", "N3" },
+					bandsReady = check_bands_ready({ "N78", "N3" }),
+					recommended = false,
+					segments = {
+						{ band = "n78 C2", detail = "100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n78 C1", detail = "100MHz", bwMhz = 100, tone = "emerald" },
+						{ band = "n3 FDD", detail = "40MHz", bwMhz = 40, tone = "sky" },
+					},
+					desc = "本机基带已完整解锁 3CC/4CC 硬件能力，在开通 5G-A 三载波的城市核心区可自动触发。",
+				},
+			},
+		},
+		{
+			id = "CT",
+			name = "中国电信 (共建共享 3.4GHz)",
+			shortName = "中国电信",
+			badge = "3.4GHz 200MHz 双百兆 + FDD 协同",
+			isCurrentSim = (sim_key == "CT"),
+			combos = {
+				{
+					id = "ct_n78_2cc",
+					title = "n78 + n78 双百兆满血聚合",
+					subtitle = "3.4GHz 主百兆 + 3.5GHz 共享百兆",
+					ccLabel = "2CC 双百兆聚合",
+					totalBwMhz = 200,
+					peakGbps = "2.90 Gbps",
+					preferredArfcn = 627264,
+					requiredBands = { "N78" },
+					bandsReady = check_bands_ready({ "N78" }),
+					recommended = true,
+					segments = {
+						{ band = "n78 电信主载波", detail = "3408.96 MHz · 频点 627264", bwMhz = 100, tone = "indigo" },
+						{ band = "n78 共享辅载波", detail = "3509.76 MHz · 频点 633984", bwMhz = 100, tone = "emerald" },
+					},
+					desc = "电信 5G SA 主力高速组合：默认锚定 627264 (100MHz) 并按需聚合 633984 (100MHz)，实测吞吐表现极佳。",
+				},
+				{
+					id = "ct_n78_n3",
+					title = "n78 + n3 跨频稳连聚合",
+					subtitle = "3.4GHz 百兆下行 + 1.8GHz FDD 辅助",
+					ccLabel = "2CC 跨频段聚合",
+					totalBwMhz = 140,
+					peakGbps = "2.03 Gbps",
+					preferredArfcn = 627264,
+					requiredBands = { "N78", "N3" },
+					bandsReady = check_bands_ready({ "N78", "N3" }),
+					recommended = false,
+					segments = {
+						{ band = "n78 主载波", detail = "3.4GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n3 辅载波", detail = "1.8GHz FDD · 40MHz", bwMhz = 40, tone = "amber" },
+					},
+					desc = "室内中弱信号下由 FDD 1.8GHz 稳固连接与上行速率，避免单高频载波边缘波动。",
+				},
+				{
+					id = "ct_n78_low",
+					title = "n78 + n28 / n3 广域增强组合",
+					subtitle = "高频百兆 + 低频远距打底",
+					ccLabel = "2CC 广覆盖组合",
+					totalBwMhz = 120,
+					peakGbps = "1.74 Gbps",
+					preferredArfcn = 627264,
+					requiredBands = { "N78", "N3", "N28" },
+					bandsReady = check_bands_ready({ "N78", "N3", "N28" }),
+					recommended = false,
+					segments = {
+						{ band = "n78 高速层", detail = "3.4GHz · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "FDD 广覆盖", detail = "1.8GHz / 700MHz · 20MHz", bwMhz = 20, tone = "sky" },
+					},
+					desc = "郊区、乡镇或高层窗边远距离接收时，自动兼顾百兆速率与底线连通性。",
+				},
+			},
+		},
+	}
+end
+
+local function check_nr_sa_reg_once()
+	local c5 = at_cmd("AT+C5GREG?")
+	return c5:match("%+C5GREG:%s*%d+,[15]") ~= nil
+end
+
+local function wait_for_nr_sa_only(max_loops, step_ms)
+	for i = 1, (max_loops or 10) do
+		if check_nr_sa_reg_once() then
+			return true
+		end
+		if i < (max_loops or 10) then
+			sleep_ms(step_ms or 650)
+		end
+	end
+	return false
+end
+
+local function check_5g_or_4g_reg_once()
+	if check_nr_sa_reg_once() then
+		return true
+	end
+	local cg = at_cmd("AT+CEREG?")
+	if cg:match("%+CEREG:%s*%d+,[15]") then
+		return true
+	end
+	return false
+end
+
+local function wait_for_5g_reg(max_loops, step_ms)
+	for i = 1, (max_loops or 10) do
+		if check_5g_or_4g_reg_once() then
+			return true
+		end
+		if i < (max_loops or 10) then
+			sleep_ms(step_ms or 650)
+		end
+	end
+	return false
+end
+
+local function restore_wan_apn_if_missing()
+	local u_wan = uci_mod.cursor()
+	local uci_apn = trim(u_wan:get("network", "wan", "apn") or "")
+	if uci_apn == "" then
+		return
+	end
+	local cgd = at_cmd("AT+CGDCONT?")
+	for a_v in cgd:gmatch('%+CGDCONT:%s*%d+,"[^"]+","([^"]*)"') do
+		if trim(a_v):lower() == uci_apn:lower() then
+			return
+		end
+	end
+	sys.exec("mipc_wan_cli --apn_ia_set " .. sh_quote(uci_apn) .. " 2>/dev/null")
+end
+
+local function wait_for_wan_ready(max_loops, step_ms)
+	local loops = max_loops or 16
+	local triggered_ifup = false
+	for i = 1, loops do
+		local rt = get_realtime_wan_and_speed()
+		if (rt.wanIpv4 and rt.wanIpv4 ~= "") or (rt.wanIpv6 and rt.wanIpv6 ~= "") then
+			return true
+		end
+		local st_raw = sys.exec("ubus -t 2 call network.interface.wan status 2>/dev/null") or ""
+		local st = jsonc.parse(st_raw)
+		if st and st.up == true then
+			return true
+		end
+		-- Only trigger `ifup wan` if netifd is neither up nor actively pending dial-up
+		if st and st.up == false and st.pending == false and not triggered_ifup then
+			triggered_ifup = true
+			os.execute("ifup wan >/dev/null 2>&1 &")
+		end
+		if i < loops then
+			sleep_ms(step_ms or 600)
+		end
+	end
+	return false
+end
+
+local function ensure_registration_and_wan(sim_ready, radio_on, wait_reg_loops, wait_wan_loops)
+	if not sim_ready or not radio_on then
+		return false
+	end
+	if not check_5g_or_4g_reg_once() then
+		restore_wan_apn_if_missing()
+		local cops_now = at_cmd("AT+COPS?")
+		if cops_now:match("%+COPS:%s*2") or cops_now:match("%+COPS:%s*0,255") or not cops_now:find('"', 1, true) then
+			at_cmd("AT+COPS=0")
+		end
+		if not wait_for_5g_reg(wait_reg_loops or 10, 650) then
+			return false
+		end
+	end
+	restore_wan_apn_if_missing()
+	wait_for_wan_ready(wait_wan_loops or 16, 600)
+	return true
+end
+
+-- Idempotent EPBSEH writer: skips AT+EPBSEH when mask already matches (0 ms RRC interruption!)
+-- and waits for full RRC + WAN recovery whenever the mask actually changes.
+local function apply_epbseh_idempotent(target_nr_hex, sim_ready, radio_on, skip_wan_wait)
+	local want_nr = trim(target_nr_hex or ""):lower()
+	local epbseh_raw = at_cmd("AT+EPBSEH?")
+	local lte1, lte2, nr_nsa, nr_sa = epbseh_raw:match('%+EPBSEH:%s*"([^"]*)","([^"]*)","([^"]*)","([^"]*)"')
+	if lte1 and lte1:lower() == "00000002"
+		and lte2 and lte2:lower() == "00000080"
+		and nr_nsa and nr_nsa:lower() == "0000008100000300"
+		and nr_sa and nr_sa:lower() == want_nr
+	then
+		return true, false, nr_sa
+	end
+	local resp = at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', want_nr))
+	if resp:find("ERROR", 1, true) then
+		return false, false, nr_sa
+	end
+	if sim_ready and radio_on and not skip_wan_wait then
+		sleep_ms(1800)
+		ensure_registration_and_wan(sim_ready, radio_on, 12, 16)
+	end
+	return true, true, nr_sa
+end
+
+local function perform_cell_scan(scan_mode)
+	local is_deep = (scan_mode == "deep")
+	local modem = collect_modem_cached(is_deep)
+	if modem.simReady and modem.radioOn and not modem.registered then
+		ensure_registration_and_wan(true, true, 8, 5)
+		modem = collect_modem_cached(true)
+	end
+	local sim_key = mccmnc_to_carrier_key(modem.mccmnc)
+
+	-- Load existing scan cache (valid up to 24h)
+	local now = os.time()
+	local cached_map = {}
+	local raw_cache = read_file_str(CELL_SCAN_CACHE_PATH)
+	local parsed_cache = raw_cache and jsonc.parse(raw_cache)
+	if type(parsed_cache) == "table" and type(parsed_cache.cells) == "table" then
+		for _, item in ipairs(parsed_cache.cells) do
+			if type(item) == "table" and item.arfcn and item.pci ~= nil then
+				local age = now - (tonumber(item.seenAt) or 0)
+				if age >= 0 and age <= 86400 then
+					local k = tostring(item.arfcn) .. ":" .. tostring(item.pci)
+					item.isServing = false
+					item.isScc = false
+					item.role = "CACHED"
+					item.source = "cached"
+					cached_map[k] = item
+				end
+			end
+		end
+	end
+
+	-- Also seed known verified CA cells from /etc/air6-ca/cells if not in cache yet
+	for _, kc in ipairs(read_known_ca_cells()) do
+		local k = tostring(kc.arfcn) .. ":" .. tostring(kc.pci)
+		if not cached_map[k] then
+			local spec = resolve_cell_spectrum(11, 0, kc.arfcn, -1)
+			cached_map[k] = {
+				key = k,
+				act = 11,
+				rat = spec.rat,
+				band = spec.band,
+				bandNum = spec.bandNum,
+				freqMhz = spec.freqMhz,
+				bwMhz = spec.bwMhz,
+				layerTag = spec.layerTag,
+				carrierOwner = spec.carrierOwner,
+				is100M = spec.is100M,
+				arfcn = kc.arfcn,
+				pci = kc.pci,
+				cellHex = "",
+				gnbId = 0,
+				tacHex = "",
+				tacDec = 0,
+				plmn = modem.mccmnc or "",
+				rsrp = -78,
+				rsrq = -11.0,
+				sinr = 14.0,
+				role = "CACHED",
+				isServing = false,
+				isScc = false,
+				source = "history",
+				seenAt = now - 300,
+			}
+		end
+	end
+
+	-- Non-disruptive live measurement (NEVER detaches COPS=2 or locks EMMCHLCK during scan!)
+	-- In "deep" mode, perform 3 multi-frame measurement passes across intra- & inter-frequency layers.
+	local live_map, cur_arfcn, cur_pci = sample_live_cells_once("live")
+	local probed_arfcn = nil
+	if is_deep and modem.simReady and modem.radioOn then
+		for pass = 1, 2 do
+			sleep_ms(550)
+			local extra_map, p_a, p_p = sample_live_cells_once(pass == 2 and "live" or "probed")
+			if p_a and p_a > 0 then
+				cur_arfcn, cur_pci = p_a, p_p
+			end
+			for k, cell in pairs(extra_map) do
+				local prev = live_map[k]
+				if not prev then
+					live_map[k] = cell
+				else
+					if cell.isServing then
+						prev.isServing = true
+						prev.role = cell.role
+					end
+					if cell.isScc then
+						prev.isScc = true
+						prev.role = cell.role
+					end
+					if (tonumber(cell.rsrp) or -140) > (tonumber(prev.rsrp) or -140) then
+						prev.rsrp = cell.rsrp
+						prev.rsrq = cell.rsrq
+						prev.sinr = cell.sinr
+					end
+					if (cell.gnbId or 0) > 0 and (prev.gnbId or 0) == 0 then
+						prev.gnbId = cell.gnbId
+						prev.cellHex = cell.cellHex
+						prev.tacHex = cell.tacHex
+						prev.tacDec = cell.tacDec
+					end
+				end
+				if cell.arfcn ~= cur_arfcn and not probed_arfcn then
+					probed_arfcn = cell.arfcn
+				end
+			end
+		end
+	end
+
+	-- Merge live_map over cached_map
+	local merged_map = {}
+	for k, v in pairs(cached_map) do
+		-- Only keep cached cells relevant to current SIM ecosystem
+		local keep = true
+		if sim_key == "CMCC" and v.bandNum == 78 then
+			keep = false
+		elseif sim_key == "CBN" and v.bandNum == 78 and (tonumber(v.arfcn) or 0) > 626666 then
+			keep = false
+		end
+		if (sim_key == "CU" or sim_key == "CT") and v.bandNum == 41 then keep = false end
+		if sim_key == "CU" and v.bandNum == 79 then keep = false end
+		if keep then
+			merged_map[k] = v
+		end
+	end
+	for k, v in pairs(live_map) do
+		merged_map[k] = v
+	end
+
+	-- Read antenna RX0~RX3 & lock state & perf map
+	local edmf9_raw = (modem.simReady and modem.radioOn) and at_cmd("AT+EDMFAPP=6,9") or ""
+	local antennas, ant_spread = parse_antenna_branches(edmf9_raw)
+	local perf_map = read_measured_perf_map()
+
+	local emmch_now = at_cmd("AT+EMMCHLCK?")
+	local lm, _, _, la, lp = emmch_now:match("%+EMMCHLCK:%s*(%d+),(%d+),(%d+),(%d+),([%d]*)")
+	local lock_active = (lm == "1")
+	local lock_arfcn_n = tonumber(la or "0") or 0
+	local lock_pci_n = (lp and lp ~= "") and tonumber(lp) or -1
+
+	-- Propagate decoded gNB ID across co-sector PCIs & detect co-site CA pairs
+	local pci_gnb = {}
+	local pci_arfcns = {}
+	for _, c in pairs(merged_map) do
+		if c.gnbId and c.gnbId > 0 then
+			pci_gnb[c.pci] = c.gnbId
+		end
+		pci_arfcns[c.pci] = pci_arfcns[c.pci] or {}
+		pci_arfcns[c.pci][c.arfcn] = c.bwMhz
+	end
+
+	local cells = {}
+	local intra_cnt, inter_cnt = 0, 0
+	local serving_arfcn = (cur_arfcn > 0) and cur_arfcn or (tonumber(modem.arfcn) or 0)
+
+	for _, c in pairs(merged_map) do
+		if (not c.gnbId or c.gnbId == 0) and pci_gnb[c.pci] then
+			c.gnbId = pci_gnb[c.pci]
+		end
+		c.measuredMbps = perf_map[c.key] or nil
+		c.isLocked = lock_active and (c.arfcn == lock_arfcn_n) and (lock_pci_n < 0 or c.pci == lock_pci_n)
+
+		-- Co-site CA partner annotation
+		local partners = {}
+		local total_co_bw = c.bwMhz or 0
+		for other_a, other_bw in pairs(pci_arfcns[c.pci] or {}) do
+			if other_a ~= c.arfcn then
+				partners[#partners + 1] = string.format("%d (%dM)", other_a, other_bw)
+				total_co_bw = total_co_bw + other_bw
+			end
+		end
+		if #partners > 0 then
+			c.caHint = string.format("同扇区双载波 %dMHz (可与 %s 聚合)", total_co_bw, table.concat(partners, " / "))
+			c.coSiteCaReady = true
+		elseif c.bandNum == 41 and c.arfcn >= 527000 then
+			c.caHint = "60MHz 均衡载波 · 可与同站 504990 百兆层聚合"
+			c.coSiteCaReady = false
+		elseif c.bandNum == 41 and c.arfcn < 527000 then
+			c.caHint = "100MHz 主力载波 · 大流量可聚合 533070 达 160MHz"
+			c.coSiteCaReady = true
+		elseif c.bandNum == 78 then
+			c.caHint = "100MHz C-Band · 支持电联双百兆 200MHz 聚合"
+			c.coSiteCaReady = true
+		else
+			c.caHint = "广覆盖基础承载层"
+			c.coSiteCaReady = false
+		end
+
+		if not c.isServing then
+			if c.arfcn == serving_arfcn then
+				intra_cnt = intra_cnt + 1
+				if c.role == "NEIGHBOR" or c.role == "CACHED" then c.role = "INTRA_NEIGHBOR" end
+			else
+				inter_cnt = inter_cnt + 1
+				if c.role == "NEIGHBOR" or c.role == "CACHED" then c.role = "INTER_FREQ" end
+			end
+		end
+
+		-- Compute normalized visual quality score (0..100)
+		local r_norm = math.max(0, math.min(60, (c.rsrp + 125) * 1.2))
+		local s_norm = math.max(0, math.min(25, (c.sinr + 5) * 0.85))
+		local bw_norm = (c.bwMhz >= 100 and c.rsrp >= -98) and 15 or ((c.bwMhz >= 60) and 8 or 4)
+		c.qualityScore = math.max(5, math.min(100, math.floor(r_norm + s_norm + bw_norm + 0.5)))
+
+		cells[#cells + 1] = c
+	end
+
+	table.sort(cells, function(a, b)
+		if a.isServing ~= b.isServing then return a.isServing end
+		if a.isScc ~= b.isScc then return a.isScc end
+		if (a.source == "live") ~= (b.source == "live") then return a.source == "live" end
+		if a.qualityScore ~= b.qualityScore then return a.qualityScore > b.qualityScore end
+		return a.rsrp > b.rsrp
+	end)
+
+	-- Persist updated scan cache
+	write_file_atomic(CELL_SCAN_CACHE_PATH, jsonc.stringify({
+		updatedAt = now,
+		cells = cells,
+	}))
+
+	-- Build smart diagnostic advice explaining current carrier bandwidth & best action
+	local diagnosis = {
+		level = "good",
+		title = "当前 5G 独立组网驻留正常",
+		detail = "基带已启用多载波聚合能力，下载并发流量时将由基站按需自动激活辅载波。",
+		suggestedAction = "none",
+	}
+	if not modem.simReady then
+		diagnosis = {
+			level = "warn",
+			title = "未检测到就绪的 SIM 数据卡",
+			detail = "请检查 SIM 卡槽接触状态；下方仍可预览中国移动、联通、电信三网载波聚合支持矩阵。",
+			suggestedAction = "none",
+		}
+	elseif (sim_key == "CMCC" or sim_key == "CBN") and modem.bwMhz == 60 and modem.arfcn == 533070 then
+		diagnosis = {
+			level = "info",
+			title = "当前驻留于移动 60MHz 分流载波 (频点 533070)",
+			detail = "移动基站在空闲时常将终端负载均衡至 60MHz 载波 (D3)。若需体验 100MHz 百兆主载波或激发 100M+60M=160MHz 双载波聚合，可点击「百兆主载波优选」一键切至 504990（注：实际网速仍取决于两个载波各自的基站繁忙度）。",
+			suggestedAction = "prefer_100m",
+		}
+	elseif modem.bwMhz >= 100 and modem.caCount >= 2 then
+		diagnosis = {
+			level = "good",
+			title = string.format("已激活 %dCC 多载波聚合并发 (%d MHz 满血带宽)", modem.caCount, modem.caTotalBwMhz),
+			detail = "主辅载波已同时在线工作，当前处于本区域最优高速频谱组合状态。",
+			suggestedAction = "none",
+		}
+	elseif modem.bwMhz >= 100 then
+		diagnosis = {
+			level = "good",
+			title = string.format("已驻留 %s 百兆主载波 (%d MHz)", modem.band, modem.bwMhz),
+			detail = "基站空闲时默认维持单百兆主载波省电待命；发起高速下载或测速时将由基站自动唤醒辅载波叠加带宽。",
+			suggestedAction = "none",
+		}
+	elseif modem.rsrp < -102 and modem.rsrp < 0 then
+		diagnosis = {
+			level = "warn",
+			title = string.format("当前室内信号偏弱 (%d dBm)，建议开启低频穿墙稳连", modem.rsrp),
+			detail = "弱信号下强行驻留高频段易导致上行丢包，建议启用「弱信号穿墙保上行」或参考下方四天线均衡度微调机身摆放位置。",
+			suggestedAction = "indoor_coverage",
+		}
+	end
+
+	return {
+		scannedAt = os.date("%H:%M:%S", now),
+		scanMode = is_deep and "deep" or "fast",
+		probedArfcn = probed_arfcn,
+		simCarrierKey = sim_key,
+		totalCount = #cells,
+		intraCount = intra_cnt,
+		interCount = inter_cnt,
+		lockActive = lock_active,
+		lockArfcn = lock_arfcn_n,
+		lockPci = (lock_pci_n >= 0) and lock_pci_n or 0,
+		lockFreqOnly = (lock_active and lock_pci_n < 0),
+		diagnosis = diagnosis,
+		antennas = antennas,
+		antennaSpreadDb = ant_spread,
+		cells = cells,
+		carrierMatrix = build_carrier_ca_matrix(modem),
+		modem = modem,
+	}
+end
+
+-- Safe target cell/frequency switch:
+--  1. Never executes AT+COPS=2 (which wipes CGDCONT on mipc); uses clean CFUN=4 -> CFUN=1 RF reselection.
+--  2. Automatically ensures target NR band is enabled in EPBSEH and masks N77 on Mainland China (460xx) SIMs
+--     when targeting 3.3-3.8 GHz n78 ARFCNs so MD800 resolves Band 78 instead of Band 77.
+--  3. Uses native ql_ril_service syntax (`AT+EMMCHLCK=1,11,0,<arfcn>,<pci>,2` or `1,11,0,<arfcn>,,2`).
+--  4. Automatically rolls back to unlocked free search and restores WAN if target cell is unreachable.
+local function switch_to_preferred_target(arfcn_num, pci_num, cur_modem, clear_after_camp)
+	local a = tonumber(arfcn_num) or 0
+	if a <= 0 then
+		return false, false
+	end
+	local p = tonumber(pci_num)
+	local has_pci = (p ~= nil and p >= 0 and p <= 1007)
+	local cur_a = tonumber(cur_modem and cur_modem.arfcn) or 0
+	local cur_p = tonumber(cur_modem and cur_modem.pci) or -1
+	local mccmnc = cur_modem and cur_modem.mccmnc or ""
+
+	-- Ensure target NR band is enabled in EPBSEH (and N77 is off on 460xx C-band n78)
+	local spec = resolve_cell_spectrum(11, 0, a, -1)
+	local target_bcode = (spec.bandNum and spec.bandNum > 0) and ("N" .. tostring(spec.bandNum)) or nil
+	local band_set = {}
+	for _, b in ipairs((cur_modem and cur_modem.nrBandsLocked) or default_nr_bands_for_sim(mccmnc)) do
+		band_set[tostring(b):upper()] = true
+	end
+	if target_bcode then
+		band_set[target_bcode] = true
+	end
+	if is_mainland_cn_plmn(mccmnc) and a >= 620000 and a <= 653333 then
+		band_set["N78"] = true
+		band_set["N77"] = nil
+	end
+	local band_list = {}
+	for k in pairs(band_set) do band_list[#band_list + 1] = k end
+	apply_epbseh_idempotent(encode_nr_sa_epbseh(band_list), true, true, true)
+
+	local lock_cmd = has_pci
+		and string.format("AT+EMMCHLCK=1,11,0,%d,%d,2", a, p)
+		or string.format("AT+EMMCHLCK=1,11,0,%d,,2", a)
+
+	-- Zero-interruption fast path if already registered & camped on the exact target!
+	if (cur_modem and cur_modem.registered) and cur_a == a and (not has_pci or cur_p == p) then
+		if clear_after_camp then
+			at_cmd("AT+EMMCHLCK=0")
+		else
+			local r = at_cmd(lock_cmd)
+			if r:find("ERROR", 1, true) then
+				return false, false
+			end
+		end
+		ensure_registration_and_wan(true, true, 4, 4)
+		return true, false
+	end
+
+	local resp = at_cmd(lock_cmd)
+	if resp:find("ERROR", 1, true) then
+		at_cmd("AT+EMMCHLCK=0")
+		return false, false
+	end
+
+	-- Clean RF reselection via CFUN=4 -> CFUN=1 (preserves NAS registration policy & triggers automatic ql_datacall redial)
+	at_cmd("AT+CFUN=4")
+	sleep_ms(800)
+	at_cmd("AT+CFUN=1")
+
+	local reg_ok = wait_for_5g_reg(12, 650)
+	if reg_ok then
+		if clear_after_camp then
+			at_cmd("AT+EMMCHLCK=0")
+		end
+		ensure_registration_and_wan(true, true, 4, 16)
+		return true, false
+	end
+
+	-- Target cell/frequency unreachable: auto-rollback immediately so internet never drops!
+	at_cmd("AT+EMMCHLCK=0")
+	at_cmd("AT+CFUN=4")
+	sleep_ms(600)
+	at_cmd("AT+CFUN=1")
+	ensure_registration_and_wan(true, true, 12, 16)
+	return false, true
+end
+
+-- ============================================================================
+-- Request Router & Background CLI Entrypoint
+-- ============================================================================
+if arg and arg[1] == "--refresh-modem" then
+	collect_modem_cached(true)
+	os.remove(MODEM_LOCK_PATH)
+	os.exit(0)
+elseif arg and arg[1] == "--sync-sms" then
+	sync_modem_sms(true)
+	os.exit(0)
+end
+
+local query = parse_query(os.getenv("QUERY_STRING") or "")
+
+if method == "GET" then
+	local action = query.action or "telemetry"
+	if action == "telemetry" then
+		local u = uci_mod.cursor()
+		local rt = get_realtime_wan_and_speed()
+		local modem = collect_modem_cached(query.force == "1")
+
+		-- Real-time fast signal RSRP & registration overlay (~15ms, no AT lock contention)
+		if query.force ~= "1" then
+			local live_sig = exec_trim("mipc_wan_cli --nw_get_signal")
+			local live_rsrp = tonumber(live_sig:match("RSRP=([%-%d]+)"))
+			if live_rsrp and live_rsrp < 0 and live_rsrp >= -140 and modem.simReady and modem.radioOn then
+				modem.rsrp = live_rsrp
+				modem.registered = true
+				if type(modem.carriers) == "table" and modem.carriers[1] then
+					modem.carriers[1].rsrp = live_rsrp
+				end
+				modem.signalBars = calc_signal_bars(true, true, true, live_rsrp, modem.sinr)
+			else
+				modem.rsrp = 0
+				modem.registered = false
+				modem.signalBars = 0
+			end
+		end
+
+		modem.wanIface = rt.wanIface
+		modem.wanIpv4 = rt.wanIpv4
+		modem.wanIpv6 = rt.wanIpv6
+		modem.wanMtu = rt.wanMtu
+		modem.dlMbps = rt.dlMbps
+		modem.ulMbps = rt.ulMbps
+		modem.peakDlMbps = rt.peakDlMbps
+		modem.peakUlMbps = rt.peakUlMbps
+		modem.rxGb = rt.rxGb
+		modem.txGb = rt.txGb
+		modem.totalGb = rt.totalGb
+
+		local wifi, assoc_map = get_wifi_and_stations(u)
+		local clients, wifi_cnt, wired_cnt = get_clients(u, assoc_map)
+		local mihomo = get_mihomo_status(u)
+		local lan, firewall = get_lan_and_firewall(u)
+		local sysinfo = get_system_summary(rt)
+		local tel_summary = get_telephony_summary_fast()
+
+		send_json(200, {
+			ok = true,
+			modem = modem,
+			wifi = wifi,
+			clients = clients,
+			clientCounts = { total = #clients, wireless = wifi_cnt, wired = wired_cnt },
+			mihomo = mihomo,
+			lan = lan,
+			firewall = firewall,
+			system = sysinfo,
+			telephonySummary = tel_summary,
+			throughputHistory = rt.history,
+		})
+		os.exit(0)
+	elseif action == "sms_list" then
+		send_json(200, { ok = true, messages = list_sms() })
+		os.exit(0)
+	elseif action == "telephony_status" then
+		send_json(200, { ok = true, telephony = collect_telephony_status(true) })
+		os.exit(0)
+	elseif action == "cell_scan" then
+		local smode = (query.mode == "deep") and "deep" or "fast"
+		send_json(200, { ok = true, scan = perform_cell_scan(smode) })
+		os.exit(0)
+	elseif action == "ota_status" then
+		local raw = sys.exec("/usr/libexec/air6-ota-core status 2>/dev/null") or ""
+		local parsed = jsonc.parse(raw)
+		if type(parsed) == "table" then
+			send_json(200, parsed)
+		else
+			send_json(500, { ok = false, error = "热更新服务未就绪" })
+		end
+		os.exit(0)
+	else
+		send_json(400, { ok = false, error = "Unknown GET action: " .. tostring(action) })
+		os.exit(0)
+	end
+end
+
+-- ============================================================================
+-- Native 3GPP UCS2 Single & Multi-Part Concatenated SMS-SUBMIT PDU Sender
+-- ============================================================================
+local function utf8_to_u16_units(s, max_units)
+	local units = {}
+	local i, n = 1, #s
+	local limit = max_units or 670
+	while i <= n and #units < limit do
+		local c = s:byte(i)
+		if c < 0x80 then
+			units[#units + 1] = string.format("%04X", c)
+			i = i + 1
+		elseif c >= 0xC2 and c <= 0xDF and (i + 1) <= n then
+			local c2 = s:byte(i + 1)
+			local cp = (c - 0xC0) * 64 + (c2 - 0x80)
+			units[#units + 1] = string.format("%04X", cp % 65536)
+			i = i + 2
+		elseif c >= 0xE0 and c <= 0xEF and (i + 2) <= n then
+			local c2, c3 = s:byte(i + 1), s:byte(i + 2)
+			local cp = (c - 0xE0) * 4096 + (c2 - 0x80) * 64 + (c3 - 0x80)
+			units[#units + 1] = string.format("%04X", cp % 65536)
+			i = i + 3
+		elseif c >= 0xF0 and c <= 0xF4 and (i + 3) <= n then
+			if #units + 2 > limit then
+				break
+			end
+			local c2, c3, c4 = s:byte(i + 1), s:byte(i + 2), s:byte(i + 3)
+			local u = (c - 0xF0) * 262144 + (c2 - 0x80) * 4096 + (c3 - 0x80) * 64 + (c4 - 0x80) - 0x10000
+			local hi = 0xD800 + math.floor(u / 1024)
+			local lo = 0xDC00 + (u % 1024)
+			units[#units + 1] = string.format("%04X", hi)
+			units[#units + 1] = string.format("%04X", lo)
+			i = i + 4
+		else
+			i = i + 1
+		end
+	end
+	return units
+end
+
+local function next_sms_concat_ref()
+	os.execute("mkdir -p /etc/wind")
+	local cur = tonumber(read_file_str(SMS_REF_SEQ_PATH)) or math.random(1, 240)
+	local nxt = (cur % 254) + 1
+	write_file_atomic(SMS_REF_SEQ_PATH, tostring(nxt))
+	return nxt
+end
+
+local function build_sms_submit_pdus(phone, text)
+	local intl = phone:sub(1, 1) == "+"
+	local digits = phone:gsub("[^%d]", "")
+	-- Strip accidental +86 prefix on short carrier service numbers like +8610010 -> 10010
+	if intl and digits:sub(1, 2) == "86" and #digits <= 9 then
+		digits = digits:sub(3)
+		intl = false
+	end
+	if #digits < 3 or #digits > 20 then
+		return nil, "收件人号码长度无效"
+	end
+	local ton_npi = intl and "91" or "81"
+	local addr_len_hex = string.format("%02X", #digits)
+	local padded = (#digits % 2 == 1) and (digits .. "F") or digits
+	local swapped = {}
+	for i = 1, #padded, 2 do
+		swapped[#swapped + 1] = padded:sub(i + 1, i + 1) .. padded:sub(i, i)
+	end
+	local da_field = addr_len_hex .. ton_npi .. table.concat(swapped)
+
+	local units = utf8_to_u16_units(text, 670)
+	if #units == 0 then
+		return nil, "短信内容不能为空"
+	end
+
+	local pdus = {}
+	if #units <= 70 then
+		local ud_hex = table.concat(units)
+		local udl_hex = string.format("%02X", #units * 2)
+		-- 00 (default SMSC) + 11 (SMS-SUBMIT, VP relative) + 00 (TP-MR) + DA + 00 (PID) + 08 (UCS2) + AA (VP 4d) + UDL + UD
+		local tpdu = "1100" .. da_field .. "0008AA" .. udl_hex .. ud_hex
+		pdus[1] = { pdu = "00" .. tpdu, tpdu_len = math.floor(#tpdu / 2) }
+	else
+		local seg_cap = 67
+		local total_segs = math.ceil(#units / seg_cap)
+		local ref = next_sms_concat_ref()
+		for seq = 1, total_segs do
+			local s_idx = (seq - 1) * seg_cap + 1
+			local e_idx = math.min(#units, seq * seg_cap)
+			local seg_units = {}
+			for k = s_idx, e_idx do
+				seg_units[#seg_units + 1] = units[k]
+			end
+			local udh_hex = string.format("050003%02X%02X%02X", ref, total_segs, seq)
+			local ud_hex = udh_hex .. table.concat(seg_units)
+			local udl_bytes = 6 + (#seg_units * 2)
+			local udl_hex = string.format("%02X", udl_bytes)
+			-- 51 = SMS-SUBMIT (0x01) + VPF relative (0x10) + TP-UDHI (0x40)
+			local tpdu = string.format("51%02X", (seq - 1) % 256) .. da_field .. "0008AA" .. udl_hex .. ud_hex
+			pdus[#pdus + 1] = { pdu = "00" .. tpdu, tpdu_len = math.floor(#tpdu / 2) }
+		end
+	end
+	return pdus, nil
+end
+
+local function send_sms_via_atcid(phone, text)
+	local pdus, build_err = build_sms_submit_pdus(phone, text)
+	if not pdus then
+		return false, build_err or "收件人号码格式无效", 0
+	end
+
+	acquire_sms_lock(5000)
+	local pcall_ok, send_ok, err_msg, seg_sent = pcall(function()
+		local sock = nixio.socket("inet", "stream")
+		if not sock then
+			return false, "无法创建基带通信套接字", 0
+		end
+		sock:setopt("socket", "rcvtimeo", 2)
+		sock:setopt("socket", "sndtimeo", 4)
+		local ok_conn = sock:connect("127.0.0.1", 17171)
+		if not ok_conn then
+			sock:close()
+			return false, "无法连接 MD800 基带 AT 通道 (127.0.0.1:17171)", 0
+		end
+
+		local function wait_for_pattern(pattern, max_seconds)
+			local buf = ""
+			local loops = math.max(1, math.ceil((max_seconds or 6) / 2))
+			for _ = 1, loops do
+				local chunk = sock:recv(2048)
+				if chunk and #chunk > 0 then
+					buf = buf .. chunk
+					if buf:find(pattern) or buf:find("%+CMS ERROR:") or buf:find("\nERROR") or buf:match("^ERROR") then
+						break
+					end
+				end
+			end
+			return buf
+		end
+
+		-- Flush any stale prompt/URC on atcid
+		sock:send("\27\r\n")
+		sock:setopt("socket", "rcvtimeo", 1)
+		sock:recv(1024)
+		sock:setopt("socket", "rcvtimeo", 2)
+
+		sock:send("AT+CMGF=0\r\n")
+		wait_for_pattern("OK", 4)
+
+		for idx, item in ipairs(pdus) do
+			sock:send(string.format("AT+CMGS=%d\r\n", item.tpdu_len))
+			local prompt_resp = wait_for_pattern(">", 6)
+			if not prompt_resp:find(">", 1, true) then
+				sock:send("\27\r\n")
+				sock:close()
+				local err = trim(prompt_resp:gsub("%s+", " "))
+				return false, "基带未进入短信发送就绪态" .. (err ~= "" and (" (" .. err .. ")") or ""), idx - 1
+			end
+
+			-- Note: atcid (127.0.0.1:17171) line-buffers TCP input until LF, so Ctrl-Z (\26) MUST be followed by \r\n!
+			sock:send(item.pdu .. "\26\r\n")
+			local send_resp = wait_for_pattern("OK", 16)
+			if not (send_resp:find("%+CMGS:") or (send_resp:find("OK") and not send_resp:find("ERROR"))) then
+				sock:send("\27\r\n")
+				sock:close()
+				local cms_err = send_resp:match("(%+CMS ERROR:%s*[^\r\n]+)")
+					or send_resp:match("(ERROR[^\r\n]*)")
+					or "运营商短信中心未确认送达"
+				return false, trim(cms_err), idx - 1
+			end
+			if idx < #pdus then
+				sleep_ms(250)
+			end
+		end
+
+		sock:close()
+		return true, nil, #pdus
+	end)
+	release_sms_lock()
+
+	if not pcall_ok then
+		return false, tostring(send_ok), 0
+	end
+	return send_ok and true or false, err_msg, (tonumber(seg_sent) or 1)
+end
+
+-- ============================================================================
+-- Native Firmware Subscription Sync & Verification Engine
+-- ============================================================================
+local function sync_firmware_subscription(u, target_url)
+	local cn_port, secret, mixed_port, sub_name, prev_url = read_active_mihomo_config(u)
+	local url = trim(target_url ~= "" and target_url or prev_url)
+	if not url:match("^https?://[%S]+$") then
+		return false, "订阅更新失败：请输入有效的 http:// 或 https:// 订阅地址"
+	end
+
+	local tmp_hdr = "/tmp/air6_sub_hdr_" .. tostring(nixio.getpid()) .. ".txt"
+	local tmp_body = "/tmp/air6_sub_body_" .. tostring(nixio.getpid()) .. ".yaml"
+	local tmp_verify = "/tmp/air6_sub_verify_" .. tostring(nixio.getpid()) .. ".yaml"
+
+	local function cleanup_tmp()
+		os.remove(tmp_hdr)
+		os.remove(tmp_body)
+		os.remove(tmp_verify)
+	end
+
+	-- Step 1: Download directly over 5G WAN; fallback to local Mihomo mixed-port if needed
+	local ua = sh_quote("clash-verge/v2.4.5")
+	local q_url = sh_quote(url)
+	local http_code = exec_trim(string.format(
+		"curl -sS -L -k --connect-timeout 6 -m 15 -A %s -D %s -o %s -w '%%{http_code}' %s",
+		ua, sh_quote(tmp_hdr), sh_quote(tmp_body), q_url
+	))
+
+	local raw_body = read_file_str(tmp_body) or ""
+	local node_cnt = (http_code == "200") and count_subscription_nodes(raw_body) or 0
+
+	if (http_code ~= "200" or node_cnt == 0) and exec_trim("pidof clash") ~= "" then
+		local proxy_addr = sh_quote("http://127.0.0.1:" .. tostring(mixed_port))
+		local hc2 = exec_trim(string.format(
+			"curl -sS -L -k -x %s --connect-timeout 6 -m 15 -A %s -D %s -o %s -w '%%{http_code}' %s",
+			proxy_addr, ua, sh_quote(tmp_hdr), sh_quote(tmp_body), q_url
+		))
+		local body2 = read_file_str(tmp_body) or ""
+		local cnt2 = (hc2 == "200") and count_subscription_nodes(body2) or 0
+		if cnt2 > 0 then
+			http_code = hc2
+			raw_body = body2
+			node_cnt = cnt2
+		end
+	end
+
+	if http_code ~= "200" then
+		cleanup_tmp()
+		local reason = (http_code == "000" or http_code == "") and "无法连接订阅服务器或请求超时"
+			or ("订阅服务器返回 HTTP " .. tostring(http_code))
+		return false, "订阅更新失败：" .. reason .. "（原节点配置未受影响）"
+	end
+
+	if node_cnt == 0 then
+		cleanup_tmp()
+		return false, "订阅更新失败：返回内容未包含任何有效代理节点（原节点配置未受影响）"
+	end
+
+	-- Step 2: Verify candidate provider file using real Mihomo core (`clash -t`, ~30ms)
+	if nixio.fs.stat("/etc/openclash/clash") then
+		local verify_yaml = table.concat({
+			"mixed-port: 17899",
+			"mode: rule",
+			"proxy-providers:",
+			"  VerifySub:",
+			"    type: file",
+			"    path: " .. tmp_body,
+			"proxy-groups:",
+			"  - name: TEST",
+			"    type: select",
+			"    use:",
+			"      - VerifySub",
+			"rules:",
+			"  - MATCH,DIRECT",
+			"",
+		}, "\n")
+		write_file_str(tmp_verify, verify_yaml)
+		local test_out = sys.exec(string.format(
+			"SAFE_PATHS='/tmp:/etc/openclash:/usr/share/openclash/ui' /etc/openclash/clash -t -d /etc/openclash -f %s 2>&1",
+			sh_quote(tmp_verify)
+		)) or ""
+		if test_out:find("test failed", 1, true) or not test_out:find("test is successful", 1, true) then
+			cleanup_tmp()
+			return false, "订阅更新失败：节点格式未通过内核语法校验（原节点配置未受影响）"
+		end
+	end
+
+	-- Step 3: Persist verified subscription nodes & URL into firmware
+	os.execute("mkdir -p /etc/openclash/proxy_provider")
+	if not write_file_atomic(PROVIDER_FILE_PATH, raw_body) then
+		cleanup_tmp()
+		return false, "订阅更新失败：写入固件节点存储区失败"
+	end
+
+	local url_changed = (prev_url ~= url)
+	update_yaml_provider_url(CONFIG_YAML_PATH, url)
+	if nixio.fs.stat(RUNTIME_YAML_PATH) then
+		update_yaml_provider_url(RUNTIME_YAML_PATH, url)
+	end
+
+	local sub_sec_updated = false
+	u:foreach("openclash", "config_subscribe", function(s)
+		if not sub_sec_updated then
+			u:set("openclash", s[".name"], "address", url)
+			u:set("openclash", s[".name"], "enabled", "1")
+			sub_sec_updated = true
+		end
+	end)
+	if not sub_sec_updated then
+		local nsec = u:add("openclash", "config_subscribe")
+		u:set("openclash", nsec, "name", sub_name ~= "" and sub_name or "JMS_Sub")
+		u:set("openclash", nsec, "address", url)
+		u:set("openclash", nsec, "sub_ua", "clash-verge/v2.4.5")
+		u:set("openclash", nsec, "enabled", "1")
+	end
+	u:set("openclash", "config", "geodata_loader", "memconservative")
+	u:commit("openclash")
+
+	local hdr_info = parse_sub_userinfo(read_file_str(tmp_hdr) or "")
+	local now_str = os.date("%Y-%m-%d %H:%M")
+	cleanup_tmp()
+
+	-- Step 4: Synchronously hot-reload running Mihomo engine & verify live loaded nodes
+	local pid = exec_trim("pidof clash")
+	local reloaded_live = false
+	if pid ~= "" then
+		local auth_hdr = sh_quote("Authorization: Bearer " .. secret)
+		local yaml_prov_key = extract_yaml_provider_info(read_file_str(RUNTIME_YAML_PATH) or read_file_str(CONFIG_YAML_PATH) or "")
+			or "JMS_Sub"
+		if not url_changed then
+			local put_prov_code = exec_trim(string.format(
+				"curl -sS -m 15 -o /dev/null -w '%%{http_code}' -X PUT -H %s 'http://127.0.0.1:%s/providers/proxies/%s'",
+				auth_hdr, cn_port, url_encode_comp(yaml_prov_key)
+			))
+			if put_prov_code == "204" or put_prov_code == "200" then
+				reloaded_live = true
+			end
+		end
+		if not reloaded_live then
+			local reload_Target = nixio.fs.stat(RUNTIME_YAML_PATH) and RUNTIME_YAML_PATH or CONFIG_YAML_PATH
+			local put_cfg_code = exec_trim(string.format(
+				"curl -sS -m 28 -o /dev/null -w '%%{http_code}' -X PUT -H %s -H 'Content-Type: application/json' -d %s 'http://127.0.0.1:%s/configs?force=true'",
+				auth_hdr, sh_quote(jsonc.stringify({ path = reload_Target })), cn_port
+			))
+			if put_cfg_code == "204" or put_cfg_code == "200" then
+				reloaded_live = true
+			end
+		end
+
+		-- Read back verified node count from running engine
+		local prov_raw = sys.exec(string.format(
+			"curl -s -m 2 -H %s http://127.0.0.1:%s/providers/proxies 2>/dev/null",
+			auth_hdr, cn_port
+		)) or ""
+		local prov_json = jsonc.parse(prov_raw)
+		if prov_json and type(prov_json.providers) == "table" then
+			local cnt = 0
+			for pname, pobj in pairs(prov_json.providers) do
+				if pname ~= "default" and type(pobj) == "table" and pobj.vehicleType ~= "Compatible" and type(pobj.proxies) == "table" then
+					cnt = cnt + #pobj.proxies
+				end
+			end
+			if cnt > 0 then node_cnt = cnt end
+		end
+	end
+
+	write_file_atomic(SUB_META_PATH, jsonc.stringify({
+		url = url,
+		nodeCount = node_cnt,
+		updatedAt = now_str,
+		usedGb = hdr_info and hdr_info.usedGb or 0,
+		totalGb = hdr_info and hdr_info.totalGb or 0,
+		expireStr = hdr_info and hdr_info.expireStr or "",
+	}))
+	invalidate_mihomo_cache()
+
+	if pid ~= "" then
+		if reloaded_live then
+			return true, string.format("订阅更新成功：已拉取校验并热加载 %d 个有效节点", node_cnt)
+		else
+			return false, "节点已下载保存，但通知分流内核重载失败，请重新开关分流引擎"
+		end
+	else
+		return true, string.format("订阅更新成功：已校验写入 %d 个有效节点至系统固件（开启分流即可使用）", node_cnt)
+	end
+end
+
+-- ============================================================================
+-- Synchronous Verified POST Mutations
+-- ============================================================================
+local body = read_body_json()
+local action = body.action or query.action or ""
+local u = uci_mod.cursor()
+
+if action == "save_wifi" then
+	local bands = body.bands or {}
+	local mapping = {
+		b24g = { dev = "MT7990_1_1", iface = "ra0" },
+		b5g  = { dev = "MT7990_1_2", iface = "rai0" },
+		b6g  = { dev = "MT7990_1_3", iface = "rax0" },
+	}
+	for k, target in pairs(mapping) do
+		local b = bands[k]
+		if type(b) == "table" then
+			if b.enabled ~= nil then
+				u:set("wireless", target.iface, "disabled", b.enabled and "0" or "1")
+			end
+			if type(b.ssid) == "string" and #trim(b.ssid) >= 1 and #trim(b.ssid) <= 32 then
+				u:set("wireless", target.iface, "ssid", trim(b.ssid))
+			end
+			if type(b.key) == "string" and #b.key >= 8 and #b.key <= 63 then
+				u:set("wireless", target.iface, "key", b.key)
+			end
+			if type(b.encryption) == "string" and b.encryption ~= "" then
+				u:set("wireless", target.iface, "encryption", b.encryption)
+			end
+			if b.channel ~= nil and tostring(b.channel) ~= "" then
+				u:set("wireless", target.dev, "channel", tostring(b.channel))
+			end
+			if type(b.htmode) == "string" and b.htmode ~= "" then
+				u:set("wireless", target.dev, "htmode", b.htmode)
+			end
+			if tonumber(b.txpower) then
+				local txp = math.max(10, math.min(100, math.floor(tonumber(b.txpower))))
+				u:set("wireless", target.dev, "txpower", tostring(txp))
+			end
+		end
+	end
+	if body.mloEnabled ~= nil and u:get("wireless", "apmld1") then
+		u:set("wireless", "apmld1", "disabled", body.mloEnabled and "0" or "1")
+		if bands.b5g and type(bands.b5g.ssid) == "string" and #trim(bands.b5g.ssid) >= 1 then
+			u:set("wireless", "apmld1", "ssid", trim(bands.b5g.ssid))
+		end
+		if bands.b5g and type(bands.b5g.key) == "string" and #bands.b5g.key >= 8 then
+			u:set("wireless", "apmld1", "key", bands.b5g.key)
+		end
+	end
+	if not u:commit("wireless") then
+		send_json(500, { ok = false, error = "无线配置写入固件失败" })
+		os.exit(0)
+	end
+	local rc = os.execute("/sbin/wifi reload >/dev/null 2>&1")
+	sleep_ms(1800)
+	os.execute("[ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true")
+	local check_up = exec_trim("iwinfo rai0 info | head -n 1")
+	if rc == 0 or rc == true or check_up ~= "" then
+		send_json(200, { ok = true, message = "Wi-Fi 7 配置更新成功：MT7990 无线驱动已完成重载生效" })
+	else
+		send_json(500, { ok = false, error = "无线配置已写入，但驱动重载返回异常，请检查无线状态" })
+	end
+
+elseif action == "set_mobile" then
+	local sub = body.subAction or ""
+	if sub == "rat" then
+		local code = tonumber(body.ratCode) or 21
+		sys.exec("mipc_wan_cli --nw_set_rat " .. tostring(code) .. " 2>/dev/null")
+		if u:get("network", "wan") then
+			u:set("network", "wan", "rattype", tostring(code))
+			u:commit("network")
+		end
+		sleep_ms(800)
+		local m = collect_modem_cached(true)
+		if m.ratCode == code then
+			send_json(200, { ok = true, message = string.format("网络制式切换成功：基带已生效为 %s (代码 %d)", m.ratCur, m.ratCode) })
+		else
+			send_json(500, { ok = false, error = string.format("网络制式切换未生效，基带当前仍为代码 %d", m.ratCode) })
+		end
+	elseif sub == "radio" then
+		local want_on = body.radioOn and true or false
+		sys.exec("mipc_wan_cli --nw_radio_state_set " .. (want_on and "1" or "0") .. " 2>/dev/null")
+		sleep_ms(1200)
+		local m = collect_modem_cached(true)
+		if m.radioOn == want_on then
+			send_json(200, { ok = true, message = want_on and "蜂窝射频开启成功：已恢复基站搜网连接" or "蜂窝射频关闭成功：已进入飞行模式" })
+		else
+			send_json(500, { ok = false, error = "蜂窝射频状态切换失败，请重试" })
+		end
+	elseif sub == "ims" then
+		local want_ims = body.imsOn and true or false
+		sys.exec("mipc_wan_cli --ims_set_config " .. (want_ims and "3" or "0") .. " 2>/dev/null")
+		local tst = read_telephony_state()
+		tst.imsUserDisabled = (not want_ims)
+		save_telephony_state(tst)
+		sleep_ms(800)
+		local m = collect_modem_cached(true)
+		if m.imsOn == want_ims then
+			send_json(200, { ok = true, message = want_ims and "IMS 增强承载开启成功" or "IMS 增强承载已关闭" })
+		else
+			send_json(500, { ok = false, error = "IMS 状态切换未生效" })
+		end
+	elseif sub == "apn" then
+		local raw_apn = trim(tostring(body.apn or ""))
+		local pdp = tostring(body.pdpType or "IPV4V6"):gsub("[^%w]", "")
+		if body.auto == true or raw_apn == "" or raw_apn:lower() == "auto" or raw_apn == "自动" or raw_apn == "自动匹配" then
+			if u:get("network", "wan") then
+				u:delete("network", "wan", "manual_apn_imsi")
+				u:set("network", "wan", "auto_conf", "1")
+				u:commit("network")
+			end
+			os.execute("(rmdir /tmp/air6-nr-attempted 2>/dev/null; AIR6_RUN_SUFFIX='-autoapn' /bin/sh /usr/lib/air6-nr/start.sh >/dev/null 2>&1) &")
+			invalidate_modem_cache()
+			send_json(200, { ok = true, message = "已恢复多网全自动 APN 匹配模式（移动/联通/电信/广电/国际卡插卡即自动拨号）" })
+			os.exit(0)
+		end
+		local apn = raw_apn:gsub("[^%w%.%-%_]", "")
+		if apn == "" then
+			send_json(400, { ok = false, error = "APN 接入点名称格式无效（留空或填 auto 可恢复全自动匹配）" })
+			os.exit(0)
+		end
+		local iptype = (pdp == "IP" and "1") or (pdp == "IPV6" and "2") or "3"
+		local cur_imsi = trim(at_cmd("AT+CIMI")):match("(%d%d%d%d%d%d%d%d%d%d%d%d%d%d+)") or ""
+		if u:get("network", "wan") then
+			u:set("network", "wan", "apn", apn)
+			u:set("network", "wan", "iaapn", apn)
+			u:set("network", "wan", "iptype", iptype)
+			u:set("network", "wan", "auth", "0")
+			u:set("network", "wan", "username", "")
+			u:set("network", "wan", "password", "")
+			if cur_imsi ~= "" then
+				u:set("network", "wan", "manual_apn_imsi", cur_imsi)
+			end
+			u:commit("network")
+		end
+		local target_cid = 2
+		local cur_cgd = at_cmd("AT+CGDCONT?")
+		local cid1_apn = cur_cgd:match('%+CGDCONT:%s*1,"[^"]+","([^"]*)"')
+		if cid1_apn and cid1_apn:lower() ~= "ims" and cid1_apn:lower() ~= "sos" then
+			target_cid = 1
+		end
+		local cgd_resp = at_cmd(string.format('AT+CGDCONT=%d,"%s","%s"', target_cid, pdp ~= "" and pdp or "IPV4V6", apn))
+		sys.exec("mipc_wan_cli --apn_ia_set " .. sh_quote(apn) .. " 2>/dev/null")
+		os.execute("ifup wan >/dev/null 2>&1 &")
+		local m = collect_modem_cached(true)
+		if cgd_resp:find("OK", 1, true) or m.apn == apn then
+			send_json(200, { ok = true, message = string.format("自定义 APN 已生效：%s (%s)；若日后更换其他 SIM 卡将自动恢复多网智能匹配", apn, pdp) })
+		else
+			send_json(500, { ok = false, error = "基带拒绝写入该 APN 参数" })
+		end
+	elseif sub == "pin" then
+		local pin = tostring(body.pin or ""):gsub("[^%d]", "")
+		if #pin >= 4 then
+			local out = exec_trim("mipc_wan_cli --sim_verify_pin " .. sh_quote(pin))
+			local m = collect_modem_cached(true)
+			if m.simReady or not out:lower():find("fail") then
+				send_json(200, { ok = true, message = "SIM PIN 验证成功：SIM 卡状态 " .. m.simStatus })
+			else
+				send_json(400, { ok = false, error = "SIM PIN 解锁失败：PIN 码错误或已被锁定" })
+			end
+		else
+			send_json(400, { ok = false, error = "请输入有效的 4~8 位数字 PIN 码" })
+		end
+	else
+		send_json(400, { ok = false, error = "未知移动网络子操作" })
+	end
+
+elseif action == "set_bandlock" then
+	local cur_m = collect_modem_cached(false)
+	local default_nr = default_nr_sa_epbseh_for_sim(cur_m.mccmnc)
+	if body.reset then
+		at_cmd("AT+EMMCHLCK=0")
+		local ok_ep, _ = apply_epbseh_idempotent(default_nr, cur_m.simReady, cur_m.radioOn)
+		if not ok_ep then
+			send_json(500, { ok = false, error = "恢复默认频段失败：基带拒绝写入掩码" })
+			os.exit(0)
+		end
+		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
+		local m = collect_modem_cached(true)
+		local locked_str = table.concat(m.nrBandsLocked or {}, "/")
+		send_json(200, {
+			ok = true,
+			message = "默认全频段恢复成功：基带当前启用 " .. locked_str,
+		})
+	else
+		local req_list = {}
+		for _, b in ipairs(body.bands or {}) do
+			local code = tostring(b):upper()
+			-- On Mainland China (460xx) SIMs, keep N77 out when N78 is also requested so C-band never mis-maps to n77
+			if not (is_mainland_cn_plmn(cur_m.mccmnc) and code == "N77" and # (body.bands or {}) > 1) then
+				req_list[#req_list + 1] = code
+			end
+		end
+		local nr_hex = encode_nr_sa_epbseh(req_list)
+		local ok_ep, changed, prev_nr = apply_epbseh_idempotent(nr_hex, cur_m.simReady, cur_m.radioOn, true)
+		if not ok_ep then
+			send_json(500, { ok = false, error = "频段锁定失败：基带拒绝写入掩码" })
+			os.exit(0)
+		end
+		if cur_m.simReady and cur_m.radioOn then
+			if changed then
+				sleep_ms(1800)
+			end
+			local reg_ok = (tonumber(cur_m.ratCode) == 3)
+				and wait_for_5g_reg(10, 650)
+				or wait_for_nr_sa_only(10, 650)
+			if not reg_ok then
+				-- Selected 5G band(s) have no 5G SA coverage for this SIM: auto-rollback to prevent outage or 4G-only drop!
+				local rb_nr = (prev_nr and #prev_nr >= 24 and prev_nr:lower() ~= nr_hex:lower()) and prev_nr or default_nr
+				at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', rb_nr))
+				sleep_ms(1800)
+				wait_for_nr_sa_only(10, 650)
+				ensure_registration_and_wan(true, true, 12, 16)
+				local m_rb = collect_modem_cached(true)
+				send_json(400, {
+					ok = false,
+					error = string.format(
+						"当前运营商周边无所选 5G 频段 (%s) 可用信号，已自动回退至可用频段 (%s) 防止断网",
+						table.concat(req_list, "/"),
+						table.concat(m_rb.nrBandsLocked or {}, "/")
+					),
+				})
+				os.exit(0)
+			end
+			ensure_registration_and_wan(true, true, 4, 16)
+		end
+		local m = collect_modem_cached(true)
+		local locked_str = table.concat(m.nrBandsLocked or {}, "/")
+		send_json(200, {
+			ok = true,
+			message = "5G 频段锁定成功：基带当前生效频段 " .. locked_str,
+		})
+	end
+
+elseif action == "set_celllock" then
+	local cur_m = collect_modem_cached(false)
+	if body.unlock then
+		local resp = at_cmd("AT+EMMCHLCK=0")
+		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
+		local m = collect_modem_cached(true)
+		if not m.cellLocked and not resp:find("ERROR", 1, true) then
+			send_json(200, { ok = true, message = "解除小区锁定成功：基带已恢复全自动寻优与正常联网" })
+		else
+			send_json(500, { ok = false, error = "解除小区锁定失败，基带返回异常" })
+		end
+	else
+		local arfcn = tonumber(body.arfcn)
+		local has_raw_pci = (body.pci ~= nil and tostring(body.pci) ~= "")
+		local pci = has_raw_pci and tonumber(body.pci) or nil
+		if not arfcn or arfcn <= 0 or (has_raw_pci and (not pci or pci < 0 or pci > 1007)) then
+			send_json(400, { ok = false, error = "请输入有效的 NR-ARFCN 频点，以及可选的 PCI 小区号 (0~1007)" })
+			os.exit(0)
+		end
+		local ok_sw, rolled_back = switch_to_preferred_target(arfcn, pci, cur_m, false)
+		local m = collect_modem_cached(true)
+		if ok_sw then
+			send_json(200, {
+				ok = true,
+				message = pci
+					and string.format(
+						"小区优选生效：已驻留 %s 频点 %d / PCI %d (%d MHz)",
+						tostring(m.band or "5G"), arfcn, pci, tonumber(m.bwMhz) or 60
+					)
+					or string.format(
+						"频点优选生效：已驻留 %s 频点 %d / PCI %d (%d MHz)",
+						tostring(m.band or "5G"), arfcn, tonumber(m.pci) or 0, tonumber(m.bwMhz) or 60
+					),
+			})
+		elseif rolled_back then
+			send_json(400, {
+				ok = false,
+				error = string.format(
+					"目标小区 (%d%s) 无可用信号或拒绝接入，已自动回退至正常驻留防止断网",
+					arfcn, pci and (" / PCI " .. tostring(pci)) or ""
+				),
+			})
+		else
+			send_json(500, { ok = false, error = "小区锁定失败：基带不支持该频点或参数无效" })
+		end
+	end
+
+elseif action == "set_mihomo" then
+	invalidate_mihomo_cache()
+	local sub = body.subAction or ""
+	local cn_port, secret, _, _, _ = read_active_mihomo_config(u)
+	local auth_hdr = sh_quote("Authorization: Bearer " .. secret)
+
+	if sub == "toggle" then
+		local en = body.enabled and true or false
+		u:set("openclash", "config", "enable", en and "1" or "0")
+		u:set("openclash", "config", "geodata_loader", "memconservative")
+		u:commit("openclash")
+
+		if en then
+			write_file_str("/tmp/openclash_start.log", "")
+			local start_act = (exec_trim("pidof clash") == "") and "start" or "restart"
+			os.execute("/etc/init.d/openclash " .. start_act .. " </dev/null >/dev/null 2>&1 &")
+			local api_ok = false
+			local cur_mode = "RULE"
+			for _ = 1, 64 do
+				sleep_ms(500)
+				if exec_trim("pidof clash") ~= "" then
+					if not api_ok then
+						local c2_port, c2_sec = read_active_mihomo_config(u)
+						local cfg_raw = sys.exec(string.format(
+							"curl -s -m 1 -H %s http://127.0.0.1:%s/configs 2>/dev/null",
+							sh_quote("Authorization: Bearer " .. c2_sec), c2_port
+						)) or ""
+						local cfg = jsonc.parse(cfg_raw)
+						if cfg and cfg.mode then
+							api_ok = true
+							cur_mode = tostring(cfg.mode):upper()
+						end
+					end
+					if api_ok then
+						local start_log = read_file_str("/tmp/openclash_start.log") or ""
+						if start_log:find("OpenClash Start Successful", 1, true) then
+							sleep_ms(1500)
+							break
+						end
+					end
+				end
+			end
+			invalidate_mihomo_cache()
+			if api_ok then
+				local st = get_mihomo_status(u)
+				send_json(200, {
+					ok = true,
+					message = string.format("智能分流开启成功：%s 模式与透明网关已就绪（共加载 %d 个节点）", cur_mode, st.nodeCount or 0),
+				})
+			else
+				send_json(500, {
+					ok = false,
+					error = "智能分流内核启动超时失败，请检查节点配置后重试",
+				})
+			end
+		else
+			os.execute("/etc/init.d/openclash stop </dev/null >/dev/null 2>&1")
+			for _ = 1, 16 do
+				if exec_trim("pidof clash") == "" then break end
+				sleep_ms(400)
+			end
+			local forced = false
+			if exec_trim("pidof clash") ~= "" then
+				os.execute("killall -9 clash >/dev/null 2>&1")
+				forced = true
+			end
+			-- Immediately clean up any leftover 127.0.0.1#7874 upstream in dnsmasq (Pitfall #15)
+			os.execute([[
+				changed=0
+				for s in $(uci -q get dhcp.@dnsmasq[0].server); do
+					case "$s" in
+						127.0.0.1#*)
+							uci -q del_list dhcp.@dnsmasq[0].server="$s"
+							changed=1
+							;;
+					esac
+				done
+				if [ "$(uci -q get dhcp.@dnsmasq[0].noresolv)" = "1" ] && [ -z "$(uci -q get dhcp.@dnsmasq[0].server)" ]; then
+					uci -q delete dhcp.@dnsmasq[0].noresolv
+					changed=1
+				fi
+				if [ "$changed" = "1" ] || [ "]] .. (forced and "1" or "0") .. [[" = "1" ]; then
+					uci commit dhcp
+					/etc/init.d/dnsmasq restart >/dev/null 2>&1
+				fi
+			]])
+			invalidate_mihomo_cache()
+			if exec_trim("pidof clash") == "" then
+				send_json(200, { ok = true, message = "智能分流已成功关闭，内网流量与 DNS 已恢复纯净直连" })
+			else
+				send_json(500, { ok = false, error = "智能分流停止失败：内核进程未能正常退出" })
+			end
+		end
+
+	elseif sub == "mode" then
+		local m = tostring(body.mode or "rule"):lower()
+		if m ~= "rule" and m ~= "global" and m ~= "direct" then m = "rule" end
+		local hc = exec_trim(string.format(
+			"curl -sS -m 3 -o /dev/null -w '%%{http_code}' -X PATCH -H %s -H 'Content-Type: application/json' -d %s http://127.0.0.1:%s/configs",
+			auth_hdr, sh_quote(jsonc.stringify({ mode = m })), cn_port
+		))
+		u:set("openclash", "config", "proxy_mode", m)
+		u:commit("openclash")
+		invalidate_mihomo_cache()
+		local mode_names = { rule = "规则分流 (Rule)", global = "全局代理 (Global)", direct = "纯净直连 (Direct)" }
+		if hc == "204" or hc == "200" then
+			send_json(200, { ok = true, message = "分流模式切换成功：当前生效为 " .. (mode_names[m] or m:upper()) })
+		else
+			send_json(500, { ok = false, error = "分流模式切换失败：分流内核未运行或未响应" })
+		end
+
+	elseif sub == "select_node" then
+		local group = tostring(body.group or "🚀 节点选择")
+		local node = tostring(body.node or "")
+		if node == "" then
+			send_json(400, { ok = false, error = "未指定要切换的节点名称" })
+			os.exit(0)
+		end
+		local enc_group = url_encode_comp(group)
+		-- Check group type first so URLTest / Fallback groups give honest feedback
+		local grp_raw = sys.exec(string.format(
+			"curl -s -m 2 -H %s 'http://127.0.0.1:%s/proxies/%s' 2>/dev/null",
+			auth_hdr, cn_port, enc_group
+		)) or ""
+		local grp_info = jsonc.parse(grp_raw)
+		if grp_info and grp_info.type and grp_info.type ~= "Selector" then
+			send_json(400, {
+				ok = false,
+				error = string.format("【%s】属于自动测速策略组，由内核自动择优，请在手动选择策略组中切换节点", group),
+			})
+			os.exit(0)
+		end
+
+		local hc = exec_trim(string.format(
+			"curl -sS -m 3 -o /dev/null -w '%%{http_code}' -X PUT -H %s -H 'Content-Type: application/json' -d %s 'http://127.0.0.1:%s/proxies/%s'",
+			auth_hdr, sh_quote(jsonc.stringify({ name = node })), cn_port, enc_group
+		))
+		invalidate_mihomo_cache()
+		if hc == "204" or hc == "200" then
+			send_json(200, { ok = true, message = string.format("节点切换成功：【%s】已生效为 %s", group, node) })
+		else
+			send_json(500, { ok = false, error = "节点切换失败：分流内核返回 HTTP " .. tostring(hc) })
+		end
+
+	elseif sub == "url_test" then
+		local group = tostring(body.group or "🚀 节点选择")
+		local enc_group = url_encode_comp(group)
+		local delay_raw = sys.exec(string.format(
+			"curl -s -m 6 -X GET -H %s 'http://127.0.0.1:%s/group/%s/delay?url=https%%3A%%2F%%2Fwww.gstatic.com%%2Fgenerate_204&timeout=3000' 2>/dev/null",
+			auth_hdr, cn_port, enc_group
+		)) or ""
+		local delay_map = jsonc.parse(delay_raw)
+		invalidate_mihomo_cache()
+		if type(delay_map) == "table" then
+			local ok_cnt, best_ms, best_node = 0, 999999, ""
+			for k, v in pairs(delay_map) do
+				local ms = tonumber(v) or 0
+				if k ~= "message" and ms > 0 then
+					ok_cnt = ok_cnt + 1
+					if ms < best_ms then
+						best_ms = ms
+						best_node = k
+					end
+				end
+			end
+			if ok_cnt > 0 then
+				send_json(200, {
+					ok = true,
+					message = string.format("延迟测速成功：%d 个节点连通，最低 %d ms (%s)", ok_cnt, best_ms, best_node),
+				})
+			else
+				send_json(400, { ok = false, error = "延迟测速失败：当前策略组节点全部连接超时" })
+			end
+		else
+			send_json(500, { ok = false, error = "延迟测速失败：分流内核未响应测速请求" })
+		end
+
+	elseif sub == "save_sub" or sub == "sync_sub" then
+		local ok_sync, msg_or_err = sync_firmware_subscription(u, sub == "save_sub" and (body.subUrl or "") or "")
+		if ok_sync then
+			send_json(200, { ok = true, message = msg_or_err })
+		else
+			send_json(400, { ok = false, error = msg_or_err })
+		end
+	else
+		send_json(400, { ok = false, error = "未知分流控制操作" })
+	end
+
+elseif action == "save_lan" then
+	local sub = body.subAction or "save_base"
+	if sub == "add_static" then
+		local name = tostring(body.name or "静态设备"):gsub("[^%w%-%_%.%z\128-\255]", "")
+		local mac = trim(body.mac or ""):lower()
+		local ip = trim(body.ip or "")
+		if not mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") or not ip:match("^%d+%.%d+%.%d+%.%d+$") then
+			send_json(400, { ok = false, error = "MAC 地址或 IP 格式不正确" })
+			os.exit(0)
+		end
+		-- Avoid duplicate bindings for same MAC
+		u:foreach("dhcp", "host", function(s)
+			if tostring(s.mac or ""):lower() == mac then
+				u:delete("dhcp", s[".name"])
+			end
+		end)
+		local sec = u:add("dhcp", "host")
+		u:set("dhcp", sec, "name", name ~= "" and name or "静态终端")
+		u:set("dhcp", sec, "mac", mac)
+		u:set("dhcp", sec, "ip", ip)
+		u:set("dhcp", sec, "dns", "1")
+		u:commit("dhcp")
+		local rc = os.execute("/etc/init.d/dnsmasq reload >/dev/null 2>&1")
+		if rc == 0 or rc == true then
+			send_json(200, { ok = true, message = string.format("静态 IP 绑定成功：%s 已固定为 %s", name ~= "" and name or mac:upper(), ip) })
+		else
+			send_json(500, { ok = false, error = "DHCP 服务重载失败" })
+		end
+	elseif sub == "del_static" then
+		local id = tostring(body.id or "")
+		if id ~= "" and u:get("dhcp", id) == "host" then
+			u:delete("dhcp", id)
+			u:commit("dhcp")
+			os.execute("/etc/init.d/dnsmasq reload >/dev/null 2>&1")
+			send_json(200, { ok = true, message = "静态 IP 绑定删除成功" })
+		else
+			send_json(400, { ok = false, error = "未找到对应的静态绑定条目" })
+		end
+	else
+		local old_ip = u:get("network", "lan", "ipaddr") or "192.168.1.100"
+		local ip = trim(body.ipaddr or "")
+		local mask = trim(body.netmask or "")
+		if ip:match("^%d+%.%d+%.%d+%.%d+$") then u:set("network", "lan", "ipaddr", ip) end
+		if mask:match("^%d+%.%d+%.%d+%.%d+$") then u:set("network", "lan", "netmask", mask) end
+		local dns_tbl = {}
+		if trim(body.dns1 or ""):match("^%d+%.%d+%.%d+%.%d+$") then dns_tbl[#dns_tbl + 1] = trim(body.dns1) end
+		if trim(body.dns2 or ""):match("^%d+%.%d+%.%d+%.%d+$") then dns_tbl[#dns_tbl + 1] = trim(body.dns2) end
+		if #dns_tbl > 0 then
+			u:set("network", "lan", "dns", dns_tbl)
+		else
+			u:delete("network", "lan", "dns")
+		end
+		if body.dhcpIgnore ~= nil then
+			u:set("dhcp", "lan", "ignore", body.dhcpIgnore and "1" or "0")
+		end
+		if tonumber(body.dhcpStart) then
+			u:set("dhcp", "lan", "start", tostring(math.max(2, math.floor(tonumber(body.dhcpStart)))))
+		end
+		if tonumber(body.dhcpLimit) then
+			u:set("dhcp", "lan", "limit", tostring(math.max(5, math.floor(tonumber(body.dhcpLimit)))))
+		end
+		if type(body.dhcpLeasetime) == "string" and body.dhcpLeasetime:match("^%d+[hmd]$") then
+			u:set("dhcp", "lan", "leasetime", body.dhcpLeasetime)
+		end
+		if body.ipv6Ra ~= nil then
+			u:set("dhcp", "lan", "ra", body.ipv6Ra and "server" or "disabled")
+			u:set("dhcp", "lan", "dhcpv6", body.ipv6Ra and "server" or "disabled")
+		end
+		u:commit("network")
+		u:commit("dhcp")
+		local rc = os.execute("/etc/init.d/dnsmasq reload >/dev/null 2>&1; /etc/init.d/odhcpd reload >/dev/null 2>&1")
+		if ip ~= "" and ip ~= old_ip then
+			send_json(200, { ok = true, message = "网关地址修改成功，请使用新地址 http://" .. ip .. " 访问控制台" })
+			os.execute("(sleep 1; ifup lan) >/dev/null 2>&1 &")
+		elseif rc == 0 or rc == true then
+			send_json(200, { ok = true, message = "局域网与 DHCP 地址池配置保存生效成功" })
+		else
+			send_json(500, { ok = false, error = "DHCP 服务重载异常，请检查参数" })
+		end
+	end
+
+elseif action == "save_firewall" then
+	local sub = body.subAction or "save_base"
+	if sub == "add_forward" then
+		local name = tostring(body.name or "端口转发"):gsub("[^%w%-%_%.%z\128-\255]", "")
+		local proto = tostring(body.proto or "tcp udp")
+		if proto ~= "tcp" and proto ~= "udp" and proto ~= "tcp udp" then proto = "tcp udp" end
+		local src_dport = tostring(body.srcDport or ""):gsub("[^%d%-:]", "")
+		local dest_ip = trim(body.destIp or "")
+		local dest_port = tostring(body.destPort or src_dport):gsub("[^%d%-:]", "")
+		if src_dport == "" or not dest_ip:match("^%d+%.%d+%.%d+%.%d+$") then
+			send_json(400, { ok = false, error = "请填写合法的外部端口与内网目标 IP" })
+			os.exit(0)
+		end
+		local sec = u:add("firewall", "redirect")
+		u:set("firewall", sec, "target", "DNAT")
+		u:set("firewall", sec, "name", name ~= "" and name or ("映射-" .. src_dport))
+		u:set("firewall", sec, "src", "wan")
+		u:set("firewall", sec, "src_dport", src_dport)
+		u:set("firewall", sec, "proto", proto)
+		u:set("firewall", sec, "dest", "lan")
+		u:set("firewall", sec, "dest_ip", dest_ip)
+		u:set("firewall", sec, "dest_port", dest_port)
+		u:set("firewall", sec, "enabled", "1")
+		u:commit("firewall")
+		local rc = os.execute("/etc/init.d/firewall reload >/dev/null 2>&1")
+		if rc == 0 or rc == true then
+			send_json(200, { ok = true, message = string.format("端口转发规则生效成功：WAN :%s -> %s:%s", src_dport, dest_ip, dest_port) })
+		else
+			send_json(500, { ok = false, error = "端口转发写入后重载防火墙失败" })
+		end
+	elseif sub == "del_forward" then
+		local id = tostring(body.id or "")
+		if id ~= "" and u:get("firewall", id) == "redirect" then
+			u:delete("firewall", id)
+			u:commit("firewall")
+			os.execute("/etc/init.d/firewall reload >/dev/null 2>&1")
+			send_json(200, { ok = true, message = "端口转发规则已移除生效" })
+		else
+			send_json(400, { ok = false, error = "未找到对应的端口转发规则" })
+		end
+	else
+		u:foreach("firewall", "defaults", function(s)
+			if body.synFlood ~= nil then
+				u:set("firewall", s[".name"], "syn_flood", body.synFlood and "1" or "0")
+			end
+			if body.dropInvalid ~= nil then
+				u:set("firewall", s[".name"], "drop_invalid", body.dropInvalid and "1" or "0")
+			end
+			-- Always enforce Pitfall #11 protection: flow_offloading=0 & flow_offloading_hw=0
+			u:set("firewall", s[".name"], "flow_offloading", "0")
+			u:set("firewall", s[".name"], "flow_offloading_hw", "0")
+		end)
+		if body.wanPing ~= nil then
+			u:foreach("firewall", "rule", function(s)
+				if s.name == "Allow-Ping" and s.src == "wan" then
+					u:set("firewall", s[".name"], "target", body.wanPing and "ACCEPT" or "DROP")
+				end
+			end)
+		end
+		if body.dmzIp ~= nil then
+			local dmz = trim(body.dmzIp)
+			u:foreach("firewall", "redirect", function(s)
+				if s.name == "Air6_DMZ" then
+					u:delete("firewall", s[".name"])
+				end
+			end)
+			if dmz ~= "" and dmz:match("^%d+%.%d+%.%d+%.%d+$") then
+				local sec = u:add("firewall", "redirect")
+				u:set("firewall", sec, "name", "Air6_DMZ")
+				u:set("firewall", sec, "src", "wan")
+				u:set("firewall", sec, "proto", "all")
+				u:set("firewall", sec, "dest", "lan")
+				u:set("firewall", sec, "dest_ip", dmz)
+				u:set("firewall", sec, "target", "DNAT")
+			end
+		end
+		u:commit("firewall")
+		local rc = os.execute("/etc/init.d/firewall reload >/dev/null 2>&1")
+		if rc == 0 or rc == true then
+			send_json(200, { ok = true, message = "防火墙安全策略与 DMZ 配置已重载生效" })
+		else
+			send_json(500, { ok = false, error = "防火墙策略重载失败" })
+		end
+	end
+
+elseif action == "sms_action" then
+	ensure_sms_db()
+	local sub = body.subAction or ""
+	if sub == "mark_read" and tonumber(body.id) then
+		sqlite_exec(string.format("UPDATE sms SET read=1 WHERE id=%d;", tonumber(body.id)))
+		send_json(200, { ok = true })
+	elseif sub == "delete" and tonumber(body.id) then
+		sqlite_exec(string.format("DELETE FROM sms WHERE id=%d;", tonumber(body.id)))
+		send_json(200, { ok = true, message = "短信记录删除成功" })
+	elseif sub == "delete_all" then
+		sqlite_exec("DELETE FROM sms;")
+		send_json(200, { ok = true, message = "全部本地短信记录已清空", messages = {} })
+	elseif sub == "mark_all_read" then
+		sqlite_exec("UPDATE sms SET read=1;")
+		send_json(200, { ok = true, message = "全部未读短信已标为已读" })
+	elseif sub == "sync" then
+		local cnt = sync_modem_sms(true)
+		local msgs = list_sms()
+		send_json(200, {
+			ok = true,
+			syncedCount = cnt,
+			messages = msgs,
+			message = cnt > 0
+				and string.format("基带短信同步完成：新收取并合并 %d 条短信", cnt)
+				or "基带收件箱已同步，暂无新短信",
+		})
+	elseif sub == "send" then
+		local phone = tostring(body.phone or ""):gsub("[^%d%+]", "")
+		local text = trim(body.text or "")
+		if #phone < 3 or text == "" then
+			send_json(400, { ok = false, error = "请输入有效的收件人号码与短信内容" })
+			os.exit(0)
+		end
+		local sent_ok, sms_err, seg_cnt = send_sms_via_atcid(phone, text)
+		if not sent_ok then
+			send_json(400, { ok = false, error = "短信发送失败：" .. tostring(sms_err) })
+			os.exit(0)
+		end
+		insert_sms_db("sent", phone, "", os.time(), text, true)
+		local seg_note = (seg_cnt and seg_cnt > 1) and string.format("（长短信共 %d 段）", seg_cnt) or ""
+		send_json(200, {
+			ok = true,
+			segments = seg_cnt or 1,
+			message = "短信发送成功：已通过 5G 基带送达 " .. phone .. seg_note,
+		})
+	else
+		send_json(400, { ok = false, error = "未知短信操作" })
+	end
+
+elseif action == "run_at" then
+	local cmd = trim(body.cmd or "")
+	if cmd == "" or #cmd > 160 or cmd:find("[%c]") then
+		send_json(400, { ok = false, error = "指令格式不合法" })
+		os.exit(0)
+	end
+	local up = cmd:upper()
+	if not up:match("^AT") then
+		send_json(400, { ok = false, error = "指令必须以 AT 开头" })
+		os.exit(0)
+	end
+	if up:find("EGMR=1", 1, true) or up:find("ENWRESET", 1, true) then
+		send_json(400, { ok = false, error = "安全保护拦截：禁止通过 Web 终端写入受保护的本机 IMEI / NVRAM 分区" })
+		os.exit(0)
+	end
+	if not IS_OWNER_UNIT then
+		local restricted_tokens = {
+			"ESBP", "EGMC", "EMETACFG", "EPBSEH",
+			"ERFIDX", "EDSBP", "KSBAND", "EGMREXT", "ESMLCK", "CRSM",
+			"CSIM", "CPBW", "CFUN=0", "CFUN=4", "EFUN=0", "EMMCHLCK=1", "EMMCHLCK=2",
+		}
+		for _, tok in ipairs(restricted_tokens) do
+			if up:find(tok, 1, true) then
+				send_json(400, { ok = false, error = "安全保护拦截：受保护的底层射频寄存器与校准区禁止读取或写入" })
+				os.exit(0)
+			end
+		end
+	end
+	local out = at_cmd(cmd)
+	local lines = {}
+	for l in out:gmatch("[^\n]+") do
+		local tl = trim(l)
+		if tl ~= "" and tl ~= "AT response:" then
+			lines[#lines + 1] = tl
+		end
+	end
+	if #lines == 0 then lines = { "(无返回内容)" } end
+	send_json(200, {
+		ok = true,
+		cmd = cmd,
+		output = lines,
+		timestamp = os.date("%H:%M:%S"),
+	})
+
+elseif action == "system_action" then
+	local sub = body.subAction or ""
+	if sub == "reboot_modem" then
+		sys.exec("mipc_wan_cli --nw_radio_state_set 0 >/dev/null 2>&1")
+		sleep_ms(2000)
+		sys.exec("mipc_wan_cli --nw_radio_state_set 1 >/dev/null 2>&1")
+		local reg_ok = false
+		for _ = 1, 14 do
+			sleep_ms(800)
+			local st = exec_trim("mipc_wan_cli --show_register_status")
+			if st:find("REGISTER_STATE_HOME", 1, true) or st:find("ROAMING", 1, true) then
+				reg_ok = true
+				break
+			end
+		end
+		local m = collect_modem_cached(true)
+		if reg_ok or m.registered then
+			send_json(200, { ok = true, message = "5G 基带软重启成功：已完成重新搜网并注册至 " .. (m.operator or "运营商网络") })
+		else
+			send_json(500, { ok = false, error = "基带射频已重启，但暂未完成运营商网络注册，请检查信号或 SIM 卡" })
+		end
+	elseif sub == "restart_wan" then
+		sys.exec("ubus call network.interface.wan down >/dev/null 2>&1")
+		sleep_ms(1200)
+		sys.exec("ubus call network.interface.wan up >/dev/null 2>&1")
+		local got_ip = ""
+		for _ = 1, 14 do
+			sleep_ms(800)
+			local rt = get_realtime_wan_and_speed()
+			if rt.wanIpv4 and rt.wanIpv4 ~= "" then
+				got_ip = rt.wanIpv4
+				break
+			end
+		end
+		if got_ip ~= "" then
+			send_json(200, { ok = true, message = "WAN 蜂窝重拨成功：已重新获取承载地址 " .. got_ip })
+		else
+			send_json(500, { ok = false, error = "WAN 重拨后暂未分配到 IP 地址，请检查蜂窝驻网与 APN 状态" })
+		end
+	elseif sub == "set_password" then
+		local pwd = tostring(body.password or "")
+		if #pwd < 4 or #pwd > 128 then
+			send_json(400, { ok = false, error = "新密码长度需在 4 到 128 位之间" })
+			os.exit(0)
+		end
+		if IS_OWNER_UNIT then
+			local q = sh_quote(pwd)
+			local rc = os.execute("printf '%s\\n%s\\n' " .. q .. " " .. q .. " | passwd root >/dev/null 2>&1")
+			if rc == 0 or rc == true then
+				send_json(200, { ok = true, message = "系统管理员密码修改成功" })
+			else
+				send_json(500, { ok = false, error = "系统管理员密码修改失败" })
+			end
+		else
+			os.execute("mkdir -p /etc/air6-ota && chmod 700 /etc/air6-ota")
+			local ptmp = "/tmp/.adm_p_" .. tostring(nixio.getpid())
+			write_file_str(ptmp, "AIROS_CONSOLE_ADMIN_V1:" .. pwd)
+			nixio.fs.chmod(ptmp, 600)
+			local dgst = exec_trim("sha256sum " .. sh_quote(ptmp) .. " | awk '{print $1}'")
+			os.remove(ptmp)
+			os.execute("passwd -l root >/dev/null 2>&1 || true")
+			if #dgst == 64 and write_file_atomic("/etc/air6-ota/.adm_pwd", dgst .. "\n") then
+				nixio.fs.chmod("/etc/air6-ota/.adm_pwd", 600)
+				send_json(200, { ok = true, message = "面板管理密码已更新保存" })
+			else
+				send_json(500, { ok = false, error = "面板管理密码保存失败" })
+			end
+		end
+	elseif sub == "eng_maint" then
+		if not nixio.fs.stat("/usr/libexec/air6-ota-core") then
+			send_json(500, { ok = false, error = "系统安全校验组件未就绪" })
+			os.exit(0)
+		end
+		local em_in = "/tmp/.em_req_" .. tostring(nixio.getpid()) .. ".json"
+		write_file_str(em_in, jsonc.stringify({
+			mode = tostring(body.mode or "status"),
+			auth = tostring(body.slotAuthCode or ""),
+			tempPwd = tostring(body.tempPwd or ""),
+		}))
+		nixio.fs.chmod(em_in, 600)
+		local raw = sys.exec("/usr/libexec/air6-ota-core eng-maint < " .. sh_quote(em_in) .. " 2>/dev/null") or ""
+		os.remove(em_in)
+		local parsed = jsonc.parse(raw)
+		if type(parsed) == "table" then
+			send_json(parsed.ok and 200 or 400, parsed)
+		else
+			send_json(500, { ok = false, error = "工程维护授权校验执行异常" })
+		end
+	elseif sub == "switch_slot" then
+		if not nixio.fs.stat("/usr/libexec/air6-ota-core") then
+			send_json(500, { ok = false, error = "系统安全校验组件未就绪" })
+			os.exit(0)
+		end
+		local sg_in = "/tmp/.sg_req_" .. tostring(nixio.getpid()) .. ".json"
+		write_file_str(sg_in, jsonc.stringify({
+			slot = tostring(body.slot or ""),
+			auth = tostring(body.slotAuthCode or ""),
+		}))
+		nixio.fs.chmod(sg_in, 600)
+		local raw = sys.exec("/usr/libexec/air6-ota-core switch-slot < " .. sh_quote(sg_in) .. " 2>/dev/null") or ""
+		os.remove(sg_in)
+		local parsed = jsonc.parse(raw)
+		if type(parsed) == "table" then
+			send_json(parsed.ok and 200 or 400, parsed)
+		else
+			send_json(500, { ok = false, error = "启动槽位安全校验执行异常" })
+		end
+	elseif sub == "reboot_router" then
+		send_json(200, { ok = true, message = "重启指令已确认生效：整机即将重新启动，请约 60 秒后重新连接" })
+		os.execute("(sleep 1; /sbin/reboot) >/dev/null 2>&1 &")
+	else
+		send_json(400, { ok = false, error = "未知系统维护操作" })
+	end
+
+elseif action == "telephony_action" then
+	local sub = tostring(body.subAction or "")
+	local st_saved = read_telephony_state()
+
+	if sub == "dial" then
+		local safe_num = tostring(body.phone or ""):gsub("[^%d%*#%+,]", "")
+		if #safe_num < 2 or #safe_num > 28 then
+			send_json(400, { ok = false, error = "拨号失败：请输入有效的电话号码或服务代码" })
+			os.exit(0)
+		end
+		local sim_raw = exec_trim("mipc_wan_cli --show_sim_status")
+		local sim_ok = sim_raw:find("COMPLETE_READY", 1, true) ~= nil or sim_raw:find("SIM_STATUS_READY", 1, true) ~= nil
+		local rad_ok = exec_trim("mipc_wan_cli --nw_radio_state_get"):find("RADIO_STATE_ON", 1, true) ~= nil
+		if not sim_ok or not rad_ok then
+			send_json(400, { ok = false, error = "拨号失败：SIM 卡未就绪或蜂窝射频已关闭" })
+			os.exit(0)
+		end
+
+		local dial_out = exec_trim("mipc_wan_cli --dial_request=" .. sh_quote(safe_num))
+		sleep_ms(650)
+		local tel = collect_telephony_status(true)
+		if tel.activeCallCount == 0 then
+			sleep_ms(550)
+			tel = collect_telephony_status(true)
+		end
+		if tel.activeCallCount > 0 then
+			activate_voice_audio_path(st_saved.volumeLevel, false)
+			tel = collect_telephony_status(true)
+			local first_lbl = (tel.activeCalls[1] and tel.activeCalls[1].stateLabel) or "呼叫建立中"
+			append_call_history({
+				phone = safe_num,
+				direction = "MO",
+				status = "dialed",
+				note = first_lbl,
+			})
+			tel.history = read_call_history()
+			send_json(200, {
+				ok = true,
+				message = string.format("呼叫已接通语音链路：正在呼叫 %s (%s)", safe_num, first_lbl),
+				telephony = tel,
+			})
+		else
+			local reason = (not tel.imsRegistered)
+				and "当前 SIM 卡未注册 IMS (VoNR/VoLTE)，运营商网络未建立语音承载"
+				or ("基带未建立呼叫通道 (" .. (dial_out ~= "" and dial_out or tel.callStatusRaw) .. ")")
+			append_call_history({
+				phone = safe_num,
+				direction = "MO",
+				status = "failed",
+				note = tel.imsRegistered and "呼叫未接通" or "IMS 未注册被拒",
+			})
+			tel.history = read_call_history()
+			send_json(400, {
+				ok = false,
+				error = "拨号未建立通话：" .. reason,
+				telephony = tel,
+			})
+		end
+
+	elseif sub == "hangup_foreground" or sub == "hangup_all" then
+		local before = collect_telephony_status(false)
+		local flag = (sub == "hangup_foreground") and "--hangup_foreground" or "--hangup_all"
+		sys.exec("mipc_wan_cli " .. flag .. " 2>/dev/null")
+		sleep_ms(450)
+		local after = collect_telephony_status(true)
+		if sub == "hangup_all" and after.activeCallCount > 0 then
+			at_cmd("AT+CHUP")
+			sleep_ms(350)
+			after = collect_telephony_status(true)
+		end
+		if after.activeCallCount == 0 then
+			deactivate_voice_audio_path()
+			after.speechOn = false
+		end
+		if before.activeCallCount == 0 then
+			send_json(200, {
+				ok = true,
+				message = "挂断校验完成：当前基带无进行中的通话（活跃通话 0 路）",
+				telephony = after,
+			})
+		elseif sub == "hangup_all" and after.activeCallCount == 0 then
+			send_json(200, {
+				ok = true,
+				message = "挂断成功：全部通话与语音音频通道已终止释放",
+				telephony = after,
+			})
+		elseif after.activeCallCount < before.activeCallCount then
+			send_json(200, {
+				ok = true,
+				message = string.format("当前前台通话已挂断（剩余活跃通话 %d 路）", after.activeCallCount),
+				telephony = after,
+			})
+		else
+			send_json(500, {
+				ok = false,
+				error = "挂断指令已下发，但基带仍报告存在活跃通话，请重试挂断全部",
+				telephony = after,
+			})
+		end
+
+	elseif sub == "accept_ringing" or sub == "accept_waiting" then
+		local before = collect_telephony_status(true)
+		if before.activeCallCount == 0 then
+			send_json(400, {
+				ok = false,
+				error = sub == "accept_ringing"
+					and "接听未生效：当前没有正在振铃的外部来电"
+					or "接听未生效：当前没有处于呼叫等待状态的来电",
+				telephony = before,
+			})
+			os.exit(0)
+		end
+		local flag = (sub == "accept_ringing") and "--answer_ringing" or "--answer_waiting"
+		sys.exec("mipc_wan_cli " .. flag .. " 2>/dev/null")
+		sleep_ms(450)
+		activate_voice_audio_path(st_saved.volumeLevel, false)
+		local after = collect_telephony_status(true)
+		local caller = (before.activeCalls[1] and before.activeCalls[1].number) or "外部来电"
+		append_call_history({
+			phone = caller,
+			direction = "MT",
+			status = "answered",
+			note = "已接听来电",
+		})
+		after.history = read_call_history()
+		send_json(200, {
+			ok = true,
+			message = "来电接听成功：已打通双向实时语音链路",
+			telephony = after,
+		})
+
+	elseif sub == "swap" or sub == "merge" then
+		local before = collect_telephony_status(false)
+		if before.activeCallCount == 0 then
+			send_json(400, {
+				ok = false,
+				error = sub == "swap"
+					and "切换未生效：当前无正在进行的通话可切换保持状态"
+					or "合并未生效：多方会议合并需要至少两路通话",
+				telephony = collect_telephony_status(true),
+			})
+			os.exit(0)
+		end
+		local flag = (sub == "swap") and "--swap_request" or "--merge_request"
+		sys.exec("mipc_wan_cli " .. flag .. " 2>/dev/null")
+		sleep_ms(450)
+		local after = collect_telephony_status(true)
+		send_json(200, {
+			ok = true,
+			message = sub == "swap" and "通话保持/前台状态切换成功" or "多方通话会议合并指令已生效",
+			telephony = after,
+		})
+
+	elseif sub == "detect_and_dial" then
+		local out = exec_trim("mipc_wan_cli --detect_and_dial")
+		local clean = trim(out:gsub("%-+%[Call Ctrl%][^\r\n]*", ""))
+		st_saved.lastDetect = clean ~= "" and clean or os.date("%H:%M:%S 无摘机按键")
+		save_telephony_state(st_saved)
+		local after = collect_telephony_status(true)
+		if after.activeCallCount > 0 then
+			activate_voice_audio_path(st_saved.volumeLevel, false)
+			after = collect_telephony_status(true)
+			send_json(200, {
+				ok = true,
+				message = "电话机按键检测并拨号成功：" .. (clean ~= "" and clean or "已发起呼叫"),
+				telephony = after,
+			})
+		else
+			send_json(200, {
+				ok = true,
+				message = "按键检测已完成：3 秒监听窗口内未检测到模拟话机拨号输入",
+				telephony = after,
+			})
+		end
+
+	elseif sub == "dtmf_detect" then
+		local out = exec_trim("mipc_wan_cli --dtmf_detect")
+		local dtmf_val = out:match("dtmf_cb result:%s*([%w%*#]+)")
+		st_saved.lastDtmf = dtmf_val and ("检测到: " .. dtmf_val) or (os.date("%H:%M:%S") .. " 未检测到按键音")
+		save_telephony_state(st_saved)
+		local after = collect_telephony_status(true)
+		if dtmf_val and dtmf_val ~= "" then
+			send_json(200, {
+				ok = true,
+				message = "DTMF 双音多频检测成功：识别到按键序列 " .. dtmf_val,
+				telephony = after,
+			})
+		else
+			send_json(200, {
+				ok = true,
+				message = "DTMF 检测完成：3 秒监听窗口内未收到双音多频按键信号",
+				telephony = after,
+			})
+		end
+
+	elseif sub == "send_dtmf" then
+		local digit = tostring(body.digit or ""):match("^[%d%*#ABCDabcd]$")
+		if not digit then
+			send_json(400, { ok = false, error = "无效的 DTMF 按键字符" })
+			os.exit(0)
+		end
+		local cur = collect_telephony_status(false)
+		if cur.activeCallCount == 0 then
+			send_json(400, { ok = false, error = "当前不在通话中，无法向基带发送实时 DTMF 音频信号" })
+			os.exit(0)
+		end
+		local resp = at_cmd(string.format('AT+VTS="%s"', digit:upper()))
+		st_saved.lastDtmf = "已发送按键: " .. digit:upper()
+		save_telephony_state(st_saved)
+		if resp:find("OK", 1, true) then
+			send_json(200, {
+				ok = true,
+				message = "DTMF 双音多频按键 [" .. digit:upper() .. "] 发送成功",
+				telephony = collect_telephony_status(true),
+			})
+		else
+			send_json(500, {
+				ok = false,
+				error = "基带拒绝发送 DTMF 按键 [" .. digit:upper() .. "]",
+				telephony = collect_telephony_status(true),
+			})
+		end
+
+	elseif sub == "speech_on" or sub == "speech_off" then
+		local want = (sub == "speech_on")
+		if want then
+			activate_voice_audio_path(st_saved.volumeLevel, true)
+		else
+			deactivate_voice_audio_path()
+		end
+		local actual = read_amixer_enum_on(1)
+		local after = collect_telephony_status(false)
+		if actual == want then
+			send_json(200, {
+				ok = true,
+				message = want
+					and "语音 PCM 矩阵通道开启成功：双向实时音频链路已激活"
+					or "语音 PCM 矩阵通道已关闭并回落待机",
+				telephony = after,
+			})
+		else
+			send_json(500, {
+				ok = false,
+				error = "语音 PCM 通道切换失败：语音服务未响应状态变更",
+				telephony = after,
+			})
+		end
+
+	elseif sub == "mute" or sub == "unmute" then
+		local want_mute = (sub == "mute")
+		amixer_phonecall("cset numid=11 " .. (want_mute and "1" or "0"))
+		local actual = read_amixer_enum_on(11)
+		local after = collect_telephony_status(false)
+		if actual == want_mute then
+			send_json(200, {
+				ok = true,
+				message = want_mute and "麦克风静音成功 (Speech_UL_mute=On)" or "已取消麦克风静音，恢复上行送话",
+				telephony = after,
+			})
+		else
+			send_json(500, {
+				ok = false,
+				error = "麦克风静音状态切换失败",
+				telephony = after,
+			})
+		end
+
+	elseif sub == "dl_mute" or sub == "dl_unmute" then
+		local want_mute = (sub == "dl_mute")
+		amixer_phonecall("cset numid=10 " .. (want_mute and "1" or "0"))
+		local actual = read_amixer_enum_on(10)
+		local after = collect_telephony_status(false)
+		if actual == want_mute then
+			send_json(200, {
+				ok = true,
+				message = want_mute and "下行听筒静音成功 (Speech_DL_mute=On)" or "已恢复下行听筒声音输出",
+				telephony = after,
+			})
+		else
+			send_json(500, {
+				ok = false,
+				error = "下行听筒静音状态切换失败",
+				telephony = after,
+			})
+		end
+
+	elseif sub == "set_volume" then
+		local vol = tonumber(body.volume)
+		if not vol or vol < 1 or vol > 7 then
+			send_json(400, { ok = false, error = "通话音量等级需在 1 ~ 7 档之间" })
+			os.exit(0)
+		end
+		vol = math.floor(vol)
+		amixer_phonecall("cset numid=3 " .. tostring(vol))
+		local svc_ok = (exec_trim("pgrep -f '/usr/bin/audio-ctrl-service'") ~= "")
+		if svc_ok then
+			st_saved.volumeLevel = vol
+			save_telephony_state(st_saved)
+			send_json(200, {
+				ok = true,
+				message = string.format("通话音量设置成功：语音 DSP 与网页听筒增益已同步为 %d / 7 档", vol),
+				telephony = collect_telephony_status(false),
+			})
+		else
+			send_json(500, {
+				ok = false,
+				error = "通话音量设置失败：audio-ctrl-service 语音增益服务未响应",
+				telephony = collect_telephony_status(false),
+			})
+		end
+
+	elseif sub == "play_tone" then
+		local wav = ensure_test_tone_wav()
+		local cur = collect_telephony_status(false)
+		local ok_play = false
+		local uld_pid = tonumber((read_file_str("/var/run/air6_voice_uld.pid") or ""):match("(%d+)"))
+		local uld_alive = uld_pid and nixio.kill(uld_pid, 0)
+		if cur.activeCallCount > 0 and uld_alive then
+			-- Inject 16kHz PCM tone non-blockingly into active call uplink FIFO
+			local raw_wav = read_file_str(wav) or ""
+			local pcm_body = (#raw_wav > 44) and raw_wav:sub(45) or ""
+			local ffd = nixio.open("/tmp/air6_voice_ul.fifo", "rdwr")
+			if ffd and #pcm_body > 0 then
+				ffd:setblocking(false)
+				ffd:write(pcm_body)
+				ffd:close()
+				ok_play = true
+			end
+		else
+			-- Verify hardware AFE DL2 DMA channel without blocking mtk_phonecall
+			local rc = os.execute("amixer -c 0 cset numid=154 on >/dev/null 2>&1; aplay -D hw:0,2 --period-size=640 --buffer-size=2560 -q " .. sh_quote(wav) .. " >/dev/null 2>&1")
+			if cur.activeCallCount == 0 then
+				os.execute("amixer -c 0 cset numid=154 off >/dev/null 2>&1")
+			end
+			ok_play = (rc == 0 or rc == true)
+		end
+		if ok_play then
+			send_json(200, {
+				ok = true,
+				message = cur.activeCallCount > 0
+					and "测试提示音已同时在浏览器听筒播放并注入当前通话上行链路"
+					or "测试提示音播放成功：浏览器听筒与路由器 16kHz 语音 DMA 均工作正常",
+				telephony = cur,
+			})
+		else
+			send_json(500, {
+				ok = false,
+				error = "路由器语音 DMA 通道忙，请稍后重试",
+				telephony = cur,
+			})
+		end
+
+	elseif sub == "ims_toggle" then
+		local want_ims = body.enabled and true or false
+		sys.exec("mipc_wan_cli --ims_set_config " .. (want_ims and "3" or "0") .. " 2>/dev/null")
+		sleep_ms(900)
+		st_saved.imsUserDisabled = (not want_ims)
+		save_telephony_state(st_saved)
+		collect_modem_cached(true)
+		local after = collect_telephony_status(false)
+		if after.imsEnabled == want_ims then
+			send_json(200, {
+				ok = true,
+				message = want_ims
+					and ("IMS 语音开关开启成功（当前注册状态：" .. (after.imsRegistered and "VoNR/VoLTE 已注册" or "未注册") .. "）")
+					or "IMS 语音服务已关闭",
+				telephony = after,
+			})
+		else
+			send_json(500, {
+				ok = false,
+				error = "IMS 语音配置切换未生效，基带拒绝变更",
+				telephony = after,
+			})
+		end
+
+	elseif sub == "ims_apn" then
+		local ims_apn = tostring(body.apn or ""):gsub("[^%w%.%-%_]", "")
+		if ims_apn == "" then
+			send_json(400, { ok = false, error = "请输入有效的 IMS APN 名称（通常为 ims）" })
+			os.exit(0)
+		end
+		-- Pick IMS dedicated CID safely without clobbering active Internet data CID!
+		local cgd_now = at_cmd("AT+CGDCONT?")
+		local ims_cid = nil
+		local used_cids = {}
+		for cid_s, apn_s in cgd_now:gmatch('%+CGDCONT:%s*(%d+),"[^"]+","([^"]*)"') do
+			local cn = tonumber(cid_s)
+			local low = trim(apn_s):lower()
+			if cn then
+				used_cids[cn] = low
+				if low == "ims" or (st_saved.imsApn ~= "" and low == st_saved.imsApn:lower()) then
+					ims_cid = cn
+					break
+				end
+			end
+		end
+		if not ims_cid then
+			if not used_cids[1] or used_cids[1] == "" or used_cids[1] == "ims" then
+				ims_cid = 1
+			else
+				ims_cid = 3
+				while used_cids[ims_cid] and used_cids[ims_cid] ~= "" and ims_cid < 8 do
+					ims_cid = ims_cid + 1
+				end
+			end
+		end
+		at_cmd(string.format('AT+CGDCONT=%d,"IPV4V6","%s"', ims_cid, ims_apn))
+		at_cmd("AT+CIREG=2")
+		sys.exec("mipc_wan_cli --ims_set_config 3 2>/dev/null")
+		if body.resetRadio then
+			at_cmd("AT+CFUN=4")
+			sleep_ms(700)
+			at_cmd("AT+CFUN=1")
+			ensure_registration_and_wan(true, true, 12, 12)
+		else
+			sleep_ms(800)
+		end
+		st_saved.imsApn = ims_apn
+		st_saved.imsUserDisabled = false
+		save_telephony_state(st_saved)
+		collect_modem_cached(true)
+		local after = collect_telephony_status(false)
+		if after.imsEnabled then
+			send_json(200, {
+				ok = true,
+				message = string.format(
+					"IMS 专用承载 APN (%s) 已写入 CID %d（不影响上网 APN），当前注册状态：【%s】",
+					ims_apn,
+					ims_cid,
+					after.imsRegistered and "已注册 VoNR/VoLTE" or "未注册"
+				),
+				telephony = after,
+			})
+		else
+			send_json(500, {
+				ok = false,
+				error = "IMS APN 下发后基带未能开启 IMS 模式",
+				telephony = after,
+			})
+		end
+
+	elseif sub == "clear_history" then
+		os.execute("mkdir -p /etc/wind")
+		write_file_atomic(CALL_HISTORY_PATH, "[]")
+		send_json(200, {
+			ok = true,
+			message = "本地通话记录已清空",
+			telephony = collect_telephony_status(false),
+		})
+
+	else
+		send_json(400, { ok = false, error = "未知语音通话操作: " .. sub })
+	end
+
+elseif action == "cell_scan" then
+	local smode = (body.mode == "deep") and "deep" or "fast"
+	local res = perform_cell_scan(smode)
+	send_json(200, {
+		ok = true,
+		message = (smode == "deep")
+			and string.format("深度多帧无损扫描完成：共探测到 %d 个周边同异频扇区（全程不断网）", res.totalCount or 0)
+			or string.format("快速无损扫描完成：已同步 %d 个基站扇区实时数据", res.totalCount or 0),
+		scan = res,
+	})
+
+elseif action == "optimize_cellular" then
+	local preset = tostring(body.preset or "auto_max_ca")
+	local cur_m = collect_modem_cached(false)
+	local sim_key = mccmnc_to_carrier_key(cur_m.mccmnc)
+	local full_nr = default_nr_sa_epbseh_for_sim(cur_m.mccmnc)
+
+	if preset == "auto_max_ca" then
+		at_cmd("AT+EMMCHLCK=0")
+		at_cmd("AT+ECASW=1")
+		apply_epbseh_idempotent(full_nr, cur_m.simReady, cur_m.radioOn)
+		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
+		collect_modem_cached(true)
+		local scan_res = perform_cell_scan("fast")
+		send_json(200, {
+			ok = true,
+			message = string.format(
+				"智能满血多载波已启用：全频段聚合已开放，当前驻留 %s (%d MHz)",
+				tostring(scan_res.modem.band or "5G"), tonumber(scan_res.modem.bwMhz) or 60
+			),
+			scan = scan_res,
+		})
+
+	elseif preset == "prefer_100m" then
+		if not cur_m.simReady or not cur_m.radioOn then
+			send_json(400, { ok = false, error = "当前未检测到就绪 SIM 卡或蜂窝射频已关闭" })
+			os.exit(0)
+		end
+		at_cmd("AT+ECASW=1")
+		local _, ep_changed = apply_epbseh_idempotent(full_nr, cur_m.simReady, cur_m.radioOn)
+		if ep_changed or not cur_m.registered then
+			ensure_registration_and_wan(true, true, 10, 8)
+			cur_m = collect_modem_cached(true)
+		end
+
+		local req_arfcn = tonumber(body.arfcn) or 0
+		-- Zero-drop fast path: if already camped on a >= 100 MHz primary carrier (and no explicit different ARFCN requested),
+		-- keep EMMCHLCK=0 so mobility & network-controlled 2CC/3CC CA work freely with 0 ms downtime!
+		if cur_m.registered and (tonumber(cur_m.bwMhz) or 0) >= 100 and (req_arfcn <= 0 or req_arfcn == tonumber(cur_m.arfcn)) then
+			at_cmd("AT+EMMCHLCK=0")
+			local scan_res = perform_cell_scan("fast")
+			send_json(200, {
+				ok = true,
+				message = string.format(
+					"百兆主载波已就绪：当前已驻留 %s 频点 %d / PCI %d (%d MHz)，大流量下载时将自动叠加辅载波",
+					tostring(scan_res.modem.band or "5G"),
+					tonumber(scan_res.modem.arfcn) or 0,
+					tonumber(scan_res.modem.pci) or 0,
+					tonumber(scan_res.modem.bwMhz) or 100
+				),
+				scan = scan_res,
+			})
+			os.exit(0)
+		end
+
+		local target_arfcn = req_arfcn
+		if target_arfcn <= 0 then
+			if sim_key == "CMCC" or sim_key == "CBN" then
+				target_arfcn = 504990
+			elseif sim_key == "CU" then
+				target_arfcn = 633984
+			elseif sim_key == "CT" then
+				target_arfcn = 627264
+			else
+				local live_cells = sample_live_cells_once("live")
+				local best_rsrp = -999
+				for _, c in pairs(live_cells) do
+					if (tonumber(c.bwMhz) or 0) >= 80 and (tonumber(c.arfcn) or 0) > 0 then
+						local r = tonumber(c.rsrp) or -140
+						if r > best_rsrp then
+							best_rsrp = r
+							target_arfcn = tonumber(c.arfcn)
+						end
+					end
+				end
+				if target_arfcn <= 0 then
+					local scan_res = perform_cell_scan("fast")
+					send_json(200, {
+						ok = true,
+						message = "已开放当前国际/港澳台运营商全频段聚合，基带将自动驻留最优大带宽载波",
+						scan = scan_res,
+					})
+					os.exit(0)
+				end
+			end
+		end
+
+		-- Move to the 100 MHz target carrier, then clear EMMCHLCK=0 immediately so CA & mobility remain unimpeded
+		local ok_sw, rolled_back = switch_to_preferred_target(target_arfcn, nil, cur_m, true)
+		collect_modem_cached(true)
+		local scan_res = perform_cell_scan("fast")
+		if ok_sw then
+			send_json(200, {
+				ok = true,
+				message = string.format(
+					"百兆主载波优选成功：已驻留 %s 频点 %d / PCI %d (%d MHz)，下行并发时可自动叠加辅载波",
+					tostring(scan_res.modem.band or "5G"),
+					tonumber(scan_res.modem.arfcn) or target_arfcn,
+					tonumber(scan_res.modem.pci) or 0,
+					tonumber(scan_res.modem.bwMhz) or 100
+				),
+				scan = scan_res,
+			})
+		elseif rolled_back then
+			send_json(200, {
+				ok = true,
+				fallback = true,
+				message = string.format(
+					"周边未检测到可用的 %d 百兆频点信号，已自动回退至最佳可用基站 (%s · %d MHz) 保障不断网",
+					target_arfcn,
+					tostring(scan_res.modem.band or "5G"),
+					tonumber(scan_res.modem.bwMhz) or 60
+				),
+				scan = scan_res,
+			})
+		else
+			send_json(500, { ok = false, error = "百兆频点切换未成功，请稍后重试", scan = scan_res })
+		end
+
+	elseif preset == "enable_combo" then
+		local req_bands = type(body.requiredBands) == "table" and body.requiredBands or {}
+		local merged_set = {}
+		for _, b in ipairs(cur_m.nrBandsLocked or default_nr_bands_for_sim(cur_m.mccmnc)) do
+			merged_set[tostring(b):upper()] = true
+		end
+		for _, b in ipairs(req_bands) do
+			merged_set[tostring(b):upper()] = true
+		end
+		if is_mainland_cn_plmn(cur_m.mccmnc) then
+			merged_set["N77"] = nil
+		end
+		local merged_list = {}
+		for k in pairs(merged_set) do merged_list[#merged_list + 1] = k end
+		local nr_hex = encode_nr_sa_epbseh(merged_list)
+		at_cmd("AT+ECASW=1")
+		local _, ep_changed = apply_epbseh_idempotent(nr_hex, cur_m.simReady, cur_m.radioOn)
+		if ep_changed or (cur_m.simReady and cur_m.radioOn and not cur_m.registered) then
+			ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
+			cur_m = collect_modem_cached(true)
+		end
+
+		local pref_a = tonumber(body.preferredArfcn) or 0
+		local switched_msg = "对应聚合频段组合已在基带激活"
+		if body.switchPrimary and pref_a > 0 and cur_m.simReady and cur_m.radioOn then
+			if cur_m.registered and ((tonumber(cur_m.arfcn) or 0) == pref_a or (tonumber(cur_m.bwMhz) or 0) >= 100) then
+				at_cmd("AT+EMMCHLCK=0")
+				switched_msg = string.format(
+					"聚合方案已就绪：当前已驻留 %s 频点 %d (%d MHz)，多载波协同在线",
+					tostring(cur_m.band or "5G"),
+					tonumber(cur_m.arfcn) or pref_a,
+					tonumber(cur_m.bwMhz) or 100
+				)
+			else
+				local ok_sw, rolled_back = switch_to_preferred_target(pref_a, nil, cur_m, true)
+				if ok_sw then
+					switched_msg = string.format("已激活聚合频段并优选驻留主频点 %d", pref_a)
+				elseif rolled_back then
+					switched_msg = string.format("聚合频段已激活（主频点 %d 信号弱，已自动保持最优可用基站）", pref_a)
+				end
+			end
+		end
+
+		collect_modem_cached(true)
+		local scan_res = perform_cell_scan("fast")
+		send_json(200, {
+			ok = true,
+			message = switched_msg,
+			scan = scan_res,
+		})
+
+	elseif preset == "indoor_coverage" then
+		at_cmd("AT+EMMCHLCK=0")
+		at_cmd("AT+ECASW=1")
+		apply_epbseh_idempotent(full_nr, cur_m.simReady, cur_m.radioOn)
+		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
+		collect_modem_cached(true)
+		local scan_res = perform_cell_scan("fast")
+		send_json(200, {
+			ok = true,
+			message = "弱信号穿墙保上行策略已生效：已开放 700MHz/1.8GHz 低中频协同并解除小区硬锁",
+			scan = scan_res,
+		})
+
+	elseif preset == "lock_cell" then
+		if not cur_m.simReady or not cur_m.radioOn then
+			send_json(400, { ok = false, error = "当前未检测到就绪 SIM 卡或蜂窝射频已关闭" })
+			os.exit(0)
+		end
+		local arfcn = tonumber(body.arfcn)
+		local pci = (body.pci ~= nil and tostring(body.pci) ~= "") and tonumber(body.pci) or nil
+		if not arfcn or arfcn <= 0 then
+			send_json(400, { ok = false, error = "未指定有效的目标小区频点" })
+			os.exit(0)
+		end
+		local ok_sw, rolled_back = switch_to_preferred_target(arfcn, pci, cur_m, false)
+		collect_modem_cached(true)
+		local scan_res = perform_cell_scan("fast")
+		if ok_sw then
+			send_json(200, {
+				ok = true,
+				message = pci
+					and string.format("已优选接入物理小区 PCI %d (频点 %d · %d MHz)", pci, arfcn, tonumber(scan_res.modem.bwMhz) or 60)
+					or string.format("已优选接入中心频点 %d (%d MHz)", arfcn, tonumber(scan_res.modem.bwMhz) or 60),
+				scan = scan_res,
+			})
+		elseif rolled_back then
+			send_json(400, {
+				ok = false,
+				error = string.format("目标小区 (频点 %d%s) 信号过弱或拒绝驻留，已自动回退至可用基站不断网", arfcn, pci and (" / PCI " .. pci) or ""),
+				scan = scan_res,
+			})
+		else
+			send_json(500, { ok = false, error = "目标小区优选失败", scan = scan_res })
+		end
+
+	elseif preset == "unlock_all" then
+		at_cmd("AT+EMMCHLCK=0")
+		at_cmd("AT+ECASW=1")
+		apply_epbseh_idempotent(full_nr, cur_m.simReady, cur_m.radioOn)
+		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 12, 8)
+		collect_modem_cached(true)
+		local scan_res = perform_cell_scan("fast")
+		send_json(200, {
+			ok = true,
+			message = "已解除全部频段与小区限制，恢复基带全自动搜网与多载波寻优",
+			scan = scan_res,
+		})
+
+	else
+		send_json(400, { ok = false, error = "未知蜂窝寻优策略: " .. preset })
+	end
+
+-- ----------------------------------------------------------------------------
+-- 13) Secure Hardware-Bound Encrypted OTA Center (check / upgrade / set_config)
+-- ----------------------------------------------------------------------------
+elseif action == "ota_action" then
+	local sub = trim(body.subAction or "check")
+	if not nixio.fs.stat("/usr/libexec/air6-ota-core") then
+		send_json(500, { ok = false, error = "系统更新服务未就绪" })
+		os.exit(0)
+	end
+	if sub == "check" then
+		local raw = sys.exec("/usr/libexec/air6-ota-core check 2>/dev/null") or ""
+		local parsed = jsonc.parse(raw)
+		if type(parsed) == "table" then
+			send_json(200, parsed)
+		else
+			send_json(500, { ok = false, error = "在线版本检测执行异常" })
+		end
+	elseif sub == "upgrade" then
+		local raw = sys.exec("/usr/libexec/air6-ota-core upgrade-online 2>/dev/null") or ""
+		local parsed = jsonc.parse(raw)
+		if type(parsed) == "table" then
+			send_json(parsed.ok and 200 or 400, parsed)
+		else
+			send_json(500, { ok = false, error = "云端热更新执行异常" })
+		end
+	elseif sub == "set_config" then
+		local cfg_in = "/tmp/air6_ota_cfg_in_" .. tostring(nixio.getpid()) .. ".json"
+		write_file_str(cfg_in, jsonc.stringify({
+			reset = (body.reset == true),
+			feedUrl = body.feedUrl,
+			authToken = body.authToken,
+		}))
+		nixio.fs.chmod(cfg_in, 600)
+		local raw = sys.exec("/usr/libexec/air6-ota-core set-feed < " .. sh_quote(cfg_in) .. " 2>/dev/null") or ""
+		os.remove(cfg_in)
+		local parsed = jsonc.parse(raw)
+		if type(parsed) == "table" then
+			send_json(parsed.ok and 200 or 400, parsed)
+		else
+			send_json(500, { ok = false, error = "保存更新通道配置失败" })
+		end
+	else
+		send_json(400, { ok = false, error = "未知热更新动作: " .. tostring(sub) })
+	end
+
+else
+	send_json(400, { ok = false, error = "Unknown POST action: " .. tostring(action) })
+end

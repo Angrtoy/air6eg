@@ -1,0 +1,7 @@
+# 本地刷机时自动保存的目标设备唯一 NVRAM/IMEI/MAC 备份，严禁提交到仓库
+device_backups/
+__pycache__/
+*.py[cod]
+*.tmp
+*.raw
+.DS_Store

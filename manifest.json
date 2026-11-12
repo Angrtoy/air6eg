@@ -1,0 +1,508 @@
+{
+  "package_name": "SoftBank-Air6-RG620T-Golden-Production-Firmware",
+  "source_reference": "192.168.1.100 (Linux 5.15.167 v202409231234 + MOLY.NR16.R2.MD800.MP.V109.P23 + DRDI Set 8)",
+  "generated_at": "2026-11-12T12:05:00+0800",
+  "chunk_size_bytes": 41943040,
+  "partitions": [
+    {
+      "name": "misc",
+      "src_dev_on_ref": "/dev/mmcblk0p1",
+      "targets": [
+        "mmcblk0p1"
+      ],
+      "raw_size": 524288,
+      "raw_sha256": "d787764ffd29fff5dc0a6198daeab691014e43f4744fb5232dca37232170d7d4",
+      "gz_size": 577,
+      "gz_sha256": "e09b2c1e8f053a8d4de2f66bdf8091803981ce9cee2b1eb46d17183028766b64",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/misc.img.gz",
+          "size": 577,
+          "sha256": "e09b2c1e8f053a8d4de2f66bdf8091803981ce9cee2b1eb46d17183028766b64"
+        }
+      ],
+      "description": "A/B bootctrl metadata (Slot B active priority 15, Slot A fallback priority 14)"
+    },
+    {
+      "name": "mcf1",
+      "src_dev_on_ref": "/dev/mmcblk0p9",
+      "targets": [
+        "mmcblk0p7",
+        "mmcblk0p9"
+      ],
+      "raw_size": 8388608,
+      "raw_sha256": "7ef0bd825cd75de652c1a2362bad2354c48bed632924f0d731f8aff8e2e9e36e",
+      "gz_size": 10959,
+      "gz_sha256": "eca6c6cb12c7297c57392a88cb035227235276bd8839c95a8ed31fe830426464",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/mcf1.img.gz",
+          "size": 10959,
+          "sha256": "eca6c6cb12c7297c57392a88cb035227235276bd8839c95a8ed31fe830426464"
+        }
+      ],
+      "description": "Modem carrier config partition 1 (/mnt/vendor/mdota)"
+    },
+    {
+      "name": "mcf2",
+      "src_dev_on_ref": "/dev/mmcblk0p10",
+      "targets": [
+        "mmcblk0p8",
+        "mmcblk0p10"
+      ],
+      "raw_size": 8388608,
+      "raw_sha256": "9d35e93660f1976f21bd119a4475d0c199ec3506c54a125f00264e8a21047dd8",
+      "gz_size": 2108030,
+      "gz_sha256": "fd7a17cad22edd045771788c8eb336df374d580c538f1f30dd425a6f2dbcc05d",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/mcf2.img.gz",
+          "size": 2108030,
+          "sha256": "fd7a17cad22edd045771788c8eb336df374d580c538f1f30dd425a6f2dbcc05d"
+        }
+      ],
+      "description": "Signed CMCC/CU/CT MCF OTA carrier packages (/mnt/vendor/mdota2)"
+    },
+    {
+      "name": "connsys_gnss",
+      "src_dev_on_ref": "/dev/mmcblk0p27",
+      "targets": [
+        "mmcblk0p14",
+        "mmcblk0p27"
+      ],
+      "raw_size": 8388608,
+      "raw_sha256": "094021356d3d9691d183bfc4fd9fce9fe9a2a5a8876dae0cf02c4e2848c7ec92",
+      "gz_size": 176302,
+      "gz_sha256": "f85a98f5502ff2964da0986b29728c6d3f45031b296dfe8f47913f285a461992",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/connsys_gnss.img.gz",
+          "size": 176302,
+          "sha256": "f85a98f5502ff2964da0986b29728c6d3f45031b296dfe8f47913f285a461992"
+        }
+      ],
+      "description": "GNSS firmware"
+    },
+    {
+      "name": "md1img",
+      "src_dev_on_ref": "/dev/mmcblk0p28",
+      "targets": [
+        "mmcblk0p15",
+        "mmcblk0p28"
+      ],
+      "raw_size": 83886080,
+      "raw_sha256": "434b0a1ebb729f7a0db84a92a1986c71a3a00587f2c1a8b75fa2d73e3a826caf",
+      "gz_size": 24827304,
+      "gz_sha256": "eb661191d9ff71dfa18507de3d5e71f2fe09f9db27afa82d119200af6bd097b7",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/md1img.img.gz",
+          "size": 24827304,
+          "sha256": "eb661191d9ff71dfa18507de3d5e71f2fe09f9db27afa82d119200af6bd097b7"
+        }
+      ],
+      "description": "Factory-signed 5G R16 baseband (MOLY.NR16.R2.MD800.MP.V109.P23)"
+    },
+    {
+      "name": "md1dsp",
+      "src_dev_on_ref": "/dev/mmcblk0p29",
+      "targets": [
+        "mmcblk0p16",
+        "mmcblk0p29"
+      ],
+      "raw_size": 10485760,
+      "raw_sha256": "dcfd88be7b0c2a75cdaf8168f30ff50b4a8d13d63efe09d194f48136f2f5d1f7",
+      "gz_size": 4586646,
+      "gz_sha256": "d0054ddf378643d51ecb3731b1dc4b776d37e674ff02b91ca04f7f78e07c323d",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/md1dsp.img.gz",
+          "size": 4586646,
+          "sha256": "d0054ddf378643d51ecb3731b1dc4b776d37e674ff02b91ca04f7f78e07c323d"
+        }
+      ],
+      "description": "Modem DSP firmware"
+    },
+    {
+      "name": "spmfw",
+      "src_dev_on_ref": "/dev/mmcblk0p30",
+      "targets": [
+        "mmcblk0p17",
+        "mmcblk0p30"
+      ],
+      "raw_size": 1048576,
+      "raw_sha256": "286ac061d308da493e50d3ed362cc6e362a90e5c595c6d5b7e12bc0de917a798",
+      "gz_size": 13437,
+      "gz_sha256": "33214a8d3d3a808bbe93f25a478e6032a687020bd1cb9181d77ca9993573983d",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/spmfw.img.gz",
+          "size": 13437,
+          "sha256": "33214a8d3d3a808bbe93f25a478e6032a687020bd1cb9181d77ca9993573983d"
+        }
+      ],
+      "description": "System Power Manager firmware"
+    },
+    {
+      "name": "pi_img",
+      "src_dev_on_ref": "/dev/mmcblk0p31",
+      "targets": [
+        "mmcblk0p18",
+        "mmcblk0p31"
+      ],
+      "raw_size": 1048576,
+      "raw_sha256": "7f9b4b1ea6e5fa3b88f81eeae2a4a91a0e3887df38ea3af632c9f6b5599bbfec",
+      "gz_size": 2974,
+      "gz_sha256": "06ef05a679f5c816602be9fcec479ae319f9d80fb108e8aea7c7b17e0ed7f095",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/pi_img.img.gz",
+          "size": 2974,
+          "sha256": "06ef05a679f5c816602be9fcec479ae319f9d80fb108e8aea7c7b17e0ed7f095"
+        }
+      ],
+      "description": "Platform info image"
+    },
+    {
+      "name": "dpm",
+      "src_dev_on_ref": "/dev/mmcblk0p32",
+      "targets": [
+        "mmcblk0p19",
+        "mmcblk0p32"
+      ],
+      "raw_size": 1048576,
+      "raw_sha256": "c0886660869c93831c21ca8d77d26b7f68f0aa4a8f255157b9bfaa41075a8eec",
+      "gz_size": 302669,
+      "gz_sha256": "893284ca68bf0b344f05bab2d8360ab5a1842605398d9187666d51b89a942da8",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/dpm.img.gz",
+          "size": 302669,
+          "sha256": "893284ca68bf0b344f05bab2d8360ab5a1842605398d9187666d51b89a942da8"
+        }
+      ],
+      "description": "DRAM Power Manager firmware"
+    },
+    {
+      "name": "medmcu",
+      "src_dev_on_ref": "/dev/mmcblk0p33",
+      "targets": [
+        "mmcblk0p20",
+        "mmcblk0p33"
+      ],
+      "raw_size": 1048576,
+      "raw_sha256": "954285d0cdca1c33b654713e313f10e83781d04c0b665a014012f65719c3d2db",
+      "gz_size": 61380,
+      "gz_sha256": "6715ebb518e469be9961f963a8a66957f2fbd572bd5525d5bc40ba0c7679b74c",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/medmcu.img.gz",
+          "size": 61380,
+          "sha256": "6715ebb518e469be9961f963a8a66957f2fbd572bd5525d5bc40ba0c7679b74c"
+        }
+      ],
+      "description": "Media MCU firmware"
+    },
+    {
+      "name": "sspm",
+      "src_dev_on_ref": "/dev/mmcblk0p34",
+      "targets": [
+        "mmcblk0p21",
+        "mmcblk0p34"
+      ],
+      "raw_size": 1048576,
+      "raw_sha256": "05e658564d3a682843bec76ea827d5db4185dabcc43d96616ccdaf3090614e41",
+      "gz_size": 423376,
+      "gz_sha256": "9349e195e6045a60d1d522efc08269b023d9392bddea927695751c21ac39b985",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/sspm.img.gz",
+          "size": 423376,
+          "sha256": "9349e195e6045a60d1d522efc08269b023d9392bddea927695751c21ac39b985"
+        }
+      ],
+      "description": "Secure System Power Manager firmware"
+    },
+    {
+      "name": "mcupm",
+      "src_dev_on_ref": "/dev/mmcblk0p35",
+      "targets": [
+        "mmcblk0p22",
+        "mmcblk0p35"
+      ],
+      "raw_size": 1048576,
+      "raw_sha256": "2c67a4cdcd30a3aa95eeff9fb2c2b1b563c36de4babfc5eda52f2a5f7399d378",
+      "gz_size": 55105,
+      "gz_sha256": "ae44f69dbcd1103d5b9db5ca9ef671ab28a5df7c14893ae61fe02cf8b9460e18",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/mcupm.img.gz",
+          "size": 55105,
+          "sha256": "ae44f69dbcd1103d5b9db5ca9ef671ab28a5df7c14893ae61fe02cf8b9460e18"
+        }
+      ],
+      "description": "CPU Power Manager firmware"
+    },
+    {
+      "name": "lk",
+      "src_dev_on_ref": "/dev/mmcblk0p36",
+      "targets": [
+        "mmcblk0p23",
+        "mmcblk0p36"
+      ],
+      "raw_size": 1048576,
+      "raw_sha256": "ae3fd4b9dd1b9eaa2860ca9d685d0b3b7138e60fda70a9776ea34622b5de3210",
+      "gz_size": 451797,
+      "gz_sha256": "6366bd980222e472f33b4305784cc96c6b97dc5d867fd01400006575b68f1cb7",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/lk.img.gz",
+          "size": 451797,
+          "sha256": "6366bd980222e472f33b4305784cc96c6b97dc5d867fd01400006575b68f1cb7"
+        }
+      ],
+      "description": "Little Kernel bootloader"
+    },
+    {
+      "name": "tee",
+      "src_dev_on_ref": "/dev/mmcblk0p37",
+      "targets": [
+        "mmcblk0p24",
+        "mmcblk0p37"
+      ],
+      "raw_size": 1048576,
+      "raw_sha256": "c32c04c509bb5f601f1ec35006fb848dcbc42d821d994938baaf722dbb4eb0b2",
+      "gz_size": 86758,
+      "gz_sha256": "59fccaa545e323f31b3848fb394a8bf12b520e1fdf71973c558c2b24d5a85a93",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/tee.img.gz",
+          "size": 86758,
+          "sha256": "59fccaa545e323f31b3848fb394a8bf12b520e1fdf71973c558c2b24d5a85a93"
+        }
+      ],
+      "description": "ARM Trusted Firmware / TEE"
+    },
+    {
+      "name": "boot",
+      "src_dev_on_ref": "/dev/mmcblk0p38",
+      "targets": [
+        "mmcblk0p25",
+        "mmcblk0p38"
+      ],
+      "raw_size": 33554432,
+      "raw_sha256": "e30ed1b58fa0dd990f52f528861cb5fe878b167ea2542c381825f88a5daf8a02",
+      "gz_size": 7649805,
+      "gz_sha256": "871fcd9ce32c992d57472384792f17882dff53d3a47ed9356dfbef65fe232fe3",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/boot.img.gz",
+          "size": 7649805,
+          "sha256": "871fcd9ce32c992d57472384792f17882dff53d3a47ed9356dfbef65fe232fe3"
+        }
+      ],
+      "description": "Linux 5.15.167 FIT kernel image v202409231234 (cmdline root=/dev/mmcblk0p26)"
+    },
+    {
+      "name": "rootfs",
+      "src_dev_on_ref": "/dev/mmcblk0p26",
+      "targets": [
+        "mmcblk0p26",
+        "mmcblk0p39"
+      ],
+      "raw_size": 134217728,
+      "raw_sha256": "33ceabba083e6ddf818936af41bf3450a1792e7b0dddd068cd3a37135e10240d",
+      "gz_size": 98192836,
+      "gz_sha256": "6ff17fdb0b47b5ac5f907f487bb12bb2472e90dcb2a67c1c9803f642eb3ea4fc",
+      "chunked": true,
+      "files": [
+        {
+          "path": "images/rootfs.img.gz.part.00",
+          "size": 41943040,
+          "sha256": "bcac375be6581bb2fa144cbca76abbb31abbae73a4f15370819ab434a1e313a1"
+        },
+        {
+          "path": "images/rootfs.img.gz.part.01",
+          "size": 41943040,
+          "sha256": "ee835cebfa5cd1821d9273e04d6d79d348777b067ddcad330d8883bc87c2e695"
+        },
+        {
+          "path": "images/rootfs.img.gz.part.02",
+          "size": 14306756,
+          "sha256": "a9c1dff9966ebc540dace683c240f9dd451e079cf698908a1f1bb47a2fc5d66c"
+        }
+      ],
+      "description": "OpenWrt 23.05.0 SquashFS rootfs v202409231234 (Ethernet switch + Wi-Fi 7 + BBR)"
+    },
+    {
+      "name": "qraw",
+      "src_dev_on_ref": "/dev/mmcblk0p42",
+      "targets": [
+        "mmcblk0p42"
+      ],
+      "raw_size": 3145728,
+      "raw_sha256": "bcb0495b56d1cb623a08cb7cff26b6ccf5010869567fbbd16000be1b1a2be239",
+      "gz_size": 9305,
+      "gz_sha256": "ba8c0cad8a581cf37166a6dbbf4d9b864bb89bc3f5350c07faa1a7364494b914",
+      "chunked": false,
+      "files": [
+        {
+          "path": "images/qraw.img.gz",
+          "size": 9305,
+          "sha256": "ba8c0cad8a581cf37166a6dbbf4d9b864bb89bc3f5350c07faa1a7364494b914"
+        }
+      ],
+      "description": "Quectel RG620TEU rawdata profile locked to DRDI Set 8 (zero IMEI/MAC)"
+    }
+  ],
+  "nvdata_patches": [
+    {
+      "path": "nvdata_patch/NL06_001_patched",
+      "size": 17380,
+      "md5": "c05bb270d7426e03dddc11013720e772",
+      "sha256": "b251d74235839781580b9ff840a5720a9bd037d38280ac55152ed38eef554448"
+    },
+    {
+      "path": "nvdata_patch/NLCA_001_2cc",
+      "size": 3328,
+      "md5": "3e50c8e9bdc92d3721f96654d5a8cb05",
+      "sha256": "3fda5ecda08bac29426f6269ea1b34d69f145eca8bd873708e0b8fa1b5f4f66f"
+    },
+    {
+      "path": "nvdata_patch/n41_derived_rx.profile",
+      "size": 56,
+      "md5": "07436eabf1060f9fc411ba3315092648",
+      "sha256": "b91f22a09030a6a8ab0a63ae4e915813e2bea4497d8233945212902327407399"
+    },
+    {
+      "path": "nvdata_patch/nvmem_11_1.bin",
+      "size": 1000,
+      "md5": "5c24ed1e48704be22c99f35d24c99a6f",
+      "sha256": "6e21a838863ae1ba36d5a2ed4f8e04c765593f41f5ade76f9cbc5b4cc9dad48d"
+    },
+    {
+      "path": "nvdata_patch/slot_b_watchdog_main.sh",
+      "size": 2845,
+      "md5": "13036cf42af85aba11bb4e16816bf08e",
+      "sha256": "839aa9ba7e6293cc33665b1ce0aab032851d85b29607449776f9e924fbb6a825"
+    },
+    {
+      "path": "nvdata_patch/slot_a_watchdog_main.sh",
+      "size": 2646,
+      "md5": "5c67f4d7555e20253603ad4e6075babc",
+      "sha256": "bf50d8780d51da09c67a1c06f8e1d3cca9844b6740b39c96b12adb6f6ed1008c"
+    },
+    {
+      "path": "nvdata_patch/golden_nv_backup/misc_slot_a.bin",
+      "size": 524288,
+      "md5": "50f3f5bff873ece51de3616b67e3d9da",
+      "sha256": "1b99e9a8ad3e031ae3cab819aeacc3e95136553fd678d9c2741ec71f6b8e231f"
+    },
+    {
+      "path": "nvdata_patch/golden_nv_backup/misc_slot_b.bin",
+      "size": 524288,
+      "md5": "8ba64b3c728dcd84537f711783fa42d2",
+      "sha256": "26b50fdc9495606209152f200e709e1f7e61e842f0b1916fc7271cc3e3a0705b"
+    }
+  ],
+  "overlay": {
+    "entries_kept": 1145,
+    "whiteouts_preserved": [
+      "www/cgi-bin/cgi-exec",
+      "etc/uci-defaults/luci-i18n-vnstat2-zh-cn",
+      "etc/uci-defaults/14_migrate-dhcp-release",
+      "etc/uci-defaults/40_luci-pbr",
+      "etc/uci-defaults/99-bandix-plus-defaults",
+      "etc/uci-defaults/luci-openclash",
+      "etc/uci-defaults/40_luci-bandix-plus",
+      "etc/uci-defaults/90-pbr",
+      "etc/uci-defaults/91-pbr-nft",
+      "etc/rc.d/K01ql_key_controller",
+      "etc/rc.d/S85auto_adapt",
+      "etc/rc.d/S99auto_qos_daemon",
+      "etc/rc.d/S13ql_key_controller",
+      "etc/rc.d/S80wapp",
+      "etc/rc.d/K15auto_adapt",
+      "etc/rc.d/K01auto_qos_daemon",
+      "etc/rc.d/S92baresip",
+      "etc/rc.d/S99bandix-plus",
+      "etc/rc.d/S94pbr"
+    ],
+    "excluded_paths": [
+      "root/uc.out",
+      "root/luci_disabled_backup",
+      "root/luci_disabled_backup/luci.orig",
+      "root/luci_disabled_backup/uhttpd.orig",
+      "data",
+      "data/ccci_cfg",
+      "data/lwm2m",
+      "data/lwm2m/lwm2m_log.log",
+      "data/lbs",
+      "data/debuglog",
+      "data/mdlog",
+      "data/mdlog/mdlog1_customize_config",
+      "data/mdlog/bootupLog",
+      "data/mdlog/mdlog1_custom_autostart",
+      "data/mdlog/mdlog1_cli_fifo",
+      "data/mdlog/mdlog1_serv_fifo",
+      "data/log",
+      "data/log/aee_exp",
+      "data/log/aee_exp/db.fatal.00.HW_Reboot",
+      "data/log/aee_exp/db.fatal.00.HW_Reboot/ZZ_INTERNAL",
+      "data/log/aee_exp/db.fatal.00.HW_Reboot/db.fatal.00.HW_Reboot.dbg",
+      "data/log/aee_exp/db_history",
+      "data/log/aee_exp/db.00.NE",
+      "data/log/aee_exp/db.00.NE/ZZ_INTERNAL",
+      "data/log/aee_exp/db.00.NE/db.00.NE.dbg",
+      "data/log/aee_exp/aee.lck",
+      "data/log/aee_exp/temp",
+      "etc/nikki/run/providers/proxy/jms_provider.yaml",
+      "etc/nikki/run/cache.db",
+      "etc/openclash/air6_sub_meta.json",
+      "etc/openclash/history/China_Mainland_Pro.db",
+      "etc/openclash/history/jms.db",
+      "etc/openclash/history/etag",
+      "etc/openclash/cache.db",
+      "etc/openclash/jms.yaml",
+      "etc/openclash/config/jms.yaml",
+      "usr/share/openclash/openclash_curl.sh.bak",
+      "usr/share/openclash/openclash.sh.bak"
+    ],
+    "gz_size": 62103600,
+    "gz_sha256": "9e322ba07fdf49496ef9a9bf952bf9251480d0dd4f3a262eb0ff33a9456ed8a8",
+    "chunked": true,
+    "files": [
+      {
+        "path": "overlay/overlay_upper.tar.gz.part.00",
+        "size": 41943040,
+        "sha256": "acaa78ed3e2c6151d3c25a6da351008d6001d8cd44a92af2f9c2099eacd9056e"
+      },
+      {
+        "path": "overlay/overlay_upper.tar.gz.part.01",
+        "size": 20160560,
+        "sha256": "b2fbc4e0083e4da0250ab153686c7e059ce3b3b3e9cc0cdfc149595882295530"
+      }
+    ],
+    "whiteouts": [
+      "etc/rc.d/K15ql_lwm2m_client",
+      "etc/rc.d/S99ql_lwm2m_client",
+      "etc/rc.d/K10wind",
+      "etc/rc.d/S95wind"
+    ]
+  }
+}
