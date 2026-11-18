@@ -1,35 +1,292 @@
 #!/bin/sh /etc/rc.common
-# Enhanced MT7531 & Dual-PHY early switch init & cold-boot PHY guard for Air6 (RG620T).
+# Enhanced MT7531 & Dual-PHY early switch init & cold-boot hardware reset self-healer for Air6 (RG620T).
 #  1. Detects cold-boot MDIO scan miss (mac0=0x0 & mac1=0x0 due to 0ms GPIO17 rail ramp)
 #     and performs a single loop-safe warm reprobe while switch rails remain powered.
-#  2. Permanently keeps both eth0 & eth1 in UCI br-lan so netifd never calls mtk_stop(eth1)
+#  2. Detects post-probe MT7531AE brownout/hardware reset (e.g. cold-boot inrush when MT7990 Wi-Fi 7
+#     + MD800 5G modem power up on DASAN A775, leaving 0x3500=0x56330 and wiping 500MHz GPHY PLL &
+#     Clause 45 AFE calibration so RJ45 ports stay dark/down) and replays the complete MediaTek
+#     mt7531_sw_init + mt7531_sw_post_init + IRQ sequence in-place (< 1s, zero reboot!).
+#  3. Permanently keeps both eth0 & eth1 in UCI br-lan so netifd never calls mtk_stop(eth1)
 #     -> mt753x_ext_port_en(0) (which sets BMCR_PDOWN 0x0800 on all RJ45 PHYs).
-#  3. Wipes kernel boot-time "lllllw" VLAN0/VLAN1 via `set reset 1`, syncs single active CPU
-#     port (Port 5 or 6) + PVID=1 into both hardware PPBV1 (0x2p14) and UCI switch_port,
-#     and clears BMCR_PDOWN (0x0800) on front RJ45 PHYs if powered down.
+#  4. Wipes kernel boot-time "lllllw" VLAN0/VLAN1 via `set reset 1`, syncs single active CPU
+#     port (Port 5 or 6) + PVID=1 into both hardware PPBV1 (0x2p14) and UCI switch_port.
 
 START=21
 STOP=10
+EXTRA_COMMANDS="check_settled"
+EXTRA_HELP="	check_settled	Verify MT7531 PLL/AFE & VLAN state after cold-boot rail inrush"
 
 FRONT_PORTS="1 2"
+UNUSED_PORTS="0 3 4"
 REPROBE_FLAG="/data/.cold_eth_reprobe"
+LOCK_DIR="/var/run/switch_init.lock"
+SETTLE_FLAG="/var/run/switch_init.settled_watch"
 
 log() {
 	logger -t switch_init "$*"
 }
 
-regval() {
-	switch reg r "$1" 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n' | tr 'A-F' 'a-f'
+acquire_lock() {
+	local i pid
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		if mkdir "$LOCK_DIR" 2>/dev/null; then
+			echo "$$" > "$LOCK_DIR/pid"
+			return 0
+		fi
+		pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+		if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+			rm -rf "$LOCK_DIR" 2>/dev/null || true
+			continue
+		fi
+		sleep 1
+	done
+	return 1
 }
 
-phy_bmcr() {
-	switch phy cl22 r "$1" 0 2>/dev/null | sed -n 's/.*value=0x\([0-9a-fA-F]*\).*/\1/p' | head -n 1 | tr 'A-F' 'a-f'
+release_lock() {
+	rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+
+hex32() {
+	printf '0x%x' $(( ($1) & 0xffffffff ))
+}
+
+hex16() {
+	printf '0x%x' $(( ($1) & 0xffff ))
+}
+
+regval() {
+	switch reg r "$1" 2>/dev/null | sed -n 's/.*value=\(0x\)\{0,1\}\([0-9a-fA-F]*\).*/\2/p' | head -n 1 | tr 'A-F' 'a-f'
+}
+
+regw() {
+	switch reg w "$1" "$2" >/dev/null 2>&1 || true
+}
+
+phy_cl22() {
+	switch phy cl22 r "$1" "$2" 2>/dev/null | sed -n 's/.*value=\(0x\)\{0,1\}\([0-9a-fA-F]*\).*/\2/p' | head -n 1 | tr 'A-F' 'a-f'
+}
+
+phy_cl22_w() {
+	switch phy cl22 w "$1" "$2" "$3" >/dev/null 2>&1 || true
+}
+
+phy_cl45() {
+	switch phy cl45 r "$1" "$2" "$3" 2>/dev/null | sed -n 's/.*value=\(0x\)\{0,1\}\([0-9a-fA-F]*\).*/\2/p' | head -n 1 | tr 'A-F' 'a-f'
+}
+
+phy_cl45_w() {
+	switch phy cl45 w "$1" "$2" "$3" "$4" >/dev/null 2>&1 || true
 }
 
 port_hw_pvid_ok() {
 	local v
 	v=$(regval "0x2${1}14")
 	[ -n "$v" ] && [ $((0x$v & 0xfff)) -eq 1 ]
+}
+
+# Exact check for whether MT7531AE suffered a post-probe hardware/brownout reset:
+# mt7531_sw_init writes 0x30e0=0x1e2f & 0x78bc=0xad0000; mt7531_sw_post_init writes cl45(0,0x1f,0x104)=0x608.
+mt7531_cal_ok() {
+	local mfc plln afe
+	mfc=$(regval 0x30e0)
+	plln=$(regval 0x78bc)
+	afe=$(phy_cl45 0 0x1f 0x104)
+	[ "$mfc" = "1e2f" ] && [ "$plln" = "ad0000" ] && [ "$afe" = "608" ]
+}
+
+mt7531_setup_hsgmii_port() {
+	local base="$1" v
+	v=$(regval "0x${base}128"); [ -n "$v" ] || v=0
+	regw "0x${base}128" "$(hex32 "(0x$v & ~0xc) | 0x4")"
+	v=$(regval "0x${base}000"); [ -n "$v" ] || v=0
+	regw "0x${base}000" "$(hex32 "0x$v & ~0x1000")"
+	v=$(regval "0x${base}020"); [ -n "$v" ] || v=0
+	regw "0x${base}020" "$(hex32 "(0x$v & ~0xe) | 0x18")"
+	v=$(regval "0x${base}0e8"); [ -n "$v" ] || v=0
+	regw "0x${base}0e8" "$(hex32 "0x$v & ~0x10")"
+}
+
+# Replays exact kernel mt7531_sw_init + mt7531_mac_port_setup + mt7531_sw_post_init + mt753x_irq_enable
+# when MT7531AE lost its boot-time PLL/AFE calibration due to cold-boot rail droop.
+mt7531_reinit_after_reset() {
+	local mfc plln afe p5m p5s p6s b1 p v hwtrap clkgen pll_div ef1 ef2
+
+	mfc=$(regval 0x30e0)
+	plln=$(regval 0x78bc)
+	afe=$(phy_cl45 0 0x1f 0x104)
+	p5m=$(regval 0x3500)
+	p5s=$(regval 0x5000)
+	p6s=$(regval 0x6000)
+	b1=$(phy_cl22 1 0x0)
+
+	log "MT7531AE post-probe reset detected (0x30e0=0x${mfc:-?} 0x78bc=0x${plln:-?} cl45_104=0x${afe:-?} 0x3500=0x${p5m:-?} p5=0x${p5s:-?} p6=0x${p6s:-?} bmcr1=0x${b1:-?}) -> re-calibrating PLL + HSGMII + GPHY AFE in-place"
+	[ -d /data ] && {
+		printf '[%s] MT7531_RECAL_START mfc=0x%s plln=0x%s afe=0x%s p5m=0x%s p5=0x%s p6=0x%s bmcr1=0x%s up=%ss\n' \
+			"$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+			"${mfc:-?}" "${plln:-?}" "${afe:-?}" "${p5m:-?}" "${p5s:-?}" "${p6s:-?}" "${b1:-?}" \
+			"$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)" \
+			>> /data/air6_boot_history.log
+	} 2>/dev/null || true
+
+	# 1. Isolate PHYs 0..4, hold MAC P5/P6 link down, soft-reset switch FSM + PHYs (SYS_CTRL 0x7000=0x3)
+	for p in 0 1 2 3 4; do
+		v=$(phy_cl22 "$p" 0x0); [ -n "$v" ] || v=1040
+		phy_cl22_w "$p" 0x0 "$(hex16 "0x$v | 0x400")"
+	done
+	regw 0x3500 0x80000000
+	regw 0x3600 0x80000000
+	regw 0x7000 0x3
+	sleep 1
+
+	v=$(regval 0x7f04); [ -n "$v" ] || v=0
+	regw 0x7f04 "$(hex32 "0x$v | 0x20")"
+	v=$(regval 0x7c0c); [ -n "$v" ] || v=0
+	regw 0x7c0c "$(hex32 "(0x$v & ~0xf) | 0x1")"
+	regw 0x30e0 0x1e2f
+
+	# 2. Core & GPHY 500MHz PLL setup (mt7531_pll_setup)
+	hwtrap=$(regval 0x7800); [ -n "$hwtrap" ] || hwtrap=ff
+	clkgen=$(regval 0x780c); [ -n "$clkgen" ] || clkgen=0
+	if [ $((0x$clkgen & 0x2)) -eq 0 ]; then
+		if [ $((0x$hwtrap & 0x80)) -ne 0 ]; then
+			pll_div=0x280000
+		else
+			pll_div=0x320000
+		fi
+		v=$(regval 0x7820); [ -n "$v" ] || v=0
+		regw 0x7820 "$(hex32 "0x$v & ~0x4")"
+		v=$(regval 0x7820); [ -n "$v" ] || v=0
+		regw 0x7820 "$(hex32 "0x$v | 0x2")"
+		v=$(regval 0x78a8); [ -n "$v" ] || v=0
+		regw 0x78a8 "$(hex32 "0x$v & ~0x400000")"
+		v=$(regval 0x7820); [ -n "$v" ] || v=0
+		regw 0x7820 "$(hex32 "0x$v | 0x1")"
+		v=$(regval 0x78a8); [ -n "$v" ] || v=0
+		regw 0x78a8 "$(hex32 "(0x$v & ~0x3800000) | 0x1000000")"
+		v=$(regval 0x78a8); [ -n "$v" ] || v=0
+		regw 0x78a8 "$(hex32 "(0x$v & ~0x3ffffe) | $pll_div")"
+		v=$(regval 0x78a8); [ -n "$v" ] || v=0
+		regw 0x78a8 "$(hex32 "0x$v | 0x1")"
+		v=$(regval 0x78a8); [ -n "$v" ] || v=0
+		regw 0x78a8 "$(hex32 "0x$v & ~0x1")"
+		regw 0x78bc 0xad0000
+		regw 0x78b0 0x4f40000
+		v=$(regval 0x78a8); [ -n "$v" ] || v=0
+		regw 0x78a8 "$(hex32 "0x$v | 0x400000")"
+		v=$(regval 0x7820); [ -n "$v" ] || v=0
+		regw 0x7820 "$(hex32 "0x$v | 0x4")"
+	fi
+
+	# 3. Restore 2.5G HSGMII on Port 5 (and Port 6 if needed)
+	mt7531_setup_hsgmii_port 5
+	p6s=$(regval 0x6000); [ -n "$p6s" ] || p6s=0
+	if [ $((0x$p6s & 0x40000)) -eq 0 ]; then
+		mt7531_setup_hsgmii_port 6
+	fi
+
+	# 4. Internal GPHY PLL & Copper AFE/DSP Calibration (mt7531_sw_post_init)
+	phy_cl45_w 0 0x1f 0x104 0x608
+	v=$(phy_cl45 0 0x1f 0x403); [ -n "$v" ] || v=0
+	phy_cl45_w 0 0x1f 0x403 "$(hex16 "0x$v | 0x300")"
+	if [ $((0x$hwtrap & 0x80)) -ne 0 ]; then
+		phy_cl45_w 0 0x1f 0x10a 0x1009
+		phy_cl45_w 0 0x1f 0x10b 0x7c6
+		phy_cl45_w 0 0x1f 0x10c 0xa8be
+	else
+		phy_cl45_w 0 0x1f 0x10a 0x1018
+		phy_cl45_w 0 0x1f 0x10b 0xc676
+		phy_cl45_w 0 0x1f 0x10c 0xd8be
+	fi
+	phy_cl45_w 0 0x1f 0x10d 0x10
+	phy_cl45_w 0 0x1f 0x10d 0x14
+	v=$(phy_cl45 0 0x1f 0x403); [ -n "$v" ] || v=0
+	phy_cl45_w 0 0x1f 0x403 "$(hex16 "(0x$v & ~0x20) | 0x10")"
+	phy_cl45_w 0 0x1f 0x44 0xc0
+
+	for p in 0 1 2 3 4; do
+		phy_cl45_w "$p" 0x7 0x3c 0x0
+		phy_cl22_w "$p" 0x1f 0x1
+		v=$(phy_cl22 "$p" 0x14); [ -n "$v" ] || v=0
+		phy_cl22_w "$p" 0x14 "$(hex16 "0x$v | 0x10")"
+		phy_cl22_w "$p" 0x1f 0x52b5
+		phy_cl22_w "$p" 0x10 0xafae
+		phy_cl22_w "$p" 0x12 0x2f
+		phy_cl22_w "$p" 0x10 0x8fae
+		phy_cl22_w "$p" 0x1f 0x0
+		phy_cl45_w "$p" 0x1e 0x123 0xffff
+		phy_cl45_w "$p" 0x1e 0xa6 0x300
+		v=$(phy_cl22 "$p" 0x17); [ -n "$v" ] || v=0
+		phy_cl22_w "$p" 0x17 "$(hex16 "0x$v | 0x10")"
+		v=$(phy_cl45 "$p" 0x1e 0xc6); [ -n "$v" ] || v=0
+		phy_cl45_w "$p" 0x1e 0xc6 "$(hex16 "0x$v & ~0x300")"
+		phy_cl45_w "$p" 0x1e 0x13 0x404
+		phy_cl45_w "$p" 0x1e 0x14 0x404
+	done
+
+	for p in 0 1 2 3 4; do
+		v=$(phy_cl22 "$p" 0x0); [ -n "$v" ] || v=1040
+		phy_cl22_w "$p" 0x0 "$(hex16 "0x$v & ~0x400")"
+	done
+
+	for p in 0 1 2 3 4; do
+		phy_cl45_w "$p" 0x1e 0xd3 0x2222
+		phy_cl45_w "$p" 0x1e 0xc2 0x4444
+		phy_cl45_w "$p" 0x1f 0x271 0x2ca5
+		phy_cl45_w "$p" 0x1f 0x272 0xc6b
+		phy_cl45_w "$p" 0x1f 0x273 0x3000
+		phy_cl45_w "$p" 0x1e 0xfe 0x2
+		phy_cl45_w "$p" 0x1e 0x41 0x3333
+		phy_cl45_w "$p" 0x1f 0x268 0x388
+		phy_cl45_w "$p" 0x1f 0x269 0x4448
+	done
+
+	for p in 0 1 2 3 4; do
+		v=$(phy_cl45 "$p" 0x1e 0x189); [ -n "$v" ] || v=0
+		phy_cl45_w "$p" 0x1e 0x189 "$(hex16 "0x$v & ~0x1")"
+		phy_cl22_w "$p" 0x1f 0x52b5
+		phy_cl45_w "$p" 0x1e 0x2d1 0x0
+		phy_cl22_w "$p" 0x11 0x1b
+		phy_cl22_w "$p" 0x12 0x0
+		phy_cl22_w "$p" 0x10 0x9690
+		phy_cl22_w "$p" 0x11 0x0
+		phy_cl22_w "$p" 0x12 0x0
+		phy_cl22_w "$p" 0x10 0x969e
+		phy_cl22_w "$p" 0x11 0x500
+		phy_cl22_w "$p" 0x12 0x0
+		phy_cl22_w "$p" 0x10 0x96a0
+		phy_cl22_w "$p" 0x1f 0x0
+	done
+
+	ef1=$(regval 0x781c); [ -n "$ef1" ] || ef1=0
+	ef2=$(regval 0x7bc8); [ -n "$ef2" ] || ef2=0
+	if [ $((0x$ef1 & 0xf)) -ne 0 ] && [ $((0x$ef2 & 0x1)) -ne 0 ]; then
+		v=$(phy_cl45 0 0x1f 0x403); [ -n "$v" ] || v=0
+		phy_cl45_w 0 0x1f 0x403 "$(hex16 "0x$v & ~0x8")"
+	fi
+
+	# 5. Re-enable PHY link-change interrupts (SYS_INT_EN 0x7008=0x1f), power down unused PHYs,
+	#    and trigger fresh 1000BASE-T/100BASE-TX auto-negotiation on front RJ45 ports 1 & 2.
+	regw 0x7008 0x1f
+	for p in $UNUSED_PORTS; do
+		phy_cl22_w "$p" 0x0 0x1840
+	done
+	for p in $FRONT_PORTS; do
+		phy_cl22_w "$p" 0x0 0x1340
+	done
+
+	mfc=$(regval 0x30e0)
+	plln=$(regval 0x78bc)
+	afe=$(phy_cl45 0 0x1f 0x104)
+	p5s=$(regval 0x5000)
+	p6s=$(regval 0x6000)
+	log "MT7531AE re-calibration complete (0x30e0=0x${mfc:-?} 0x78bc=0x${plln:-?} cl45_104=0x${afe:-?} p5=0x${p5s:-?} p6=0x${p6s:-?})"
+	[ -d /data ] && {
+		printf '[%s] MT7531_RECAL_DONE mfc=0x%s plln=0x%s afe=0x%s p5=0x%s p6=0x%s\n' \
+			"$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+			"${mfc:-?}" "${plln:-?}" "${afe:-?}" "${p5s:-?}" "${p6s:-?}" \
+			>> /data/air6_boot_history.log
+	} 2>/dev/null || true
 }
 
 cold_boot_mdio_guard() {
@@ -70,6 +327,7 @@ cold_boot_mdio_guard() {
 		>> /data/air6_boot_history.log 2>/dev/null || true
 	echo 1 > "$REPROBE_FLAG"
 	[ -f /data/slot_b_fail_count ] && echo 0 > /data/slot_b_fail_count
+	release_lock
 	sync
 	sleep 1
 	/sbin/reboot
@@ -152,10 +410,10 @@ ensure_uci_and_brlan_ports() {
 wake_front_phys() {
 	local p bmcr
 	for p in $FRONT_PORTS; do
-		bmcr=$(phy_bmcr "$p")
+		bmcr=$(phy_cl22 "$p" 0x0)
 		[ -n "$bmcr" ] || continue
 		if [ $((0x$bmcr & 0x0c00)) -ne 0 ] || [ $((0x$bmcr & 0x1000)) -eq 0 ]; then
-			switch phy cl22 w "$p" 0 0x1340 >/dev/null 2>&1 || true
+			phy_cl22_w "$p" 0x0 0x1340
 			log "woke front RJ45 port $p PHY from power-down/isolate (BMCR 0x$bmcr -> 0x1340)"
 		fi
 	done
@@ -186,8 +444,8 @@ sync_uci_switch_vlan() {
 	[ "$dirty" -eq 1 ] && uci -q commit network
 }
 
-start() {
-	local cpu other_cpu p cur_mac cur_ports v0_ports
+run_switch_heal() {
+	local cpu other_cpu other_pcs p cur_mac cur_ports v0_ports recal=0
 
 	cold_boot_mdio_guard
 	ensure_uci_and_brlan_ports
@@ -202,6 +460,14 @@ start() {
 		return 0
 	}
 
+	ip link set eth0 up 2>/dev/null || true
+	ip link set eth1 up 2>/dev/null || true
+
+	if ! mt7531_cal_ok; then
+		mt7531_reinit_after_reset
+		recal=1
+	fi
+
 	cpu=$(detect_cpu_port)
 	[ "$cpu" = "5" ] && other_cpu="6" || other_cpu="5"
 	sync_uci_switch_vlan "$cpu"
@@ -209,7 +475,8 @@ start() {
 	cur_mac=$(regval "0x3${cpu}00")
 	v0_ports=$(swconfig dev switch0 vlan 0 get ports 2>/dev/null | tr -d ' \t\r\n' || true)
 	cur_ports=$(swconfig dev switch0 vlan 1 get ports 2>/dev/null || true)
-	if [ "$cur_mac" = "f805633b" ] \
+	if [ "$recal" -eq 0 ] \
+	   && [ "$cur_mac" = "f805633b" ] \
 	   && [ -z "$v0_ports" ] \
 	   && port_hw_pvid_ok 1 \
 	   && port_hw_pvid_ok 2 \
@@ -224,8 +491,6 @@ start() {
 
 	log "MT7531 cpu_port=${cpu} (reset + untagged VLAN1 + HW PVID=1 + 2500base-X + PHY wake)"
 
-	ip link set eth0 up 2>/dev/null || true
-	ip link set eth1 up 2>/dev/null || true
 	swconfig dev switch0 set reset 1
 	swconfig dev switch0 set enable_vlan 1
 	swconfig dev switch0 vlan 1 set vid 1
@@ -235,11 +500,46 @@ start() {
 	done
 	swconfig dev switch0 set apply 1
 
-	# Force active CPU port MAC link up (2500base-x, full duplex, TX/RX + FC).
-	switch reg w "0x3${cpu}00" 0xf805633b >/dev/null 2>&1
+	# Force active CPU port MAC link up (2500base-x, full duplex, TX/RX + FC),
+	# and hold unused CPU port down if its SGMII PCS has no link.
+	regw "0x3${cpu}00" 0xf805633b
+	other_pcs=$(regval "0x${other_cpu}000"); [ -n "$other_pcs" ] || other_pcs=0
+	if [ $((0x$other_pcs & 0x40000)) -eq 0 ]; then
+		regw "0x3${other_cpu}00" 0x80000000
+	fi
 
-	# Ensure front RJ45 PHYs are powered up (BMCR_PDOWN cleared) and auto-negotiating.
-	wake_front_phys
+	if [ "$recal" -eq 1 ]; then
+		for p in $FRONT_PORTS; do
+			phy_cl22_w "$p" 0x0 0x1340
+		done
+	else
+		wake_front_phys
+	fi
+}
+
+check_settled() {
+	acquire_lock || return 0
+	run_switch_heal
+	release_lock
+}
+
+start() {
+	local up
+	acquire_lock || return 0
+	run_switch_heal
+	release_lock
+
+	# On boot, re-verify after MT7990 Wi-Fi 7 & MD800 5G modem finish cold-boot rail inrush (~12s & ~30s later).
+	up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 999)
+	if [ "${up:-999}" -lt 85 ] && [ ! -f "$SETTLE_FLAG" ]; then
+		echo "$$" > "$SETTLE_FLAG"
+		(
+			sleep 12
+			/etc/init.d/switch_init check_settled >/dev/null 2>&1 || true
+			sleep 18
+			/etc/init.d/switch_init check_settled >/dev/null 2>&1 || true
+		) </dev/null >/dev/null 2>&1 &
+	fi
 }
 
 reload() {

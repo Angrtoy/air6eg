@@ -213,11 +213,13 @@ seal_guard() {
 
 seal_guard
 [ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init start >/dev/null 2>&1 || true
-sleep 35
 
 record_boot_snapshot() {
     local hist="/data/air6_boot_history.log" tmp="/data/.air6_boot_hist.tmp" bid r
     bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo "unknown")
+    if [ -f "$hist" ] && grep -q "boot_id=$bid" "$hist" 2>/dev/null; then
+        return 0
+    fi
     {
         echo "==================== BOOT SNAPSHOT ($(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)) boot_id=$bid ===================="
         printf "uptime: %s | slot_b_fails: %s | cold_reprobe: %s\n" \
@@ -238,12 +240,13 @@ record_boot_snapshot() {
                 "$(swconfig dev switch0 port 5 get link 2>/dev/null | tr -d '\r\n')" \
                 "$(swconfig dev switch0 port 6 get link 2>/dev/null | tr -d '\r\n')"
             printf "mt7531 regs:"
-            for r in 2114 2214 2514 2614 3500 3600 5000 6000; do
-                printf " 0x%s=%s" "$r" "$(switch reg r "$r" 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+            for r in 0x2114 0x2214 0x2514 0x2614 0x30e0 0x3500 0x3600 0x5000 0x6000 0x7008 0x78bc; do
+                printf " %s=%s" "$r" "$(switch reg r "$r" 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
             done
-            printf " phy1_bmcr=%s phy2_bmcr=%s\n" \
-                "$(switch phy cl22 r 1 0 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')" \
-                "$(switch phy cl22 r 2 0 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+            printf " afe104=%s phy1_bmcr=%s phy2_bmcr=%s\n" \
+                "$(switch phy cl45 r 0 0x1f 0x104 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')" \
+                "$(switch phy cl22 r 1 0x0 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')" \
+                "$(switch phy cl22 r 2 0x0 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
         fi
         printf "ip4: %s\n" "$(ip -4 -o addr show 2>/dev/null | awk '{printf "%s=%s ", $2, $4}')"
         printf "modem: sim=[%s] reg=[%s] rat=[%s] roam_cfg=[%s]\n" \
@@ -257,6 +260,7 @@ record_boot_snapshot() {
     fi
 }
 record_boot_snapshot
+sleep 25
 
 fails=0
 while :; do

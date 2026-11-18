@@ -5691,11 +5691,16 @@ elseif action == "system_action" then
 					echo "vlan0 ports: [$(swconfig dev switch0 vlan 0 get ports 2>/dev/null | tr -d '\r\n')]"
 					echo "vlan1 ports: [$(swconfig dev switch0 vlan 1 get ports 2>/dev/null | tr -d '\r\n')]"
 					echo "--- MT7531 key registers ---"
-					for r in 2004 2010 2014 2104 2110 2114 2204 2210 2214 2504 2510 2514 2604 2610 2614 3000 3100 3200 3500 3600 5000 6000 7800; do
-						printf "0x%s: %s\n" "$r" "$(switch reg r $r 2>/dev/null | tr -d '\r\n')"
+					for r in 2004 2010 2014 2104 2110 2114 2204 2210 2214 2504 2510 2514 2604 2610 2614 3000 30e0 3100 3200 3500 3600 5000 5128 6000 6128 7008 7800 780c 7820 78a8 78b0 78bc; do
+						printf "0x%s: %s\n" "$r" "$(switch reg r 0x$r 2>/dev/null | tr -d '\r\n')"
 					done
-					echo "--- Front RJ45 PHY Cl22 regs (Port 1 & 2) ---"
-					for p in 1 2; do
+					echo "--- MT7531 GPHY PLL & AFE Cl45 sentinels ---"
+					printf "P0 cl45 0x1f:0x104: %s\n" "$(switch phy cl45 r 0 0x1f 0x104 2>/dev/null | tr -d '\r\n')"
+					printf "P0 cl45 0x1f:0x403: %s\n" "$(switch phy cl45 r 0 0x1f 0x403 2>/dev/null | tr -d '\r\n')"
+					printf "P1 cl45 0x1e:0x189: %s\n" "$(switch phy cl45 r 1 0x1e 0x189 2>/dev/null | tr -d '\r\n')"
+					printf "P1 cl45 0x1f:0x271: %s\n" "$(switch phy cl45 r 1 0x1f 0x271 2>/dev/null | tr -d '\r\n')"
+					echo "--- Front RJ45 PHY Cl22 regs (Port 0..4) ---"
+					for p in 0 1 2 3 4; do
 						for pr in 0 1 4 5 9 10; do
 							printf "P%s reg %s: %s\n" "$p" "$pr" "$(switch phy cl22 r $p $pr 2>/dev/null | tr -d '\r\n')"
 						done
@@ -5720,10 +5725,12 @@ elseif action == "system_action" then
 
 				echo ""
 				echo "=== [5] KERNEL DMESG & SYSTEM LOGREAD ==="
-				echo "--- dmesg (eth/switch/phy/pcie/ccci) ---"
-				dmesg 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -i -E "Booting Linux|Machine model|Kernel command|eth_overlay|mt753|mtk_soc_eth|sgmii|phy_power|ccci|slot_b|br-lan" | tail -n 140
-				echo "--- logread (network/switch_init/wan/mipc/air6) ---"
-				logread 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -v "n41_native" | grep -i -E "switch_init|netifd|wan|mipc|ql_datacall|dnsmasq|slot_b|air6-netwatch|air6-nr" | tail -n 160
+				echo "--- dmesg (eth/switch/phy/gpio/boot) ---"
+				dmesg 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -i -E "Booting Linux|Machine model|Kernel command|eth_overlay|mt753|mtk_soc_eth|sgmii|phy_power|ql_phy|slot_b|br-lan|Link is" | tail -n 120
+				echo "--- dmesg (modem/ccci recent) ---"
+				dmesg 2>/dev/null | grep -i "ccci" | grep -v "ccci_fsd:" | grep -v "ttyCMIPC6" | tail -n 60
+				echo "--- logread (switch_init/netifd/wan/air6) ---"
+				logread 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -v "n41_native" | grep -v "mipc_cli" | grep -v "ttyCMIPC6" | grep -i -E "switch_init|netifd|ql_datacall|dnsmasq|slot_b|air6-netwatch|air6-nr" | tail -n 140
 
 				echo ""
 				echo "=== [6] CROSS-REBOOT BOOT HISTORY (/data/air6_boot_history.log) ==="
@@ -5802,8 +5809,9 @@ elseif action == "system_action" then
 				if swconfig list 2>/dev/null | grep -q switch0; then
 					p1=$(swconfig dev switch0 port 1 get link 2>/dev/null | sed -n 's/.*link:\([^ ]*\).*/\1/p')
 					p2=$(swconfig dev switch0 port 2 get link 2>/dev/null | sed -n 's/.*link:\([^ ]*\).*/\1/p')
-					p5v=$(switch reg r 2514 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')
-					printf "MT7531 就绪 (LAN1:%s / LAN2:%s / P5_PVID:0x%s)" "${p1:-down}" "${p2:-down}" "${p5v:-?}"
+					plln=$(switch reg r 0x78bc 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')
+					afe=$(switch phy cl45 r 0 0x1f 0x104 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')
+					printf "MT7531 就绪 (LAN1:%s / LAN2:%s / PLL:0x%s / AFE:%s)" "${p1:-down}" "${p2:-down}" "${plln:-?}" "${afe:-?}"
 				elif grep -Eq '0x[1-9a-fA-F]' /proc/mtketh/sgmii_phy_id 2>/dev/null; then
 					printf "双独立 PHY 模式就绪"
 				else
