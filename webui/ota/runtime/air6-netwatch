@@ -214,6 +214,50 @@ seal_guard() {
 seal_guard
 [ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init start >/dev/null 2>&1 || true
 sleep 35
+
+record_boot_snapshot() {
+    local hist="/data/air6_boot_history.log" tmp="/data/.air6_boot_hist.tmp" bid r
+    bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo "unknown")
+    {
+        echo "==================== BOOT SNAPSHOT ($(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)) boot_id=$bid ===================="
+        printf "uptime: %s | slot_b_fails: %s | cold_reprobe: %s\n" \
+            "$(cat /proc/uptime 2>/dev/null)" \
+            "$(cat /data/slot_b_fail_count 2>/dev/null || echo 0)" \
+            "$(cat /data/.cold_eth_reprobe 2>/dev/null || echo 0)"
+        printf "cmdline: %s\n" "$(cat /proc/cmdline 2>/dev/null)"
+        printf "version: %s\n" "$(tr -d '\n' </etc/air6-version.json 2>/dev/null)"
+        printf "sgmii_phy_id: %s\n" "$(tr '\n' ' ' </proc/mtketh/sgmii_phy_id 2>/dev/null)"
+        printf "phy_info: %s\n" "$(tr '\n\t' '  ' </proc/mtketh/phy_info 2>/dev/null)"
+        printf "br-lan ports: %s\n" "$(ls /sys/class/net/br-lan/brif 2>/dev/null | tr '\n' ' ')"
+        if swconfig list 2>/dev/null | grep -q switch0; then
+            printf "switch0 vlan0=[%s] vlan1=[%s] p1=[%s] p2=[%s] p5=[%s] p6=[%s]\n" \
+                "$(swconfig dev switch0 vlan 0 get ports 2>/dev/null | tr -d '\r\n')" \
+                "$(swconfig dev switch0 vlan 1 get ports 2>/dev/null | tr -d '\r\n')" \
+                "$(swconfig dev switch0 port 1 get link 2>/dev/null | tr -d '\r\n')" \
+                "$(swconfig dev switch0 port 2 get link 2>/dev/null | tr -d '\r\n')" \
+                "$(swconfig dev switch0 port 5 get link 2>/dev/null | tr -d '\r\n')" \
+                "$(swconfig dev switch0 port 6 get link 2>/dev/null | tr -d '\r\n')"
+            printf "mt7531 regs:"
+            for r in 2114 2214 2514 2614 3500 3600 5000 6000; do
+                printf " 0x%s=%s" "$r" "$(switch reg r "$r" 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+            done
+            printf " phy1_bmcr=%s phy2_bmcr=%s\n" \
+                "$(switch phy cl22 r 1 0 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')" \
+                "$(switch phy cl22 r 2 0 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+        fi
+        printf "ip4: %s\n" "$(ip -4 -o addr show 2>/dev/null | awk '{printf "%s=%s ", $2, $4}')"
+        printf "modem: sim=[%s] reg=[%s] rat=[%s] roam_cfg=[%s]\n" \
+            "$(mipc_wan_cli --show_sim_status 2>/dev/null | tr -d '\r\n')" \
+            "$(mipc_wan_cli --show_register_status 2>/dev/null | tr -d '\r\n')" \
+            "$(mipc_wan_cli --nw_show_register_rat 2>/dev/null | tr -d '\r\n')" \
+            "$(uci -q get network.wan.dataroaming 2>/dev/null || echo 1)"
+    } >> "$hist" 2>/dev/null || true
+    if [ -f "$hist" ] && [ "$(wc -l < "$hist" 2>/dev/null || echo 0)" -gt 320 ]; then
+        tail -n 320 "$hist" > "$tmp" 2>/dev/null && mv -f "$tmp" "$hist" 2>/dev/null || rm -f "$tmp"
+    fi
+}
+record_boot_snapshot
+
 fails=0
 while :; do
     seal_guard

@@ -40,6 +40,11 @@ cold_boot_mdio_guard() {
 		if [ -f "$REPROBE_FLAG" ]; then
 			rm -f "$REPROBE_FLAG"
 			log "cold-boot switch/PHY reprobe succeeded ($(tr '\n' ' ' </proc/mtketh/sgmii_phy_id 2>/dev/null))"
+			printf '[%s] COLD_REPROBE_OK sgmii="%s" cmdline="%s"\n' \
+				"$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+				"$(tr '\n' ' ' </proc/mtketh/sgmii_phy_id 2>/dev/null)" \
+				"$(sed -n 's/.*\(bootslot=[^ ]*.*boot\.reason= *[0-9]*\).*/\1/p' /proc/cmdline 2>/dev/null)" \
+				>> /data/air6_boot_history.log 2>/dev/null || true
 		fi
 		return 0
 	fi
@@ -57,6 +62,12 @@ cold_boot_mdio_guard() {
 	fi
 
 	log "cold-boot MDIO miss (mac0=0x0 mac1=0x0); triggering 1-time warm reprobe with GPIO17 rail warm"
+	printf '[%s] COLD_MDIO_MISS_REBOOT uptime=%ss sgmii="%s" cmdline="%s"\n' \
+		"$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+		"$up" \
+		"$(tr '\n' ' ' </proc/mtketh/sgmii_phy_id 2>/dev/null)" \
+		"$(cat /proc/cmdline 2>/dev/null)" \
+		>> /data/air6_boot_history.log 2>/dev/null || true
 	echo 1 > "$REPROBE_FLAG"
 	[ -f /data/slot_b_fail_count ] && echo 0 > /data/slot_b_fail_count
 	sync

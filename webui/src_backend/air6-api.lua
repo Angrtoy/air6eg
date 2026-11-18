@@ -5623,6 +5623,223 @@ elseif action == "system_action" then
 			"Set-Cookie: air6_sid=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly",
 		})
 		os.execute("(sleep 1; /sbin/reboot) >/dev/null 2>&1 &")
+	elseif sub == "export_diag" then
+		local pub_pem = "/etc/air6-ota/ota_verify_public.pem"
+		if not nixio.fs.access(pub_pem) then
+			send_json(500, { ok = false, error = "缺少诊断加密公钥文件，无法生成加密诊断包" })
+			os.exit(0)
+		end
+
+		local function mask_mid(s, keep_head, keep_tail)
+			s = trim(tostring(s or ""))
+			if #s <= (keep_head + keep_tail) then return s end
+			return s:sub(1, keep_head) .. string.rep("*", #s - keep_head - keep_tail) .. s:sub(#s - keep_tail + 1)
+		end
+
+		local m = collect_modem_cached(true)
+		local imei_tail = (#tostring(m.imei or "") >= 4) and tostring(m.imei):sub(-4) or "air6"
+		local ts_file = os.date("%Y%m%d-%H%M%S")
+		local ts_human = os.date("%Y-%m-%d %H:%M:%S")
+		local fname = string.format("air6-diag-%s-%s.air6diag", imei_tail, ts_file)
+
+		-- Read key cellular & 3GPP reject cause diagnostics safely
+		local at_qslot = trim(at_cmd("AT+QUIMSLOT?"))
+		local at_cpin = trim(at_cmd("AT+CPIN?"))
+		local at_cops = trim(at_cmd("AT+COPS?"))
+		local at_creg = trim(at_cmd("AT+CREG?"))
+		local at_cereg = trim(at_cmd("AT+CEREG?"))
+		local at_c5greg = trim(at_cmd("AT+C5GREG=2;+C5GREG?;+C5GREG=0"))
+		local at_cgd = trim(at_cmd("AT+CGDCONT?"))
+		local at_cgcontrdp = trim(at_cmd("AT+CGCONTRDP"))
+		local at_ceer = trim(at_cmd("AT+CEER"))
+		local at_cesq = trim(at_cmd("AT+CESQ"))
+		local at_emmch = trim(at_cmd("AT+EMMCHLCK?"))
+		local at_edsbp = trim(at_cmd("AT+EDSBP?"))
+
+		local td = string.format("/tmp/.air6_diag_%d_%d", nixio.getpid(), math.random(10000, 99999))
+		nixio.fs.mkdir(td)
+
+		local ok_enc, diag_text, lan_sum = pcall(function()
+			local sys_dump = sys.exec([[
+				echo "=== [1] SYSTEM & SLOT STATE ==="
+				cat /etc/air6-version.json 2>/dev/null
+				echo "uptime: $(uptime 2>/dev/null)"
+				echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+				echo "slot_b_fail_count: $(cat /data/slot_b_fail_count 2>/dev/null || echo none)"
+				echo "cold_eth_reprobe: $(cat /data/.cold_eth_reprobe 2>/dev/null || echo none)"
+				free -m 2>/dev/null
+				df -h / /overlay /data /mnt/vendor/nvdata 2>/dev/null
+
+				echo ""
+				echo "=== [2] ETHERNET SWITCH (MT7531) / PHY / BRIDGE ==="
+				echo "--- /proc/mtketh/sgmii_phy_id ---"
+				cat /proc/mtketh/sgmii_phy_id 2>/dev/null
+				echo "--- /proc/mtketh/phy_info ---"
+				cat /proc/mtketh/phy_info 2>/dev/null
+				echo "--- br-lan enslaved ports ---"
+				ls -1 /sys/class/net/br-lan/brif 2>/dev/null
+				echo "--- ip link & addr & route ---"
+				ip -d link show br-lan eth0 eth1 ra0 rai0 rax0 rndis0 2>/dev/null
+				ip addr show 2>/dev/null
+				ip route show 2>/dev/null
+				echo "--- swconfig ---"
+				swconfig list 2>/dev/null
+				if swconfig list 2>/dev/null | grep -q switch0; then
+					for p in 0 1 2 3 4 5 6; do
+						printf "Port %s: pvid=%s | %s\n" "$p" "$(swconfig dev switch0 port $p get pvid 2>/dev/null | tr -d '\r\n')" "$(swconfig dev switch0 port $p get link 2>/dev/null | tr -d '\r\n')"
+					done
+					echo "vlan0 ports: [$(swconfig dev switch0 vlan 0 get ports 2>/dev/null | tr -d '\r\n')]"
+					echo "vlan1 ports: [$(swconfig dev switch0 vlan 1 get ports 2>/dev/null | tr -d '\r\n')]"
+					echo "--- MT7531 key registers ---"
+					for r in 2004 2010 2014 2104 2110 2114 2204 2210 2214 2504 2510 2514 2604 2610 2614 3000 3100 3200 3500 3600 5000 6000 7800; do
+						printf "0x%s: %s\n" "$r" "$(switch reg r $r 2>/dev/null | tr -d '\r\n')"
+					done
+					echo "--- Front RJ45 PHY Cl22 regs (Port 1 & 2) ---"
+					for p in 1 2; do
+						for pr in 0 1 4 5 9 10; do
+							printf "P%s reg %s: %s\n" "$p" "$pr" "$(switch phy cl22 r $p $pr 2>/dev/null | tr -d '\r\n')"
+						done
+					done
+					echo "--- Switch MAC table ---"
+					switch dump 2>/dev/null | head -n 40
+				fi
+				echo "--- GPIO state (eth/led) ---"
+				grep -E "phy_power|mt753|lan1|lan2|reset" /sys/kernel/debug/gpio 2>/dev/null
+
+				echo ""
+				echo "=== [4] UCI NETWORK / WIRELESS / DHCP / FIREWALL (REDACTED) ==="
+				uci -q show network 2>/dev/null | sed -E "s/\.(password|key)='[^']*'/.\\1='[REDACTED]'/g"
+				echo "--- wireless ---"
+				uci -q show wireless 2>/dev/null | sed -E "s/\.key='[^']*'/.key='[REDACTED]'/g"
+				echo "--- dhcp & leases ---"
+				uci -q show dhcp 2>/dev/null
+				cat /tmp/dhcp.leases 2>/dev/null | awk '{printf "lease exp=%s mac=%s ip=%s host=%s\n", $1, $2, $3, $4}'
+				echo "--- resolv & openclash ---"
+				cat /tmp/resolv.conf /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null
+				printf "openclash enable=%s pid=%s mode=%s\n" "$(uci -q get openclash.config.enable 2>/dev/null)" "$(pidof clash 2>/dev/null)" "$(uci -q get openclash.config.proxy_mode 2>/dev/null)"
+
+				echo ""
+				echo "=== [5] KERNEL DMESG & SYSTEM LOGREAD ==="
+				echo "--- dmesg (eth/switch/phy/pcie/ccci) ---"
+				dmesg 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -i -E "Booting Linux|Machine model|Kernel command|eth_overlay|mt753|mtk_soc_eth|sgmii|phy_power|ccci|slot_b|br-lan" | tail -n 140
+				echo "--- logread (network/switch_init/wan/mipc/air6) ---"
+				logread 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -v "n41_native" | grep -i -E "switch_init|netifd|wan|mipc|ql_datacall|dnsmasq|slot_b|air6-netwatch|air6-nr" | tail -n 160
+
+				echo ""
+				echo "=== [6] CROSS-REBOOT BOOT HISTORY (/data/air6_boot_history.log) ==="
+				cat /data/air6_boot_history.log 2>/dev/null || echo "(no boot history yet)"
+			]]) or ""
+
+			local mipc_dump = sys.exec([[
+				echo "show_sim_status: $(mipc_wan_cli --show_sim_status 2>/dev/null | tr -d '\r\n')"
+				echo "sim_pin_info: $(mipc_wan_cli --sim_pin_info_get 2>/dev/null | tr '\n\r' ' ')"
+				echo "show_register_status: $(mipc_wan_cli --show_register_status 2>/dev/null | tr -d '\r\n')"
+				echo "nw_show_register_rat: $(mipc_wan_cli --nw_show_register_rat 2>/dev/null | tr -d '\r\n')"
+				echo "nw_get_rat: $(mipc_wan_cli --nw_get_rat 2>/dev/null | tr -d '\r\n')"
+				echo "apn_ia_get: $(mipc_wan_cli --apn_ia_get 2>/dev/null | tr '\n\r' ' ')"
+				echo "data_call_get(1): $(mipc_wan_cli --data_call_get 1 2>/dev/null | tr '\n\r' ' ')"
+			]]) or ""
+
+			local cell_sec = table.concat({
+				"======================================================================",
+				" AirOS Pro Encrypted Customer Diagnostic Report",
+				" Exported At : " .. ts_human,
+				" Device Hint : IMEI=" .. mask_mid(m.imei, 8, 3) .. " | ICCID=" .. mask_mid(m.iccid, 6, 4) .. " | IMSI=" .. mask_mid(m.imsi, 5, 4),
+				" Carrier/RAT : " .. tostring(m.operator or "") .. " | " .. tostring(m.badge or "") .. " | Roaming=" .. tostring(m.roaming) .. " | DataRoamingSwitch=" .. tostring(m.dataRoaming),
+				"======================================================================",
+				"",
+				"=== [3] CELLULAR MODEM / SIM / APN / 3GPP REJECT CAUSE ===",
+				mipc_dump,
+				"AT+QUIMSLOT? : " .. at_qslot:gsub("[\r\n]+", " "),
+				"AT+CPIN?     : " .. at_cpin:gsub("[\r\n]+", " "),
+				"AT+EDSBP?    : " .. at_edsbp:gsub("[\r\n]+", " "),
+				"AT+COPS?     : " .. at_cops:gsub("[\r\n]+", " "),
+				"AT+CREG?     : " .. at_creg:gsub("[\r\n]+", " "),
+				"AT+CEREG?    : " .. at_cereg:gsub("[\r\n]+", " "),
+				"AT+C5GREG?   : " .. at_c5greg:gsub("[\r\n]+", " "),
+				"AT+CESQ      : " .. at_cesq:gsub("[\r\n]+", " "),
+				"AT+EMMCHLCK? : " .. at_emmch:gsub("[\r\n]+", " "),
+				"AT+CEER      : " .. at_ceer:gsub("[\r\n]+", " | "),
+				"AT+CGDCONT?  :\n" .. at_cgd,
+				"AT+CGCONTRDP :\n" .. at_cgcontrdp,
+				"",
+				sys_dump,
+			}, "\n")
+
+			local rep_p = td .. "/report.txt"
+			local out_p = td .. "/bundle.air6diag"
+			write_file_atomic(rep_p, cell_sec)
+
+			local enc_cmd = string.format([[
+				set -e
+				cd %s
+				openssl ecparam -name prime256v1 -genkey -noout -out eph.key >/dev/null 2>&1
+				openssl pkey -in eph.key -pubout -outform DER -out epk.der >/dev/null 2>&1
+				openssl pkeyutl -derive -inkey eph.key -peerkey %s -out shared.bin >/dev/null 2>&1
+				( printf 'AIROS_DIAG_ECDH_V1:'; cat shared.bin ) | openssl dgst -sha256 | awk '{print $NF}' > aes.key
+				chmod 600 aes.key
+				gzip -9 -c report.txt > report.gz
+				openssl enc -aes-256-cbc -pbkdf2 -iter 50000 -md sha256 -salt -pass file:aes.key -in report.gz -out cipher.bin >/dev/null 2>&1
+				EPK_B64=$(openssl base64 -A < epk.der)
+				SHA_HEX=$(openssl dgst -sha256 < cipher.bin | awk '{print $NF}')
+				{
+					echo "AIROS-DIAG-V1"
+					echo "EPK:$EPK_B64"
+					echo "SHA256:$SHA_HEX"
+					echo "---BEGIN AIROS ENCRYPTED DIAGNOSTICS---"
+					openssl base64 < cipher.bin
+					echo "---END AIROS ENCRYPTED DIAGNOSTICS---"
+				} > %s
+			]], sh_quote(td), sh_quote(pub_pem), sh_quote(out_p))
+
+			os.execute(enc_cmd)
+			local bundle = read_file_str(out_p)
+			if not bundle or not bundle:find("AIROS-DIAG-V1", 1, true) then
+				error("加密打包失败")
+			end
+
+			local lsum = exec_trim([[
+				if swconfig list 2>/dev/null | grep -q switch0; then
+					p1=$(swconfig dev switch0 port 1 get link 2>/dev/null | sed -n 's/.*link:\([^ ]*\).*/\1/p')
+					p2=$(swconfig dev switch0 port 2 get link 2>/dev/null | sed -n 's/.*link:\([^ ]*\).*/\1/p')
+					p5v=$(switch reg r 2514 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')
+					printf "MT7531 就绪 (LAN1:%s / LAN2:%s / P5_PVID:0x%s)" "${p1:-down}" "${p2:-down}" "${p5v:-?}"
+				elif grep -Eq '0x[1-9a-fA-F]' /proc/mtketh/sgmii_phy_id 2>/dev/null; then
+					printf "双独立 PHY 模式就绪"
+				else
+					printf "异常：未探测到有线交换机/PHY (0x0)"
+				fi
+			]])
+			return bundle, lsum
+		end)
+
+		os.execute("rm -rf " .. sh_quote(td) .. " >/dev/null 2>&1 || true")
+
+		if not ok_enc or type(diag_text) ~= "string" or diag_text == "" then
+			send_json(500, { ok = false, error = "生成加密诊断包失败：" .. tostring(diag_text) })
+			os.exit(0)
+		end
+
+		local wan_rt = get_realtime_wan_and_speed()
+		local hist_raw = read_file_str("/data/air6_boot_history.log") or ""
+		local snap_cnt = 0
+		for _ in hist_raw:gmatch("BOOT SNAPSHOT") do snap_cnt = snap_cnt + 1 end
+
+		send_json(200, {
+			ok = true,
+			filename = fname,
+			size = #diag_text,
+			content = diag_text,
+			exportedAt = ts_human,
+			summary = {
+				lan = lan_sum or "--",
+				sim = string.format("%s · %s (漫游开关:%s)", tostring(m.simStatus or "--"), tostring(m.regStateText or "--"), m.dataRoaming and "开" or "关"),
+				wan = (wan_rt.ipv4 and wan_rt.ipv4 ~= "") and ("已拨号在线 · " .. wan_rt.ipv4) or "当前未获取蜂窝 IPv4",
+				ceer = at_ceer:gsub("^%+CEER:%s*", ""):gsub("[\r\n]+", " "),
+				bootSnapshots = snap_cnt,
+			},
+			message = "加密诊断包已生成并开始下载，请将该 .air6diag 文件发送给技术支持",
+		})
 	else
 		send_json(400, { ok = false, error = "未知系统维护操作" })
 	end

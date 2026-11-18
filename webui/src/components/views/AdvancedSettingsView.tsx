@@ -5,7 +5,10 @@ import {
   AlertTriangle,
   CheckCircle2,
   CloudDownload,
+  Copy,
   Cpu,
+  Download,
+  FileText,
   FileUp,
   Fingerprint,
   Globe,
@@ -121,6 +124,19 @@ export function AdvancedSettingsView({
   const [engAuthInput, setEngAuthInput] = useState("");
   const [busySys, setBusySys] = useState(false);
   const [busySysSub, setBusySysSub] = useState<string | null>(null);
+  const [diagExport, setDiagExport] = useState<{
+    filename: string;
+    size: number;
+    content: string;
+    exportedAt: string;
+    summary: {
+      lan: string;
+      sim: string;
+      wan: string;
+      ceer: string;
+      bootSnapshots: number;
+    };
+  } | null>(null);
 
   const [otaStatus, setOtaStatus] = useState<Air6OtaStatus | null>(null);
   const [busyOta, setBusyOta] = useState<
@@ -365,6 +381,94 @@ export function AdvancedSettingsView({
     } catch (err) {
       showToast(err instanceof Error ? err.message : "操作失败", "err");
       return false;
+    } finally {
+      setBusySys(false);
+      setBusySysSub(null);
+    }
+  };
+
+  const triggerTextFileDownload = (filename: string, content: string) => {
+    const blob = new Blob([content], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
+  const copyTextCompat = async (text: string): Promise<boolean> => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fallback for non-HTTPS http://192.168.1.100 context
+      }
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "true");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleExportDiag = async () => {
+    setBusySys(true);
+    setBusySysSub("export_diag");
+    try {
+      const res = await postAir6Api<{
+        filename: string;
+        size: number;
+        content: string;
+        exportedAt: string;
+        summary: {
+          lan: string;
+          sim: string;
+          wan: string;
+          ceer: string;
+          bootSnapshots: number;
+        };
+        message?: string;
+      }>({
+        action: "system_action",
+        subAction: "export_diag",
+      });
+      if (res.content && res.filename) {
+        setDiagExport({
+          filename: res.filename,
+          size: res.size || res.content.length,
+          content: res.content,
+          exportedAt: res.exportedAt || "",
+          summary: res.summary || {
+            lan: "--",
+            sim: "--",
+            wan: "--",
+            ceer: "--",
+            bootSnapshots: 0,
+          },
+        });
+        triggerTextFileDownload(res.filename, res.content);
+        showToast(res.message || "加密诊断包已生成并开始下载");
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "生成诊断包失败",
+        "err"
+      );
     } finally {
       setBusySys(false);
       setBusySysSub(null);
@@ -2277,6 +2381,128 @@ export function AdvancedSettingsView({
                   </div>
                 )}
               </div>
+            </div>
+
+            {/* Bottom Full-Width Card: Encrypted Customer Diagnostic Bundle (.air6diag) */}
+            <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.04)] sm:p-6 md:col-span-2">
+              <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <FileText className="h-4 w-4 text-indigo-600" />
+                    <h3 className="text-[16.5px] font-extrabold text-slate-900">
+                      远程排障与加密诊断日志导出
+                    </h3>
+                    <span className="rounded-lg bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-extrabold text-indigo-700">
+                      ECDH P-256 + AES-256 脱敏加密
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[12.5px] leading-relaxed font-medium text-slate-500">
+                    遇到有线网口不通、SIM 卡（广电/物联网/漫游卡）拒接或断电异常时，可一键导出加密诊断包（含当前交换机/PHY 寄存器、3GPP 拒接码及最近多次开关机历史快照）并发送给技术支持分析；Wi-Fi 密码与隐私配置已自动脱敏。
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={busySys}
+                    onClick={handleExportDiag}
+                    className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 px-4 py-2.5 text-[13px] font-extrabold text-white shadow-xs transition hover:opacity-95 disabled:opacity-60"
+                  >
+                    <Download
+                      className={`h-4 w-4 ${
+                        busySysSub === "export_diag" ? "animate-bounce" : ""
+                      }`}
+                    />
+                    <span>
+                      {busySysSub === "export_diag"
+                        ? "正在采集并加密打包..."
+                        : "生成并下载诊断包 (.air6diag)"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {diagExport && (
+                <div className="mt-4 rounded-xl border border-indigo-100 bg-slate-50/85 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/75 pb-2.5">
+                    <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                      <span className="font-mono font-extrabold text-slate-900">
+                        {diagExport.filename}
+                      </span>
+                      <span className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[11px] font-bold text-slate-600">
+                        {formatBytes(diagExport.size)} · {diagExport.exportedAt}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerTextFileDownload(
+                            diagExport.filename,
+                            diagExport.content
+                          )
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[12px] font-bold text-slate-700 hover:bg-slate-50"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>重新下载文件</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await copyTextCompat(diagExport.content);
+                          showToast(
+                            ok
+                              ? "已复制加密诊断文本，可直接粘贴到微信发送给技术支持"
+                              : "浏览器限制复制，请直接发送已下载的 .air6diag 文件",
+                            ok ? "ok" : "err"
+                          );
+                        }}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[12px] font-extrabold text-indigo-700 hover:bg-indigo-100"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>复制诊断密文 (微信直发)</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-2.5 grid grid-cols-1 gap-2 text-[12px] sm:grid-cols-2">
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-1.5">
+                      <span className="shrink-0 font-semibold text-slate-500">
+                        有线交换机自检
+                      </span>
+                      <span className="truncate font-mono font-bold text-slate-800">
+                        {diagExport.summary.lan}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-1.5">
+                      <span className="shrink-0 font-semibold text-slate-500">
+                        SIM 与驻网状态
+                      </span>
+                      <span className="truncate font-bold text-slate-800">
+                        {diagExport.summary.sim}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-1.5">
+                      <span className="shrink-0 font-semibold text-slate-500">
+                        蜂窝数据承载
+                      </span>
+                      <span className="truncate font-mono font-bold text-slate-800">
+                        {diagExport.summary.wan}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-1.5">
+                      <span className="shrink-0 font-semibold text-slate-500">
+                        跨重启历史快照
+                      </span>
+                      <span className="font-mono font-bold text-indigo-700">
+                        已记录 {diagExport.summary.bootSnapshots} 次启动现场
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
