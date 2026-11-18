@@ -693,6 +693,37 @@ export function AdvancedSettingsView({
                       }
                     />
                   </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/80 px-4 py-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[14px] font-bold text-slate-900">
+                          数据漫游 (Data Roaming)
+                        </span>
+                        {modem.roaming && (
+                          <span
+                            className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-extrabold ${
+                              modem.dataRoaming
+                                ? "bg-emerald-500/15 text-emerald-700"
+                                : "bg-amber-500/15 text-amber-700"
+                            }`}
+                          >
+                            {modem.dataRoaming ? "当前漫游在线" : "漫游流量已阻断"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[12px] text-slate-500">
+                        广电跨网共享及港澳台/国际卡需开启；关闭后漫游时自动断开数据
+                      </div>
+                    </div>
+                    <Switch
+                      checked={modem.dataRoaming}
+                      variant="emerald"
+                      onCheckedChange={(v) =>
+                        execMobile({ subAction: "roaming", dataRoaming: v })
+                      }
+                    />
+                  </div>
                 </div>
 
                 <div className="mt-5">

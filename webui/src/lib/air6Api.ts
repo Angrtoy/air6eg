@@ -31,6 +31,7 @@ export interface Air6Modem {
   ratCur: string;
   registered: boolean;
   roaming: boolean;
+  dataRoaming: boolean;
   regStateText: string;
   imsOn: boolean;
   imsReg: boolean;
@@ -515,6 +516,7 @@ export const INITIAL_TELEMETRY: Air6Telemetry = {
     ratCur: "3/4/5G",
     registered: false,
     roaming: false,
+    dataRoaming: true,
     regStateText: "正在读取基带注册状态...",
     imsOn: true,
     imsReg: false,

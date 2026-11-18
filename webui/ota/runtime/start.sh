@@ -232,11 +232,17 @@ if [ -n "$sbp" ] && [ -n "$cur_sbp" ] && [ "$cur_sbp" != "$sbp" ]; then
     log "carrier profile EDSBP $cur_sbp -> $sbp"
 fi
 
-# 1c. Automatic WAN APN & auth sync (respects manual custom APN if locked to this exact IMSI)
+# 1c. Automatic WAN APN & auth sync (respects manual custom APN & user Data Roaming preference)
+user_roam=$(uci -q get network.wan.user_dataroaming || uci -q get network.wan.dataroaming || true)
+[ "$user_roam" = "0" ] || user_roam="1"
 manual_imsi=$(uci -q get network.wan.manual_apn_imsi || true)
 if [ -n "$manual_imsi" ] && [ "$manual_imsi" = "$imsi" ]; then
     apn=$(uci -q get network.wan.apn || true)
-    log "preserving user custom APN ($apn) for IMSI $imsi"
+    if [ "$(uci -q get network.wan.dataroaming || true)" != "$user_roam" ]; then
+        uci set network.wan.dataroaming="$user_roam"
+        uci commit network
+    fi
+    log "preserving user custom APN ($apn) & dataroaming=$user_roam for IMSI $imsi"
 else
     if [ -n "$manual_imsi" ] && [ "$manual_imsi" != "$imsi" ]; then
         uci -q delete network.wan.manual_apn_imsi
@@ -245,7 +251,7 @@ else
     cur_plmn=$(uci -q get network.wan.plmn || true)
     cur_auth=$(uci -q get network.wan.auth || true)
     cur_roam=$(uci -q get network.wan.dataroaming || true)
-    if [ "$sim_changed" = "1" ] || [ "$cur_apn" != "$apn" ] || [ "$cur_plmn" != "$plmn" ] || [ "$cur_auth" != "$auth" ] || [ "$cur_roam" != "1" ]; then
+    if [ "$sim_changed" = "1" ] || [ "$cur_apn" != "$apn" ] || [ "$cur_plmn" != "$plmn" ] || [ "$cur_auth" != "$auth" ] || [ "$cur_roam" != "$user_roam" ]; then
         uci set network.wan.proto='ql_datacall'
         uci set network.wan.device='ccmni'
         uci set network.wan.apn="$apn"
@@ -258,13 +264,13 @@ else
         uci set network.wan.iaiptype='3'
         uci set network.wan.roamingtype='3'
         uci set network.wan.iaroamingtype='3'
-        uci set network.wan.dataroaming='1'
+        uci set network.wan.dataroaming="$user_roam"
         uci set network.wan.mtu='1500'
         uci set network.wan.peerdns='1'
         uci set network.wan.auto_conf='1'
         uci commit network
         [ -n "$apn" ] && mipc_wan_cli --apn_ia_set "$apn" >/dev/null 2>&1 || true
-        log "WAN APN provisioned: carrier=$carrier plmn=$plmn apn='${apn}' auth=$auth"
+        log "WAN APN provisioned: carrier=$carrier plmn=$plmn apn='${apn}' auth=$auth dataroaming=$user_roam"
     fi
 fi
 
@@ -353,7 +359,14 @@ if ! grep -q '"imsUserDisabled"[[:space:]]*:[[:space:]]*true' /etc/wind/telephon
     mipc_wan_cli --ims_set_config 3 >/dev/null 2>&1 || true
 fi
 [ -x /www/cgi-bin/air6-api ] && /usr/bin/lua /www/cgi-bin/air6-api --sync-sms >/dev/null 2>&1 || true
-ifup wan >/dev/null 2>&1 || true
+ql_datacall --check_ia "${apn:-}" 3 3 "${user:-}" "${pass:-}" "${auth:-0}" "0xfffdffff" "$user_roam" >/dev/null 2>&1 || true
+if [ "$user_roam" = "0" ] && mipc_wan_cli --show_register_status 2>/dev/null | grep -q "ROAMING"; then
+    log "Data roaming is disabled by user while registered on ROAMING network; keeping WAN data down"
+    ql_datacall --data_call_deact 1 >/dev/null 2>&1 || true
+    ifdown wan >/dev/null 2>&1 || true
+else
+    ifup wan >/dev/null 2>&1 || true
+fi
 sleep 2
 if [ -f /data/NLCA_001_2cc ] && [ -d /mnt/vendor/nvdata/md/NVRAM/NVD_DATA ]; then
     cp -f /data/NLCA_001_2cc /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001

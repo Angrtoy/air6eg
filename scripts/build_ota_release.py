@@ -304,7 +304,9 @@ def main() -> None:
                 "fi\n"
                 "kill -HUP 1 || true\n"
                 "pkill -f '/sbin/getty.*ttyS0' || true\n"
-                "( sleep 1; umount -l /dev/usb-ffs/adb 2>/dev/null || true; /etc/init.d/usb.init restart || true; [ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true ) </dev/null >/dev/null 2>&1 &\n"
+                "( sleep 1; umount -l /dev/usb-ffs/adb 2>/dev/null || true; /etc/init.d/usb.init restart || true; [ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true; "
+                "if [ -f /proc/mtketh/sgmii_phy_id ] && ! grep -Eq '0x[1-9a-fA-F]' /proc/mtketh/sgmii_phy_id 2>/dev/null; then "
+                "echo 1 > /data/.cold_eth_reprobe; [ -f /data/slot_b_fail_count ] && echo 0 > /data/slot_b_fail_count; sync; sleep 2; /sbin/reboot; fi ) </dev/null >/dev/null 2>&1 &\n"
             ).encode("utf-8")
             add_bytes_to_tar(tf, post_sh, "post_install.sh", 0o755)
 

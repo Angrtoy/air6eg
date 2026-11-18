@@ -232,6 +232,15 @@ while :; do
     if online; then
         [ "$fails" -ge 2 ] && log "internet restored after $fails failed checks"
         fails=0
+    elif [ "$(uci -q get network.wan.dataroaming 2>/dev/null)" = "0" ] \
+         && mipc_wan_cli --show_register_status 2>/dev/null | grep -q "ROAMING"; then
+        # User explicitly disabled Data Roaming while SIM is roaming: keep PDN down and do not redial
+        if ip addr show 2>/dev/null | grep -qE 'inet .*ccmni'; then
+            log "Data roaming disabled while in ROAMING state -> disconnecting active cellular PDN"
+            ql_datacall --data_call_deact 1 >/dev/null 2>&1 || true
+            ifdown wan >/dev/null 2>&1 || true
+        fi
+        fails=0
     else
         fails=$((fails + 1))
         case "$fails" in

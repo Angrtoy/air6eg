@@ -753,6 +753,8 @@ local function collect_modem_cached(force)
 	local cgd = at_cmd("AT+CGDCONT?")
 	local u_wan = uci_mod.cursor()
 	local uci_apn = trim(u_wan:get("network", "wan", "apn") or "")
+	local uci_roam_pref = trim(u_wan:get("network", "wan", "user_dataroaming") or u_wan:get("network", "wan", "dataroaming") or "")
+	local data_roaming_on = (uci_roam_pref ~= "0")
 	local pdp_type, apn_val = nil, nil
 	for p_t, a_v in cgd:gmatch('%+CGDCONT:%s*%d+,"([^"]+)","([^"]*)"') do
 		local low = trim(a_v):lower()
@@ -827,8 +829,9 @@ local function collect_modem_cached(force)
 		ratCur = rat_cur,
 		registered = is_registered,
 		roaming = reg_status:find("ROAMING", 1, true) ~= nil,
+		dataRoaming = data_roaming_on,
 		regStateText = reg_status:find("HOME", 1, true) and "已注册（本地网络）"
-			or (reg_status:find("ROAMING", 1, true) and "已注册（漫游）")
+			or (reg_status:find("ROAMING", 1, true) and (data_roaming_on and "已注册（漫游）" or "已注册漫游网络（数据漫游已关闭）"))
 			or (sim_pin_locked and "等待输入 SIM PIN 解锁")
 			or (sim_puk_locked and "SIM PUK 已锁定")
 			or "未注册 / 搜索中",
@@ -4533,6 +4536,49 @@ elseif action == "set_mobile" then
 		else
 			send_json(500, { ok = false, error = "IMS 状态切换未生效" })
 		end
+	elseif sub == "roaming" then
+		local want_roam = (body.dataRoaming == true or tostring(body.dataRoaming) == "true" or tostring(body.dataRoaming) == "1")
+		local roam_str = want_roam and "1" or "0"
+		local iaapn, iaiptype, iaroam, uname, upass, uauth, bitmask = "", "3", "3", "", "", "0", "0xfffdffff"
+		if u:get("network", "wan") then
+			u:set("network", "wan", "dataroaming", roam_str)
+			u:set("network", "wan", "user_dataroaming", roam_str)
+			u:commit("network")
+			iaapn = trim(u:get("network", "wan", "iaapn") or u:get("network", "wan", "apn") or "")
+			iaiptype = trim(u:get("network", "wan", "iaiptype") or u:get("network", "wan", "iptype") or "3")
+			iaroam = trim(u:get("network", "wan", "iaroamingtype") or u:get("network", "wan", "roamingtype") or "3")
+			uname = tostring(u:get("network", "wan", "username") or "")
+			upass = tostring(u:get("network", "wan", "password") or "")
+			uauth = trim(u:get("network", "wan", "auth") or "0")
+			local bm = trim(u:get("network", "wan", "iabearer_bitmask") or u:get("network", "wan", "bearer_bitmask") or "")
+			if bm ~= "" then bitmask = bm end
+		end
+		sys.exec(string.format(
+			"ql_datacall --check_ia %s %d %d %s %s %d %s %s >/dev/null 2>&1",
+			sh_quote(iaapn),
+			tonumber(iaiptype) or 3,
+			tonumber(iaroam) or 3,
+			sh_quote(uname),
+			sh_quote(upass),
+			tonumber(uauth) or 0,
+			sh_quote(bitmask),
+			roam_str
+		))
+		local reg_now = exec_trim("mipc_wan_cli --show_register_status")
+		if (not want_roam) and reg_now:find("ROAMING", 1, true) then
+			os.execute("(ql_datacall --data_call_deact 1 >/dev/null 2>&1; ifdown wan >/dev/null 2>&1) &")
+		elseif want_roam then
+			os.execute("ifup wan >/dev/null 2>&1 &")
+		end
+		sleep_ms(500)
+		collect_modem_cached(true)
+		send_json(200, {
+			ok = true,
+			dataRoaming = want_roam,
+			message = want_roam
+				and "数据漫游已开启：允许在跨网共建共享（如中国广电）及漫游网络下使用移动数据"
+				or "数据漫游已关闭：处于漫游状态时将自动断开蜂窝数据流量",
+		})
 	elseif sub == "apn" then
 		local raw_apn = trim(tostring(body.apn or ""))
 		local pdp = tostring(body.pdpType or "IPV4V6"):gsub("[^%w]", "")
@@ -5479,7 +5525,15 @@ elseif action == "system_action" then
 			u:commit("mtwifipower")
 		end
 
-		-- 3. Reset LAN gateway (192.168.1.100 / 192.168.3.1), DHCP pool, static leases & DNS
+		-- 3. Reset LAN gateway (192.168.1.100 / 192.168.3.1), bridge ports, DHCP pool, static leases & DNS
+		u:foreach("network", "device", function(s)
+			if s.name == "br-lan" then
+				u:set("network", s[".name"], "ports", { "eth0", "eth1", "rndis0" })
+			end
+		end)
+		u:foreach("network", "switch", function(s)
+			u:set("network", s[".name"], "reset", "0")
+		end)
 		u:set("network", "lan", "ipaddr", "192.168.1.100")
 		u:set("network", "lan", "netmask", "255.255.255.0")
 		u:delete("network", "lan", "dns")
@@ -5488,6 +5542,7 @@ elseif action == "system_action" then
 			u:set("network", "lan_compat", "netmask", "255.255.255.0")
 		end
 		u:delete("network", "wan", "manual_apn_imsi")
+		u:delete("network", "wan", "user_dataroaming")
 		u:set("network", "wan", "proto", "ql_datacall")
 		u:set("network", "wan", "device", "ccmni")
 		u:set("network", "wan", "apn", "")
@@ -5504,6 +5559,7 @@ elseif action == "system_action" then
 		u:set("network", "wan", "mtu", "1500")
 		u:set("network", "wan", "auto_conf", "1")
 		u:commit("network")
+		os.remove("/data/.cold_eth_reprobe")
 
 		u:set("dhcp", "lan", "ignore", "0")
 		u:set("dhcp", "lan", "start", "100")
