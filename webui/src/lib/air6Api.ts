@@ -285,6 +285,111 @@ export interface Air6SpeedPoint {
   ul: number;
 }
 
+export interface Air6TrafficBucket {
+  label: string;
+  fullLabel: string;
+  rxBytes: number;
+  txBytes: number;
+  totalBytes: number;
+  peakDlMbps: number;
+  peakUlMbps: number;
+}
+
+export interface Air6TrafficClientItem {
+  name: string;
+  ip: string;
+  mac: string;
+  isWireless: boolean;
+  iface: string;
+  conns: number;
+  rxBytes: number;
+  txBytes: number;
+  totalBytes: number;
+}
+
+export interface Air6TrafficPlan {
+  quotaGb: number;
+  billingDay: number;
+  warnPct: number;
+  calibrated: boolean;
+  cycleStart: string;
+  cycleEnd: string;
+  daysLeft: number;
+  usedBytes: number;
+  quotaBytes: number;
+  remainBytes: number;
+  usedPct: number;
+  dailyAvailBytes: number;
+  overLimit: boolean;
+  nearLimit: boolean;
+}
+
+export interface Air6TrafficStats {
+  dlMbps: number;
+  ulMbps: number;
+  peakDlMbps: number;
+  peakUlMbps: number;
+  peakAt: string;
+  avgDlMbps: number;
+  avgUlMbps: number;
+
+  sessionRxBytes: number;
+  sessionTxBytes: number;
+  sessionTotalBytes: number;
+  sessionDurationSec: number;
+
+  todayRxBytes: number;
+  todayTxBytes: number;
+  todayTotalBytes: number;
+  todayPeakDlMbps: number;
+  yesterdayTotalBytes: number;
+
+  monthRxBytes: number;
+  monthTxBytes: number;
+  monthTotalBytes: number;
+
+  totalRxBytes: number;
+  totalTxBytes: number;
+  grandTotalBytes: number;
+  sinceDate: string;
+
+  interfaces: {
+    wan: {
+      iface: string;
+      rxBytes: number;
+      txBytes: number;
+      rxPkts: number;
+      txPkts: number;
+    };
+    wifi: {
+      rxBytes: number;
+      txBytes: number;
+      rxPkts: number;
+      txPkts: number;
+    };
+    lan: {
+      rxBytes: number;
+      txBytes: number;
+      rxPkts: number;
+      txPkts: number;
+    };
+  };
+
+  connections: {
+    total: number;
+    max: number;
+    tcp: number;
+    udp: number;
+    other: number;
+  };
+  topClients: Air6TrafficClientItem[];
+  plan: Air6TrafficPlan;
+
+  realtimeSeries: Air6SpeedPoint[];
+  hourlySeries: Air6TrafficBucket[];
+  dailySeries: Air6TrafficBucket[];
+}
+
 export interface Air6TelephonySummary {
   activeCallCount: number;
   hasIncoming: boolean;
@@ -348,6 +453,7 @@ export interface Air6Telemetry {
   system: Air6System;
   telephonySummary: Air6TelephonySummary;
   throughputHistory: Air6SpeedPoint[];
+  traffic: Air6TrafficStats;
 }
 
 export interface Air6SmsMessage {
@@ -788,7 +894,7 @@ export const INITIAL_TELEMETRY: Air6Telemetry = {
     portForwards: [],
   },
   system: {
-    distro: "SoftBank AirOS Pro 2.4",
+    distro: "SoftBank AirOS Pro 2.5",
     kernel: "Linux 5.15",
     soc: "MediaTek T830 (MT6990 四核 A55)",
     activeSlot: "Slot B",
@@ -818,7 +924,143 @@ export const INITIAL_TELEMETRY: Air6Telemetry = {
     primaryStateLabel: "空闲待机",
   },
   throughputHistory: [],
+  traffic: {
+    dlMbps: 0,
+    ulMbps: 0,
+    peakDlMbps: 0,
+    peakUlMbps: 0,
+    peakAt: "",
+    avgDlMbps: 0,
+    avgUlMbps: 0,
+    sessionRxBytes: 0,
+    sessionTxBytes: 0,
+    sessionTotalBytes: 0,
+    sessionDurationSec: 0,
+    todayRxBytes: 0,
+    todayTxBytes: 0,
+    todayTotalBytes: 0,
+    todayPeakDlMbps: 0,
+    yesterdayTotalBytes: 0,
+    monthRxBytes: 0,
+    monthTxBytes: 0,
+    monthTotalBytes: 0,
+    totalRxBytes: 0,
+    totalTxBytes: 0,
+    grandTotalBytes: 0,
+    sinceDate: "--",
+    interfaces: {
+      wan: { iface: "ccmni2", rxBytes: 0, txBytes: 0, rxPkts: 0, txPkts: 0 },
+      wifi: { rxBytes: 0, txBytes: 0, rxPkts: 0, txPkts: 0 },
+      lan: { rxBytes: 0, txBytes: 0, rxPkts: 0, txPkts: 0 },
+    },
+    connections: {
+      total: 0,
+      max: 65536,
+      tcp: 0,
+      udp: 0,
+      other: 0,
+    },
+    topClients: [],
+    plan: {
+      quotaGb: 0,
+      billingDay: 1,
+      warnPct: 80,
+      calibrated: false,
+      cycleStart: "--",
+      cycleEnd: "--",
+      daysLeft: 30,
+      usedBytes: 0,
+      quotaBytes: 0,
+      remainBytes: 0,
+      usedPct: 0,
+      dailyAvailBytes: 0,
+      overLimit: false,
+      nearLimit: false,
+    },
+    realtimeSeries: [],
+    hourlySeries: [],
+    dailySeries: [],
+  },
 };
+
+export function normalizeTrafficStats(
+  rawTraffic: unknown,
+  modem: Air6Modem,
+  fallbackHistory: Air6SpeedPoint[]
+): Air6TrafficStats {
+  const base = INITIAL_TELEMETRY.traffic;
+  const t = (
+    rawTraffic && typeof rawTraffic === "object" ? rawTraffic : {}
+  ) as Record<string, unknown>;
+  const hasNative = rawTraffic && typeof rawTraffic === "object" && "sessionTotalBytes" in t;
+
+  const fallbackRx = Math.round((modem.rxGb || 0) * 1073741824);
+  const fallbackTx = Math.round((modem.txGb || 0) * 1073741824);
+  const fallbackTot = fallbackRx + fallbackTx;
+
+  const rawIf = (
+    t.interfaces && typeof t.interfaces === "object" ? t.interfaces : {}
+  ) as Record<string, Record<string, unknown>>;
+  const rawConn = (
+    t.connections && typeof t.connections === "object" ? t.connections : {}
+  ) as Record<string, unknown>;
+  const rawPlan = (
+    t.plan && typeof t.plan === "object" ? t.plan : {}
+  ) as Record<string, unknown>;
+
+  const rtSeries = asArray<Air6SpeedPoint>(t.realtimeSeries);
+
+  return {
+    ...base,
+    ...(hasNative ? (t as Partial<Air6TrafficStats>) : {}),
+    dlMbps: hasNative ? Number(t.dlMbps) || 0 : modem.dlMbps,
+    ulMbps: hasNative ? Number(t.ulMbps) || 0 : modem.ulMbps,
+    peakDlMbps: hasNative ? Number(t.peakDlMbps) || 0 : modem.peakDlMbps,
+    peakUlMbps: hasNative ? Number(t.peakUlMbps) || 0 : modem.peakUlMbps,
+    sessionRxBytes: hasNative ? Number(t.sessionRxBytes) || 0 : fallbackRx,
+    sessionTxBytes: hasNative ? Number(t.sessionTxBytes) || 0 : fallbackTx,
+    sessionTotalBytes: hasNative ? Number(t.sessionTotalBytes) || 0 : fallbackTot,
+    todayRxBytes: hasNative ? Number(t.todayRxBytes) || 0 : fallbackRx,
+    todayTxBytes: hasNative ? Number(t.todayTxBytes) || 0 : fallbackTx,
+    todayTotalBytes: hasNative ? Number(t.todayTotalBytes) || 0 : fallbackTot,
+    monthRxBytes: hasNative ? Number(t.monthRxBytes) || 0 : fallbackRx,
+    monthTxBytes: hasNative ? Number(t.monthTxBytes) || 0 : fallbackTx,
+    monthTotalBytes: hasNative ? Number(t.monthTotalBytes) || 0 : fallbackTot,
+    totalRxBytes: hasNative ? Number(t.totalRxBytes) || 0 : fallbackRx,
+    totalTxBytes: hasNative ? Number(t.totalTxBytes) || 0 : fallbackTx,
+    grandTotalBytes: hasNative ? Number(t.grandTotalBytes) || 0 : fallbackTot,
+    interfaces: {
+      wan: {
+        ...base.interfaces.wan,
+        iface: modem.wanIface || "ccmni2",
+        rxBytes: fallbackRx,
+        txBytes: fallbackTx,
+        ...(rawIf.wan || {}),
+      },
+      wifi: {
+        ...base.interfaces.wifi,
+        ...(rawIf.wifi || {}),
+      },
+      lan: {
+        ...base.interfaces.lan,
+        ...(rawIf.lan || {}),
+      },
+    },
+    connections: {
+      ...base.connections,
+      ...(rawConn || {}),
+    },
+    topClients: asArray<Air6TrafficClientItem>(t.topClients),
+    plan: {
+      ...base.plan,
+      usedBytes: hasNative ? Number(rawPlan.usedBytes) || 0 : fallbackTot,
+      ...(rawPlan || {}),
+    },
+    realtimeSeries: rtSeries.length > 0 ? rtSeries : fallbackHistory,
+    hourlySeries: asArray<Air6TrafficBucket>(t.hourlySeries),
+    dailySeries: asArray<Air6TrafficBucket>(t.dailySeries),
+  };
+}
 
 export async function fetchAir6Telemetry(forceModem = false): Promise<Air6Telemetry> {
   const base = getApiEndpoint();
@@ -923,6 +1165,11 @@ export async function fetchAir6Telemetry(forceModem = false): Promise<Air6Teleme
       ...(raw.telephonySummary || {}),
     },
     throughputHistory: asArray<Air6SpeedPoint>(raw.throughputHistory),
+    traffic: normalizeTrafficStats(
+      raw.traffic,
+      modem,
+      asArray<Air6SpeedPoint>(raw.throughputHistory)
+    ),
   };
 }
 

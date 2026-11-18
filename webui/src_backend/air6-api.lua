@@ -874,11 +874,305 @@ local function collect_modem_cached(force)
 end
 
 -- ============================================================================
--- Real-Time Linux Network Speed, CPU, Memory, Thermal, Wi-Fi, Clients, Mihomo
+-- Real-Time Linux Network Speed, Persistent Multi-Horizon Traffic Ledger,
+-- Monthly Plan / Billing Cycle / Calibration, Conntrack & Per-Client Analytics
 -- ============================================================================
-local NET_STATE_PATH = "/tmp/air6_net_prev.json"
+local NET_STATE_PATH = os.getenv("AIR6_TEST_NET_PATH") or "/tmp/air6_net_prev.json"
+local TRAFFIC_LIVE_PATH = os.getenv("AIR6_TEST_LIVE_PATH") or "/tmp/air6_traffic_live.json"
+local TRAFFIC_STATS_PATH = os.getenv("AIR6_TEST_TRAFFIC_PATH") or "/data/air6_traffic_stats.json"
 
-local function get_realtime_wan_and_speed()
+local function is_leap_year(y)
+	return (y % 4 == 0 and y % 100 ~= 0) or (y % 400 == 0)
+end
+
+local function days_in_month(y, m)
+	local tbl = { 31, is_leap_year(y) and 29 or 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
+	return tbl[m] or 30
+end
+
+local function compute_cycle_info(now_ts, billing_day)
+	local bday = math.max(1, math.min(31, math.floor((tonumber(billing_day) or 1) + 0.5)))
+	local safe_ts = (now_ts >= 1700000000) and now_ts or 1767225600
+	local d = os.date("*t", safe_ts)
+	local cur_eff = math.min(bday, days_in_month(d.year, d.month))
+	local cy, cm, cd, ny, nm, nd
+	if d.day >= cur_eff then
+		cy, cm, cd = d.year, d.month, cur_eff
+		if d.month == 12 then
+			ny, nm = d.year + 1, 1
+		else
+			ny, nm = d.year, d.month + 1
+		end
+		nd = math.min(bday, days_in_month(ny, nm))
+	else
+		if d.month == 1 then
+			cy, cm = d.year - 1, 12
+		else
+			cy, cm = d.year, d.month - 1
+		end
+		cd = math.min(bday, days_in_month(cy, cm))
+		ny, nm, nd = d.year, d.month, cur_eff
+	end
+	local cycle_key = string.format("%04d-%02d-%02d", cy, cm, cd)
+	local next_start_ts = os.time({ year = ny, month = nm, day = nd, hour = 0, min = 0, sec = 0 }) or (safe_ts + 86400)
+	local today_start_ts = os.time({ year = d.year, month = d.month, day = d.day, hour = 0, min = 0, sec = 0 }) or safe_ts
+	local end_ts = next_start_ts - 86400
+	local days_left = math.max(1, math.floor(((next_start_ts - today_start_ts) / 86400) + 0.5))
+	return {
+		cycleKey = cycle_key,
+		cycleStart = cycle_key,
+		cycleEnd = os.date("%Y-%m-%d", end_ts),
+		daysLeft = days_left,
+		billingDay = bday,
+	}
+end
+
+local function prune_traffic_buckets(st, now_ts)
+	if not st or now_ts < 1700000000 then return end
+	local min_hour_key = os.date("%Y-%m-%d %H", now_ts - (48 * 3600))
+	local min_day_key = os.date("%Y-%m-%d", now_ts - (65 * 86400))
+	if type(st.hourly) == "table" then
+		for k in pairs(st.hourly) do
+			if type(k) ~= "string" or k < min_hour_key then
+				st.hourly[k] = nil
+			end
+		end
+	end
+	if type(st.daily) == "table" then
+		for k in pairs(st.daily) do
+			if type(k) ~= "string" or k < min_day_key then
+				st.daily[k] = nil
+			end
+		end
+	end
+end
+
+local function recompute_cycle_from_daily(st, cycle_start, today_key)
+	local rx_sum, tx_sum = 0, 0
+	if type(st.daily) == "table" then
+		for k, v in pairs(st.daily) do
+			if type(k) == "string" and type(v) == "table" and k >= cycle_start and k <= today_key then
+				rx_sum = rx_sum + math.max(0, tonumber(v.rx) or 0)
+				tx_sum = tx_sum + math.max(0, tonumber(v.tx) or 0)
+			end
+		end
+	end
+	return rx_sum, tx_sum
+end
+
+local function read_proc_net_counters()
+	local wan_rx, wan_tx, wan_rxp, wan_txp = 0, 0, 0, 0
+	local wifi_dl, wifi_ul, wifi_dlp, wifi_ulp = 0, 0, 0, 0
+	local lan_dl, lan_ul, lan_dlp, lan_ulp = 0, 0, 0, 0
+	local pnd = read_file_str("/proc/net/dev") or ""
+	for line in pnd:gmatch("[^\n]+") do
+		local ifn, rxb, rxp, txb, txp = line:match(
+			"^%s*([%w_%-]+):%s*(%d+)%s+(%d+)%s+%d+%s+%d+%s+%d+%s+%d+%s+%d+%s+%d+%s+(%d+)%s+(%d+)"
+		)
+		if ifn then
+			local rb = tonumber(rxb) or 0
+			local rp = tonumber(rxp) or 0
+			local tb = tonumber(txb) or 0
+			local tp = tonumber(txp) or 0
+			if ifn:match("^ccmni%d+$") then
+				wan_rx = wan_rx + rb
+				wan_tx = wan_tx + tb
+				wan_rxp = wan_rxp + rp
+				wan_txp = wan_txp + tp
+			elseif ifn == "ra0" or ifn == "rai0" or ifn == "rax0" then
+				-- AP TX = downlink to wireless clients; AP RX = uplink from wireless clients
+				wifi_dl = wifi_dl + tb
+				wifi_ul = wifi_ul + rb
+				wifi_dlp = wifi_dlp + tp
+				wifi_ulp = wifi_ulp + rp
+			elseif ifn == "eth0" or ifn == "eth1" or ifn == "rndis0" then
+				-- GMAC TX = downlink to wired LAN clients; GMAC RX = uplink from wired LAN clients
+				lan_dl = lan_dl + tb
+				lan_ul = lan_ul + rb
+				lan_dlp = lan_dlp + tp
+				lan_ulp = lan_ulp + rp
+			end
+		end
+	end
+	return {
+		wanRx = wan_rx,
+		wanTx = wan_tx,
+		wanRxPkts = wan_rxp,
+		wanTxPkts = wan_txp,
+		wifiDl = wifi_dl,
+		wifiUl = wifi_ul,
+		wifiDlPkts = wifi_dlp,
+		wifiUlPkts = wifi_ulp,
+		lanDl = lan_dl,
+		lanUl = lan_ul,
+		lanDlPkts = lan_dlp,
+		lanUlPkts = lan_ulp,
+	}
+end
+
+local function load_or_update_traffic_ledger(nc, mono, dl_mbps, ul_mbps, flush_mode)
+	local boot_id = trim(read_file_str("/proc/sys/kernel/random/boot_id") or "")
+	if boot_id == "" then boot_id = "boot_default" end
+	local now_ts = os.time()
+	local clock_ok = (now_ts >= 1700000000)
+
+	local raw_live = read_file_str(TRAFFIC_LIVE_PATH)
+	local st = raw_live and jsonc.parse(raw_live) or nil
+	if type(st) ~= "table" then
+		local raw_disk = read_file_str(TRAFFIC_STATS_PATH)
+		st = raw_disk and jsonc.parse(raw_disk) or nil
+	end
+
+	local wan_rx = nc.wanRx
+	local wan_tx = nc.wanTx
+	local is_new = (type(st) ~= "table")
+
+	if is_new then
+		local init_day = clock_ok and os.date("%Y-%m-%d", now_ts) or "2026-01-01"
+		local cyc = compute_cycle_info(now_ts, 1)
+		st = {
+			version = 1,
+			lastBootId = boot_id,
+			lastRawRx = wan_rx,
+			lastRawTx = wan_tx,
+			sessionBaseRx = 0,
+			sessionBaseTx = 0,
+			sessionStartMono = 0,
+			sinceDate = init_day,
+			totalRx = wan_rx,
+			totalTx = wan_tx,
+			cycleKey = clock_ok and cyc.cycleKey or "",
+			cycleRx = clock_ok and wan_rx or 0,
+			cycleTx = clock_ok and wan_tx or 0,
+			cycleAdjustBytes = 0,
+			pendingRx = clock_ok and 0 or wan_rx,
+			pendingTx = clock_ok and 0 or wan_tx,
+			plan = { quotaGb = 0, billingDay = 1, warnPct = 80 },
+			daily = {},
+			hourly = {},
+			dirtyDisk = true,
+			lastDiskFlushMono = 0,
+		}
+		if clock_ok then
+			local init_hour = os.date("%Y-%m-%d %H", now_ts)
+			st.daily[init_day] = { rx = wan_rx, tx = wan_tx, peakDl = dl_mbps, peakUl = ul_mbps }
+			st.hourly[init_hour] = { rx = wan_rx, tx = wan_tx, peakDl = dl_mbps, peakUl = ul_mbps }
+		end
+	else
+		st.plan = type(st.plan) == "table" and st.plan or {}
+		st.plan.quotaGb = math.max(0, tonumber(st.plan.quotaGb) or 0)
+		st.plan.billingDay = math.max(1, math.min(31, math.floor((tonumber(st.plan.billingDay) or 1) + 0.5)))
+		st.plan.warnPct = math.max(50, math.min(100, math.floor((tonumber(st.plan.warnPct) or 80) + 0.5)))
+		st.daily = type(st.daily) == "table" and st.daily or {}
+		st.hourly = type(st.hourly) == "table" and st.hourly or {}
+		st.totalRx = math.max(0, tonumber(st.totalRx) or 0)
+		st.totalTx = math.max(0, tonumber(st.totalTx) or 0)
+		st.cycleRx = math.max(0, tonumber(st.cycleRx) or 0)
+		st.cycleTx = math.max(0, tonumber(st.cycleTx) or 0)
+		st.cycleAdjustBytes = tonumber(st.cycleAdjustBytes) or 0
+		st.pendingRx = math.max(0, tonumber(st.pendingRx) or 0)
+		st.pendingTx = math.max(0, tonumber(st.pendingTx) or 0)
+		st.sessionBaseRx = math.max(0, tonumber(st.sessionBaseRx) or 0)
+		st.sessionBaseTx = math.max(0, tonumber(st.sessionBaseTx) or 0)
+		st.sessionStartMono = math.max(0, tonumber(st.sessionStartMono) or 0)
+
+		local prev_raw_rx = tonumber(st.lastRawRx) or 0
+		local prev_raw_tx = tonumber(st.lastRawTx) or 0
+		if st.lastBootId ~= boot_id or wan_rx < prev_raw_rx or wan_tx < prev_raw_tx then
+			st.lastBootId = boot_id
+			prev_raw_rx = 0
+			prev_raw_tx = 0
+			st.sessionBaseRx = 0
+			st.sessionBaseTx = 0
+			st.sessionStartMono = 0
+			st.lastDiskFlushMono = 0
+			st.dirtyDisk = true
+		end
+
+		local drx = math.max(0, wan_rx - prev_raw_rx)
+		local dtx = math.max(0, wan_tx - prev_raw_tx)
+		st.lastRawRx = wan_rx
+		st.lastRawTx = wan_tx
+		if drx > 0 or dtx > 0 then
+			st.totalRx = st.totalRx + drx
+			st.totalTx = st.totalTx + dtx
+			st.dirtyDisk = true
+		end
+
+		if clock_ok then
+			local add_rx = drx + st.pendingRx
+			local add_tx = dtx + st.pendingTx
+			if st.pendingRx > 0 or st.pendingTx > 0 then
+				st.pendingRx = 0
+				st.pendingTx = 0
+				st.dirtyDisk = true
+			end
+			local today_key = os.date("%Y-%m-%d", now_ts)
+			local hour_key = os.date("%Y-%m-%d %H", now_ts)
+			local cyc = compute_cycle_info(now_ts, st.plan.billingDay)
+
+			if not st.sinceDate or st.sinceDate == "" or st.sinceDate == "2026-01-01" then
+				st.sinceDate = today_key
+			end
+			if not st.cycleKey or st.cycleKey == "" then
+				st.cycleKey = cyc.cycleKey
+			elseif st.cycleKey ~= cyc.cycleKey then
+				st.cycleKey = cyc.cycleKey
+				st.cycleRx = 0
+				st.cycleTx = 0
+				st.cycleAdjustBytes = 0
+				st.dirtyDisk = true
+			end
+
+			st.cycleRx = st.cycleRx + add_rx
+			st.cycleTx = st.cycleTx + add_tx
+
+			local db = st.daily[today_key]
+			if type(db) ~= "table" then
+				db = { rx = 0, tx = 0, peakDl = 0, peakUl = 0 }
+				st.daily[today_key] = db
+				st.dirtyDisk = true
+			end
+			db.rx = math.max(0, tonumber(db.rx) or 0) + add_rx
+			db.tx = math.max(0, tonumber(db.tx) or 0) + add_tx
+			if dl_mbps > (tonumber(db.peakDl) or 0) then db.peakDl = dl_mbps end
+			if ul_mbps > (tonumber(db.peakUl) or 0) then db.peakUl = ul_mbps end
+
+			local hb = st.hourly[hour_key]
+			if type(hb) ~= "table" then
+				hb = { rx = 0, tx = 0, peakDl = 0, peakUl = 0 }
+				st.hourly[hour_key] = hb
+			end
+			hb.rx = math.max(0, tonumber(hb.rx) or 0) + add_rx
+			hb.tx = math.max(0, tonumber(hb.tx) or 0) + add_tx
+			if dl_mbps > (tonumber(hb.peakDl) or 0) then hb.peakDl = dl_mbps end
+			if ul_mbps > (tonumber(hb.peakUl) or 0) then hb.peakUl = ul_mbps end
+		else
+			st.pendingRx = st.pendingRx + drx
+			st.pendingTx = st.pendingTx + dtx
+		end
+	end
+
+	local last_flush = tonumber(st.lastDiskFlushMono) or 0
+	local need_disk = is_new
+		or (flush_mode == "immediate")
+		or (st.dirtyDisk and ((mono - last_flush) >= 60 or (flush_mode == "periodic" and (mono - last_flush) >= 45)))
+
+	if need_disk then
+		prune_traffic_buckets(st, now_ts)
+		st.dirtyDisk = false
+		st.lastDiskFlushMono = mono
+		local serialized = jsonc.stringify(st)
+		write_file_atomic(TRAFFIC_LIVE_PATH, serialized)
+		write_file_atomic(TRAFFIC_STATS_PATH, serialized)
+	elseif st.dirtyDisk or not raw_live then
+		write_file_atomic(TRAFFIC_LIVE_PATH, jsonc.stringify(st))
+	end
+
+	return st
+end
+
+local function get_realtime_wan_and_speed(flush_mode)
 	-- Detect active ccmni interface with IPv4/IPv6
 	local active_if = "ccmni2"
 	local ipv4, ipv6, mtu = "", "", 1500
@@ -903,16 +1197,9 @@ local function get_realtime_wan_and_speed()
 		end
 	end
 
-	-- Read /proc/net/dev byte counters across all ccmni*
-	local rx_bytes, tx_bytes = 0, 0
-	local pnd = read_file_str("/proc/net/dev") or ""
-	for line in pnd:gmatch("[^\n]+") do
-		local ifn, rxb, txb = line:match("^%s*(ccmni%d+):%s*(%d+)%s+%d+%s+%d+%s+%d+%s+%d+%s+%d+%s+%d+%s+%d+%s+(%d+)")
-		if ifn then
-			rx_bytes = rx_bytes + (tonumber(rxb) or 0)
-			tx_bytes = tx_bytes + (tonumber(txb) or 0)
-		end
-	end
+	local nc = read_proc_net_counters()
+	local rx_bytes = nc.wanRx
+	local tx_bytes = nc.wanTx
 
 	-- High-resolution monotonic timestamp via /proc/uptime
 	local up_raw = read_file_str("/proc/uptime") or "0 0"
@@ -930,21 +1217,36 @@ local function get_realtime_wan_and_speed()
 
 	local dl_mbps, ul_mbps = 0.0, 0.0
 	local peak_dl, peak_ul = 0.0, 0.0
+	local peak_at = ""
 	local cpu_pct = 8.5
 	local history = {}
+	local t_label = os.date("%H:%M:%S")
 
 	if prev and type(prev) == "table" then
 		peak_dl = tonumber(prev.peakDl) or 0.0
 		peak_ul = tonumber(prev.peakUl) or 0.0
+		peak_at = tostring(prev.peakAt or "")
 		history = type(prev.history) == "table" and prev.history or {}
-		local dt = mono - (tonumber(prev.mono) or mono)
-		if dt >= 0.4 and dt < 60 then
-			local drx = math.max(0, rx_bytes - (tonumber(prev.rx) or rx_bytes))
-			local dtx = math.max(0, tx_bytes - (tonumber(prev.tx) or tx_bytes))
+		local prev_mono = tonumber(prev.mono) or mono
+		local dt = mono - prev_mono
+		if dt < 0 then
+			-- Rebooted with stale state
+			peak_dl, peak_ul, peak_at, history = 0.0, 0.0, "", {}
+		elseif dt >= 0.4 and dt < 120 then
+			local prev_rx = tonumber(prev.rx) or rx_bytes
+			local prev_tx = tonumber(prev.tx) or tx_bytes
+			local drx = (rx_bytes >= prev_rx) and (rx_bytes - prev_rx) or rx_bytes
+			local dtx = (tx_bytes >= prev_tx) and (tx_bytes - prev_tx) or tx_bytes
 			dl_mbps = math.floor(((drx * 8) / (dt * 1000000)) * 10 + 0.5) / 10
 			ul_mbps = math.floor(((dtx * 8) / (dt * 1000000)) * 10 + 0.5) / 10
-			if dl_mbps > peak_dl then peak_dl = dl_mbps end
-			if ul_mbps > peak_ul then peak_ul = ul_mbps end
+			if dl_mbps > peak_dl then
+				peak_dl = dl_mbps
+				peak_at = t_label
+			end
+			if ul_mbps > peak_ul then
+				peak_ul = ul_mbps
+				if peak_at == "" then peak_at = t_label end
+			end
 		else
 			dl_mbps = tonumber(prev.lastDl) or 0.0
 			ul_mbps = tonumber(prev.lastUl) or 0.0
@@ -958,13 +1260,12 @@ local function get_realtime_wan_and_speed()
 		end
 	end
 
-	local t_label = os.date("%H:%M:%S")
-	if not prev or (mono - (tonumber(prev.mono) or 0)) >= 0.8 then
+	if not prev or (mono - (tonumber(prev.mono) or 0)) >= 0.8 or (mono < (tonumber(prev.mono) or 0)) then
 		history[#history + 1] = { time = t_label, dl = dl_mbps, ul = ul_mbps }
-		while #history > 16 do
+		while #history > 60 do
 			table.remove(history, 1)
 		end
-		write_file_str(NET_STATE_PATH, jsonc.stringify({
+		write_file_atomic(NET_STATE_PATH, jsonc.stringify({
 			mono = mono,
 			rx = rx_bytes,
 			tx = tx_bytes,
@@ -972,6 +1273,7 @@ local function get_realtime_wan_and_speed()
 			lastUl = ul_mbps,
 			peakDl = peak_dl,
 			peakUl = peak_ul,
+			peakAt = peak_at,
 			cpuTotal = cpu_total,
 			cpuIdle = cpu_idle,
 			lastCpu = cpu_pct,
@@ -979,21 +1281,314 @@ local function get_realtime_wan_and_speed()
 		}))
 	end
 
+	local st = load_or_update_traffic_ledger(nc, mono, dl_mbps, ul_mbps, flush_mode)
+	local sess_rx = math.max(0, rx_bytes - (tonumber(st.sessionBaseRx) or 0))
+	local sess_tx = math.max(0, tx_bytes - (tonumber(st.sessionBaseTx) or 0))
+
 	return {
 		wanIface = active_if,
 		wanIpv4 = ipv4,
+		ipv4 = ipv4,
 		wanIpv6 = ipv6,
 		wanMtu = mtu,
 		dlMbps = dl_mbps,
 		ulMbps = ul_mbps,
 		peakDlMbps = peak_dl,
 		peakUlMbps = peak_ul,
-		rxGb = math.floor((rx_bytes / 1073741824) * 100 + 0.5) / 100,
-		txGb = math.floor((tx_bytes / 1073741824) * 100 + 0.5) / 100,
-		totalGb = math.floor(((rx_bytes + tx_bytes) / 1073741824) * 100 + 0.5) / 100,
+		peakAt = peak_at,
+		rxGb = math.floor((sess_rx / 1073741824) * 100 + 0.5) / 100,
+		txGb = math.floor((sess_tx / 1073741824) * 100 + 0.5) / 100,
+		totalGb = math.floor(((sess_rx + sess_tx) / 1073741824) * 100 + 0.5) / 100,
 		cpuPct = cpu_pct,
 		uptimeSec = math.floor(mono),
+		mono = mono,
 		history = history,
+		_nc = nc,
+		_ledger = st,
+	}
+end
+
+local function collect_conntrack_and_top_clients(clients, lan_ip)
+	local total_conns = tonumber(trim(read_file_str("/proc/sys/net/netfilter/nf_conntrack_count") or "0")) or 0
+	local max_conns = tonumber(trim(read_file_str("/proc/sys/net/netfilter/nf_conntrack_max") or "65536")) or 65536
+
+	local client_by_ip = {}
+	if type(clients) == "table" then
+		for _, c in ipairs(clients) do
+			if c.ip and c.ip ~= "" then
+				client_by_ip[c.ip] = c
+			end
+		end
+	end
+	local gw_ip = tostring(lan_ip or "192.168.1.100")
+	local lan_prefix = gw_ip:match("^(%d+%.%d+%.%d+%.)")
+
+	local function is_lan_client_ip(ip)
+		if not ip or ip == gw_ip or ip == "192.168.3.1" or ip == "127.0.0.1" then
+			return false
+		end
+		if client_by_ip[ip] then return true end
+		if lan_prefix and ip:sub(1, #lan_prefix) == lan_prefix then
+			local last = tonumber(ip:sub(#lan_prefix + 1))
+			if last and last > 0 and last < 255 then
+				return true
+			end
+		end
+		return false
+	end
+
+	local tcp_c, udp_c, other_c = 0, 0, 0
+	local agg = {}
+	local f = io.open("/proc/net/nf_conntrack", "r")
+	if f then
+		local chunk = f:read(262144) or ""
+		f:close()
+		local scanned = 0
+		for line in chunk:gmatch("[^\n]+") do
+			local proto = line:match("^%S+%s+%d+%s+(%S+)")
+			if proto then
+				scanned = scanned + 1
+				if proto == "tcp" then
+					tcp_c = tcp_c + 1
+				elseif proto == "udp" then
+					udp_c = udp_c + 1
+				else
+					other_c = other_c + 1
+				end
+
+				local src1, dst1 = line:match("src=([%d%.]+)%s+dst=([%d%.]+)")
+				if src1 then
+					local target_ip, is_orig_client = nil, false
+					if is_lan_client_ip(src1) then
+						target_ip, is_orig_client = src1, true
+					elseif is_lan_client_ip(dst1) then
+						target_ip, is_orig_client = dst1, false
+					end
+					if target_ip and not (dst1 and (dst1:match("^224%.") or dst1:match("^239%.") or dst1:match("%.255$"))) then
+						local b1, b2 = line:match("bytes=(%d+).-bytes=(%d+)")
+						local ob = tonumber(b1) or 0
+						local rb = tonumber(b2) or 0
+						local rec = agg[target_ip]
+						if not rec then
+							rec = { conns = 0, rxBytes = 0, txBytes = 0 }
+							agg[target_ip] = rec
+						end
+						rec.conns = rec.conns + 1
+						if is_orig_client then
+							rec.txBytes = rec.txBytes + ob
+							rec.rxBytes = rec.rxBytes + rb
+						else
+							rec.rxBytes = rec.rxBytes + ob
+							rec.txBytes = rec.txBytes + rb
+						end
+					end
+				end
+			end
+		end
+		if total_conns == 0 and scanned > 0 then
+			total_conns = scanned
+		end
+	end
+
+	local top_list = {}
+	for ip, r in pairs(agg) do
+		local c = client_by_ip[ip]
+		top_list[#top_list + 1] = {
+			name = (c and c.name) or ("终端-" .. (ip:match("%.(%d+)$") or ip)),
+			ip = ip,
+			mac = (c and c.mac) or "",
+			isWireless = c and (c.isWireless == true) or false,
+			iface = (c and c.iface) or "br-lan",
+			conns = r.conns,
+			rxBytes = r.rxBytes,
+			txBytes = r.txBytes,
+			totalBytes = r.rxBytes + r.txBytes,
+		}
+	end
+	table.sort(top_list, function(a, b)
+		if a.totalBytes ~= b.totalBytes then
+			return a.totalBytes > b.totalBytes
+		end
+		return a.conns > b.conns
+	end)
+	while #top_list > 6 do
+		table.remove(top_list)
+	end
+
+	return {
+		total = total_conns,
+		max = max_conns,
+		tcp = tcp_c,
+		udp = udp_c,
+		other = other_c,
+	}, top_list
+end
+
+local function build_traffic_telemetry(rt, clients, lan_ip)
+	local st = rt._ledger or {}
+	local nc = rt._nc or read_proc_net_counters()
+	local now_ts = os.time()
+	local safe_ts = (now_ts >= 1700000000) and now_ts or 1767225600
+	local d = os.date("*t", safe_ts)
+
+	local plan_cfg = type(st.plan) == "table" and st.plan or { quotaGb = 0, billingDay = 1, warnPct = 80 }
+	local cyc = compute_cycle_info(safe_ts, plan_cfg.billingDay)
+
+	local sess_rx = math.max(0, nc.wanRx - (tonumber(st.sessionBaseRx) or 0))
+	local sess_tx = math.max(0, nc.wanTx - (tonumber(st.sessionBaseTx) or 0))
+	local sess_dur = math.max(1, math.floor((rt.mono or rt.uptimeSec or 1) - (tonumber(st.sessionStartMono) or 0)))
+
+	local today_key = os.date("%Y-%m-%d", safe_ts)
+	local yest_key = os.date("%Y-%m-%d", safe_ts - 86400)
+	local today_b = (type(st.daily) == "table" and type(st.daily[today_key]) == "table") and st.daily[today_key] or {}
+	local yest_b = (type(st.daily) == "table" and type(st.daily[yest_key]) == "table") and st.daily[yest_key] or {}
+	local today_rx = math.max(0, tonumber(today_b.rx) or 0)
+	local today_tx = math.max(0, tonumber(today_b.tx) or 0)
+	local today_peak_dl = tonumber(today_b.peakDl) or rt.peakDlMbps or 0
+	local yest_total = math.max(0, (tonumber(yest_b.rx) or 0) + (tonumber(yest_b.tx) or 0))
+
+	local raw_cycle_rx = math.max(0, tonumber(st.cycleRx) or 0)
+	local raw_cycle_tx = math.max(0, tonumber(st.cycleTx) or 0)
+	local adj_bytes = tonumber(st.cycleAdjustBytes) or 0
+	local eff_month_total = math.max(0, raw_cycle_rx + raw_cycle_tx + adj_bytes)
+
+	local tot_rx = math.max(0, tonumber(st.totalRx) or 0)
+	local tot_tx = math.max(0, tonumber(st.totalTx) or 0)
+
+	local quota_gb = math.max(0, tonumber(plan_cfg.quotaGb) or 0)
+	local quota_bytes = quota_gb > 0 and math.floor(quota_gb * 1073741824 + 0.5) or 0
+	local remain_bytes = quota_bytes > 0 and math.max(0, quota_bytes - eff_month_total) or 0
+	local used_pct = quota_bytes > 0 and (math.floor((eff_month_total / quota_bytes) * 1000 + 0.5) / 10) or 0
+	local warn_pct = math.max(50, math.min(100, tonumber(plan_cfg.warnPct) or 80))
+	local daily_avail = quota_bytes > 0 and math.floor(remain_bytes / math.max(1, cyc.daysLeft)) or 0
+
+	-- Window average over real-time series
+	local rt_series = type(rt.history) == "table" and rt.history or {}
+	local sum_dl, sum_ul = 0.0, 0.0
+	for _, pt in ipairs(rt_series) do
+		sum_dl = sum_dl + (tonumber(pt.dl) or 0)
+		sum_ul = sum_ul + (tonumber(pt.ul) or 0)
+	end
+	local n_rt = math.max(1, #rt_series)
+	local avg_dl = math.floor((sum_dl / n_rt) * 10 + 0.5) / 10
+	local avg_ul = math.floor((sum_ul / n_rt) * 10 + 0.5) / 10
+
+	-- Build 24-hour series (oldest -> current hour)
+	local hourly_series = {}
+	local cur_hour_ts = os.time({ year = d.year, month = d.month, day = d.day, hour = d.hour, min = 0, sec = 0 }) or safe_ts
+	for i = 23, 0, -1 do
+		local hts = cur_hour_ts - (i * 3600)
+		local hk = os.date("%Y-%m-%d %H", hts)
+		local hb = (type(st.hourly) == "table" and type(st.hourly[hk]) == "table") and st.hourly[hk] or {}
+		local hrx = math.max(0, tonumber(hb.rx) or 0)
+		local htx = math.max(0, tonumber(hb.tx) or 0)
+		hourly_series[#hourly_series + 1] = {
+			label = os.date("%H:00", hts),
+			fullLabel = os.date("%m-%d %H:00", hts),
+			rxBytes = hrx,
+			txBytes = htx,
+			totalBytes = hrx + htx,
+			peakDlMbps = tonumber(hb.peakDl) or 0,
+			peakUlMbps = tonumber(hb.peakUl) or 0,
+		}
+	end
+
+	-- Build 30-day series (oldest -> today, anchored at noon to avoid any DST boundary drift)
+	local daily_series = {}
+	local cur_noon_ts = os.time({ year = d.year, month = d.month, day = d.day, hour = 12, min = 0, sec = 0 }) or safe_ts
+	for i = 29, 0, -1 do
+		local dts = cur_noon_ts - (i * 86400)
+		local dk = os.date("%Y-%m-%d", dts)
+		local db = (type(st.daily) == "table" and type(st.daily[dk]) == "table") and st.daily[dk] or {}
+		local drx = math.max(0, tonumber(db.rx) or 0)
+		local dtx = math.max(0, tonumber(db.tx) or 0)
+		daily_series[#daily_series + 1] = {
+			label = os.date("%m-%d", dts),
+			fullLabel = dk,
+			rxBytes = drx,
+			txBytes = dtx,
+			totalBytes = drx + dtx,
+			peakDlMbps = tonumber(db.peakDl) or 0,
+			peakUlMbps = tonumber(db.peakUl) or 0,
+		}
+	end
+
+	local conns, top_clients = collect_conntrack_and_top_clients(clients, lan_ip)
+
+	return {
+		dlMbps = rt.dlMbps,
+		ulMbps = rt.ulMbps,
+		peakDlMbps = rt.peakDlMbps,
+		peakUlMbps = rt.peakUlMbps,
+		peakAt = rt.peakAt or "",
+		avgDlMbps = avg_dl,
+		avgUlMbps = avg_ul,
+
+		sessionRxBytes = sess_rx,
+		sessionTxBytes = sess_tx,
+		sessionTotalBytes = sess_rx + sess_tx,
+		sessionDurationSec = sess_dur,
+
+		todayRxBytes = today_rx,
+		todayTxBytes = today_tx,
+		todayTotalBytes = today_rx + today_tx,
+		todayPeakDlMbps = today_peak_dl,
+		yesterdayTotalBytes = yest_total,
+
+		monthRxBytes = raw_cycle_rx,
+		monthTxBytes = raw_cycle_tx,
+		monthTotalBytes = eff_month_total,
+
+		totalRxBytes = tot_rx,
+		totalTxBytes = tot_tx,
+		grandTotalBytes = tot_rx + tot_tx,
+		sinceDate = tostring(st.sinceDate or today_key),
+
+		interfaces = {
+			wan = {
+				iface = rt.wanIface or "ccmni2",
+				rxBytes = nc.wanRx,
+				txBytes = nc.wanTx,
+				rxPkts = nc.wanRxPkts,
+				txPkts = nc.wanTxPkts,
+			},
+			wifi = {
+				rxBytes = nc.wifiDl,
+				txBytes = nc.wifiUl,
+				rxPkts = nc.wifiDlPkts,
+				txPkts = nc.wifiUlPkts,
+			},
+			lan = {
+				rxBytes = nc.lanDl,
+				txBytes = nc.lanUl,
+				rxPkts = nc.lanDlPkts,
+				txPkts = nc.lanUlPkts,
+			},
+		},
+
+		connections = conns,
+		topClients = top_clients,
+
+		plan = {
+			quotaGb = quota_gb,
+			billingDay = cyc.billingDay,
+			warnPct = warn_pct,
+			calibrated = (math.abs(adj_bytes) >= 1048576),
+			cycleStart = cyc.cycleStart,
+			cycleEnd = cyc.cycleEnd,
+			daysLeft = cyc.daysLeft,
+			usedBytes = eff_month_total,
+			quotaBytes = quota_bytes,
+			remainBytes = remain_bytes,
+			usedPct = used_pct,
+			dailyAvailBytes = daily_avail,
+			overLimit = (quota_bytes > 0 and eff_month_total >= quota_bytes),
+			nearLimit = (quota_bytes > 0 and used_pct >= warn_pct and eff_month_total < quota_bytes),
+		},
+
+		realtimeSeries = rt_series,
+		hourlySeries = hourly_series,
+		dailySeries = daily_series,
 	}
 end
 
@@ -4261,6 +4856,177 @@ local function switch_to_preferred_target(arfcn_num, pci_num, cur_modem, clear_a
 	return false, true
 end
 
+local function perform_traffic_action(body, u)
+	local sub = trim(body.subAction or "")
+	local rt = get_realtime_wan_and_speed(nil)
+	local st = rt._ledger
+	local nc = rt._nc
+	local now_ts = os.time()
+	local safe_ts = (now_ts >= 1700000000) and now_ts or 1767225600
+	local today_key = os.date("%Y-%m-%d", safe_ts)
+	local hour_key = os.date("%Y-%m-%d %H", safe_ts)
+
+	if sub == "save_plan" then
+		local q_gb = tonumber(body.quotaGb)
+		if q_gb == nil or q_gb < 0 or q_gb > 100000 then
+			send_json(400, { ok = false, error = "月度套餐额度需在 0 ~ 100000 GB 之间（0 表示不限流量）" })
+			os.exit(0)
+		end
+		local b_day = math.floor((tonumber(body.billingDay) or st.plan.billingDay or 1) + 0.5)
+		if b_day < 1 or b_day > 31 then
+			send_json(400, { ok = false, error = "每月结算日需在 1 ~ 31 号之间" })
+			os.exit(0)
+		end
+		local w_pct = math.floor((tonumber(body.warnPct) or st.plan.warnPct or 80) + 0.5)
+		w_pct = math.max(50, math.min(100, w_pct))
+
+		local old_bday = st.plan.billingDay
+		st.plan.quotaGb = math.floor(q_gb * 100 + 0.5) / 100
+		st.plan.billingDay = b_day
+		st.plan.warnPct = w_pct
+
+		local cyc = compute_cycle_info(safe_ts, b_day)
+		if old_bday ~= b_day or st.cycleKey ~= cyc.cycleKey then
+			st.cycleKey = cyc.cycleKey
+			local rx_s, tx_s = recompute_cycle_from_daily(st, cyc.cycleStart, today_key)
+			st.cycleRx = rx_s
+			st.cycleTx = tx_s
+		end
+
+		local msg_parts = {
+			st.plan.quotaGb > 0
+				and string.format("月度套餐上限已设为 %.2f GB（每月 %d 日结算）", st.plan.quotaGb, b_day):gsub("%.00 GB", " GB")
+				or string.format("已切换为不限流量套餐模式（每月 %d 日归档结算）", b_day),
+		}
+
+		if body.clearCalibration == true then
+			st.cycleAdjustBytes = 0
+			msg_parts[#msg_parts + 1] = "已恢复设备原始实测统计"
+		elseif body.calibrateUsedGb ~= nil and trim(tostring(body.calibrateUsedGb)) ~= "" then
+			local cal_gb = tonumber(body.calibrateUsedGb)
+			if cal_gb == nil or cal_gb < 0 or cal_gb > 100000 then
+				send_json(400, { ok = false, error = "校准已用流量数值无效（请输入 0 ~ 100000 GB）" })
+				os.exit(0)
+			end
+			local target_bytes = math.floor(cal_gb * 1073741824 + 0.5)
+			st.cycleAdjustBytes = target_bytes - (st.cycleRx + st.cycleTx)
+			msg_parts[#msg_parts + 1] = string.format("本月已用流量已校准为 %.2f GB", cal_gb):gsub("%.00 GB", " GB")
+		end
+
+		st.dirtyDisk = false
+		st.lastDiskFlushMono = rt.mono
+		prune_traffic_buckets(st, safe_ts)
+		local serialized = jsonc.stringify(st)
+		write_file_atomic(TRAFFIC_LIVE_PATH, serialized)
+		write_file_atomic(TRAFFIC_STATS_PATH, serialized)
+
+		local _, assoc_map = get_wifi_and_stations(u)
+		local clients = get_clients(u, assoc_map)
+		local lan_ip = u:get("network", "lan", "ipaddr") or "192.168.1.100"
+		send_json(200, {
+			ok = true,
+			message = table.concat(msg_parts, " · "),
+			traffic = build_traffic_telemetry(rt, clients, lan_ip),
+		})
+		os.exit(0)
+
+	elseif sub == "reset_stats" then
+		local scope = trim(body.scope or "session")
+		local msg = ""
+		if scope == "session" then
+			st.sessionBaseRx = nc.wanRx
+			st.sessionBaseTx = nc.wanTx
+			st.sessionStartMono = rt.mono
+			rt.peakDlMbps = 0.0
+			rt.peakUlMbps = 0.0
+			rt.peakAt = ""
+			rt.history = { { time = os.date("%H:%M:%S"), dl = rt.dlMbps, ul = rt.ulMbps } }
+			local prev_str = read_file_str(NET_STATE_PATH)
+			local prev = prev_str and jsonc.parse(prev_str) or {}
+			if type(prev) == "table" then
+				prev.peakDl = 0.0
+				prev.peakUl = 0.0
+				prev.peakAt = ""
+				prev.history = rt.history
+				write_file_atomic(NET_STATE_PATH, jsonc.stringify(prev))
+			end
+			msg = "本次在线流量与会话速率峰值已清零"
+		elseif scope == "today" then
+			local cur_db = type(st.daily[today_key]) == "table" and st.daily[today_key] or { rx = 0, tx = 0 }
+			local old_rx = tonumber(cur_db.rx) or 0
+			local old_tx = tonumber(cur_db.tx) or 0
+			st.daily[today_key] = { rx = 0, tx = 0, peakDl = rt.dlMbps, peakUl = rt.ulMbps }
+			st.hourly[hour_key] = { rx = 0, tx = 0, peakDl = rt.dlMbps, peakUl = rt.ulMbps }
+			st.cycleRx = math.max(0, st.cycleRx - old_rx)
+			st.cycleTx = math.max(0, st.cycleTx - old_tx)
+			msg = "今日流量统计已清零"
+		elseif scope == "month" then
+			local cyc = compute_cycle_info(safe_ts, st.plan.billingDay)
+			if type(st.daily) == "table" then
+				for k in pairs(st.daily) do
+					if type(k) == "string" and k >= cyc.cycleStart and k <= today_key then
+						st.daily[k] = { rx = 0, tx = 0, peakDl = 0, peakUl = 0 }
+					end
+				end
+			end
+			st.cycleRx = 0
+			st.cycleTx = 0
+			st.cycleAdjustBytes = 0
+			msg = "本月账期流量与校准偏移已清零"
+		elseif scope == "all" then
+			st.sessionBaseRx = nc.wanRx
+			st.sessionBaseTx = nc.wanTx
+			st.sessionStartMono = rt.mono
+			st.totalRx = 0
+			st.totalTx = 0
+			st.cycleRx = 0
+			st.cycleTx = 0
+			st.cycleAdjustBytes = 0
+			st.pendingRx = 0
+			st.pendingTx = 0
+			st.sinceDate = today_key
+			st.daily = {}
+			st.hourly = {}
+			rt.peakDlMbps = 0.0
+			rt.peakUlMbps = 0.0
+			rt.peakAt = ""
+			rt.history = { { time = os.date("%H:%M:%S"), dl = rt.dlMbps, ul = rt.ulMbps } }
+			local prev_str = read_file_str(NET_STATE_PATH)
+			local prev = prev_str and jsonc.parse(prev_str) or {}
+			if type(prev) == "table" then
+				prev.peakDl = 0.0
+				prev.peakUl = 0.0
+				prev.peakAt = ""
+				prev.history = rt.history
+				write_file_atomic(NET_STATE_PATH, jsonc.stringify(prev))
+			end
+			msg = "全部历史累计、月账单、今日与本次在线流量均已清零"
+		else
+			send_json(400, { ok = false, error = "未知的清零范围: " .. tostring(scope) })
+			os.exit(0)
+		end
+
+		st.dirtyDisk = false
+		st.lastDiskFlushMono = rt.mono
+		local serialized = jsonc.stringify(st)
+		write_file_atomic(TRAFFIC_LIVE_PATH, serialized)
+		write_file_atomic(TRAFFIC_STATS_PATH, serialized)
+
+		local _, assoc_map = get_wifi_and_stations(u)
+		local clients = get_clients(u, assoc_map)
+		local lan_ip = u:get("network", "lan", "ipaddr") or "192.168.1.100"
+		send_json(200, {
+			ok = true,
+			message = msg,
+			traffic = build_traffic_telemetry(rt, clients, lan_ip),
+		})
+		os.exit(0)
+	else
+		send_json(400, { ok = false, error = "未知流量管理动作: " .. tostring(sub) })
+		os.exit(0)
+	end
+end
+
 -- ============================================================================
 -- Request Router & Background CLI Entrypoint
 -- ============================================================================
@@ -4269,7 +5035,11 @@ if arg and arg[1] == "--refresh-modem" then
 	os.remove(MODEM_LOCK_PATH)
 	os.exit(0)
 elseif arg and arg[1] == "--sync-sms" then
+	pcall(get_realtime_wan_and_speed, "periodic")
 	sync_modem_sms(true)
+	os.exit(0)
+elseif arg and arg[1] == "--sync-traffic" then
+	pcall(get_realtime_wan_and_speed, "periodic")
 	os.exit(0)
 end
 
@@ -4335,6 +5105,7 @@ if method == "GET" then
 		local lan, firewall = get_lan_and_firewall(u, clients, query.force == "1")
 		local sysinfo = get_system_summary(rt)
 		local tel_summary = get_telephony_summary_fast()
+		local traffic = build_traffic_telemetry(rt, clients, lan.ipaddr)
 
 		send_json(200, {
 			ok = true,
@@ -4348,6 +5119,7 @@ if method == "GET" then
 			system = sysinfo,
 			telephonySummary = tel_summary,
 			throughputHistory = rt.history,
+			traffic = traffic,
 		})
 		os.exit(0)
 	elseif action == "sms_list" then
@@ -6067,6 +6839,9 @@ elseif action == "system_action" then
 		end
 		os.remove(LAN_MIB_BASE_PATH)
 		os.remove(LAN_PORTS_CACHE_PATH)
+		os.remove(TRAFFIC_STATS_PATH)
+		os.remove(TRAFFIC_LIVE_PATH)
+		os.remove(NET_STATE_PATH)
 		if u:get("network", "lan_compat") then
 			u:set("network", "lan_compat", "ipaddr", "192.168.3.1")
 			u:set("network", "lan_compat", "netmask", "255.255.255.0")
@@ -7128,6 +7903,12 @@ elseif action == "ota_action" then
 	else
 		send_json(400, { ok = false, error = "未知热更新动作: " .. tostring(sub) })
 	end
+
+-- ----------------------------------------------------------------------------
+-- 14) Persistent Traffic Plan, Carrier Calibration & Scoped Reset
+-- ----------------------------------------------------------------------------
+elseif action == "traffic_action" then
+	perform_traffic_action(body, uci_mod.cursor())
 
 else
 	send_json(400, { ok = false, error = "Unknown POST action: " .. tostring(action) })

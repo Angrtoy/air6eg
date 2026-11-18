@@ -272,13 +272,18 @@ while :; do
     dns_guard
     if [ -d /tmp/air6-nr-worker.lock ]; then sleep 20; continue; fi
     if ! sim_guard; then
-        # No SIM inserted / PIN locked: do not spam WAN redials
+        # No SIM inserted / PIN locked: do not spam WAN redials, still keep traffic ledger fresh
+        [ -x /www/cgi-bin/air6-api ] && /usr/bin/lua /www/cgi-bin/air6-api --sync-traffic >/dev/null 2>&1 || true
         fails=0
         sleep 20
         continue
     fi
-    if [ ! -f /var/run/air6_voice_active.flag ] && [ -x /www/cgi-bin/air6-api ]; then
-        /usr/bin/lua /www/cgi-bin/air6-api --sync-sms >/dev/null 2>&1 || true
+    if [ -x /www/cgi-bin/air6-api ]; then
+        if [ ! -f /var/run/air6_voice_active.flag ]; then
+            /usr/bin/lua /www/cgi-bin/air6-api --sync-sms >/dev/null 2>&1 || true
+        else
+            /usr/bin/lua /www/cgi-bin/air6-api --sync-traffic >/dev/null 2>&1 || true
+        fi
     fi
     if online; then
         [ "$fails" -ge 2 ] && log "internet restored after $fails failed checks"

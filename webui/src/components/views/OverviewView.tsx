@@ -1,11 +1,29 @@
 "use client";
 
-import React, { useState } from "react";
-import { ArrowDownLeft, ArrowUpRight, ChevronRight, KeyRound } from "lucide-react";
+import React, { useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  ArrowDownLeft,
+  ArrowUpRight,
+  BarChart3,
+  ChevronRight,
+  Cpu,
+  Gauge,
+  KeyRound,
+  Layers,
+  RotateCcw,
+  SlidersHorizontal,
+  Wifi,
+} from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ColorfulIcon } from "@/components/svg/ColorfulIcons";
 import { type RouterTelemetry } from "@/hooks/useRouterTelemetry";
-import { fetchAir6Telemetry, postAir6Api } from "@/lib/air6Api";
+import {
+  fetchAir6Telemetry,
+  normalizeTrafficStats,
+  postAir6Api,
+  type Air6TrafficStats,
+} from "@/lib/air6Api";
 import { useConsoleStore } from "@/store/useConsoleStore";
 
 /**
@@ -474,91 +492,1489 @@ function LanHandshakeBridge({
   );
 }
 
+type TrafficChartMode = "realtime" | "hourly" | "daily";
+
+interface NormalizedChartPoint {
+  label: string;
+  fullLabel: string;
+  dl: number;
+  ul: number;
+  total: number;
+  peakDlMbps?: number;
+  peakUlMbps?: number;
+}
+
+function formatBytesSmart(bytes: number): string {
+  const v = Math.max(0, Number(bytes) || 0);
+  if (v < 1024) return `${Math.round(v)} B`;
+  if (v < 1048576) return `${(v / 1024).toFixed(1)} KB`;
+  if (v < 1073741824) {
+    const mb = v / 1048576;
+    return `${mb >= 100 ? mb.toFixed(1) : mb.toFixed(2)} MB`;
+  }
+  if (v < 1099511627776) {
+    const gb = v / 1073741824;
+    return `${gb >= 100 ? gb.toFixed(1) : gb.toFixed(2)} GB`;
+  }
+  return `${(v / 1099511627776).toFixed(2)} TB`;
+}
+
+function formatAxisRate(mbps: number): string {
+  if (mbps <= 0) return "0";
+  if (mbps >= 1000) return `${(mbps / 1000).toFixed(1)}G`;
+  if (mbps >= 10) return `${Math.round(mbps)}M`;
+  return `${mbps.toFixed(1)}M`;
+}
+
+function formatAxisVolume(bytes: number): string {
+  if (bytes <= 0) return "0";
+  if (bytes >= 1099511627776) return `${(bytes / 1099511627776).toFixed(1)}T`;
+  if (bytes >= 1073741824) {
+    const g = bytes / 1073741824;
+    return `${g >= 10 ? Math.round(g) : g.toFixed(1)}G`;
+  }
+  if (bytes >= 1048576) {
+    const m = bytes / 1048576;
+    return `${m >= 10 ? Math.round(m) : m.toFixed(1)}M`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))}K`;
+}
+
+function niceSpeedCeiling(maxMbps: number): number {
+  const steps = [5, 10, 20, 50, 100, 200, 300, 500, 800, 1000, 1500, 2000, 3000, 5000];
+  for (const s of steps) {
+    if (maxMbps <= s * 0.92) return s;
+  }
+  return Math.ceil(maxMbps / 500) * 500;
+}
+
+function niceBytesCeiling(maxBytes: number): number {
+  const mb = 1048576;
+  const gb = 1073741824;
+  const tb = 1099511627776;
+  const steps = [
+    10 * mb,
+    25 * mb,
+    50 * mb,
+    100 * mb,
+    250 * mb,
+    500 * mb,
+    1 * gb,
+    2 * gb,
+    5 * gb,
+    10 * gb,
+    20 * gb,
+    50 * gb,
+    100 * gb,
+    200 * gb,
+    500 * gb,
+    1 * tb,
+    2 * tb,
+  ];
+  for (const s of steps) {
+    if (maxBytes <= s * 0.92) return s;
+  }
+  return Math.ceil(maxBytes / (500 * gb)) * (500 * gb);
+}
+
 /**
- * Compact Dual-Series SVG Sparkline for Real-Time WAN Throughput
+ * Fritsch-Carlson Monotone Cubic Bezier Path Generator:
+ * Smooth spline that mathematically never overshoots below 0 or above local extrema.
  */
-function MiniThroughputSparkline({
-  points,
-  peakDl,
-  peakUl,
+function buildMonotoneSmoothPath(pts: { x: number; y: number }[]): string {
+  const n = pts.length;
+  if (n === 0) return "";
+  if (n === 1) return `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
+  if (n === 2) {
+    return `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)} L${pts[1].x.toFixed(1)},${pts[1].y.toFixed(1)}`;
+  }
+
+  const dx: number[] = [];
+  const dy: number[] = [];
+  const slopes: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    const dxi = Math.max(0.0001, pts[i + 1].x - pts[i].x);
+    const dyi = pts[i + 1].y - pts[i].y;
+    dx.push(dxi);
+    dy.push(dyi);
+    slopes.push(dyi / dxi);
+  }
+
+  const tangents: number[] = new Array(n).fill(0);
+  tangents[0] = slopes[0];
+  tangents[n - 1] = slopes[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (slopes[i - 1] * slopes[i] <= 0) {
+      tangents[i] = 0;
+    } else {
+      tangents[i] = (slopes[i - 1] + slopes[i]) * 0.5;
+    }
+  }
+
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(slopes[i]) < 1e-6) {
+      tangents[i] = 0;
+      tangents[i + 1] = 0;
+    } else {
+      const a = tangents[i] / slopes[i];
+      const b = tangents[i + 1] / slopes[i];
+      const sq = a * a + b * b;
+      if (sq > 9) {
+        const tau = 3 / Math.sqrt(sq);
+        tangents[i] = tau * a * slopes[i];
+        tangents[i + 1] = tau * b * slopes[i];
+      }
+    }
+  }
+
+  let d = `M${pts[0].x.toFixed(2)},${pts[0].y.toFixed(2)}`;
+  for (let i = 0; i < n - 1; i++) {
+    const seg = dx[i] / 3;
+    const cp1x = pts[i].x + seg;
+    const cp1y = pts[i].y + tangents[i] * seg;
+    const cp2x = pts[i + 1].x - seg;
+    const cp2y = pts[i + 1].y - tangents[i + 1] * seg;
+    d += ` C${cp1x.toFixed(2)},${cp1y.toFixed(2)} ${cp2x.toFixed(2)},${cp2y.toFixed(2)} ${pts[i + 1].x.toFixed(2)},${pts[i + 1].y.toFixed(2)}`;
+  }
+  return d;
+}
+
+function TrafficAnalyticsCenter({
+  traffic,
+  wanIface,
+  uptimeStr,
+  onJumpClients,
 }: {
-  points: { time: string; dl: number; ul: number }[];
-  peakDl: number;
-  peakUl: number;
+  traffic: Air6TrafficStats;
+  wanIface: string;
+  uptimeStr: string;
+  onJumpClients: () => void;
 }) {
-  const padded =
-    points.length >= 2
-      ? points.slice(-14)
-      : [
-          { time: "0", dl: 0.2, ul: 0.1 },
-          { time: "1", dl: 0.4, ul: 0.1 },
-          { time: "2", dl: 0.3, ul: 0.2 },
-          { time: "3", dl: 0.5, ul: 0.1 },
-        ];
-  const maxVal = Math.max(
-    5,
-    ...padded.map((p) => Math.max(p.dl || 0, p.ul || 0))
+  const queryClient = useQueryClient();
+  const chartBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const [mode, setMode] = useState<TrafficChartMode>("realtime");
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const [showPlanDrawer, setShowPlanDrawer] = useState(false);
+  const [showResetDrawer, setShowResetDrawer] = useState(false);
+  const [confirmResetScope, setConfirmResetScope] = useState<string | null>(
+    null
   );
-  const w = 300;
-  const h = 38;
 
-  const toPath = (key: "dl" | "ul") =>
-    padded
-      .map((pt, idx) => {
-        const x = (idx / Math.max(1, padded.length - 1)) * w;
-        const y = h - 4 - (Math.min(maxVal, pt[key] || 0) / maxVal) * (h - 9);
-        return `${idx === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+  const [quotaInput, setQuotaInput] = useState<string>(() =>
+    traffic.plan.quotaGb > 0 ? String(traffic.plan.quotaGb) : "0"
+  );
+  const [billingDayInput, setBillingDayInput] = useState<number>(
+    () => traffic.plan.billingDay || 1
+  );
+  const [warnPctInput, setWarnPctInput] = useState<number>(
+    () => traffic.plan.warnPct || 80
+  );
+  const [calibrateInput, setCalibrateInput] = useState<string>("");
+  const [actionBusy, setActionBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+
+  const openPlanEditor = () => {
+    const next = !showPlanDrawer;
+    if (next) {
+      setQuotaInput(
+        traffic.plan.quotaGb > 0 ? String(traffic.plan.quotaGb) : "0"
+      );
+      setBillingDayInput(traffic.plan.billingDay || 1);
+      setWarnPctInput(traffic.plan.warnPct || 80);
+      setCalibrateInput("");
+      setShowResetDrawer(false);
+      setFeedback(null);
+    }
+    setShowPlanDrawer(next);
+  };
+
+  const openResetEditor = () => {
+    const next = !showResetDrawer;
+    if (next) {
+      setShowPlanDrawer(false);
+      setConfirmResetScope(null);
+      setFeedback(null);
+    }
+    setShowResetDrawer(next);
+  };
+
+  const applyReturnedTraffic = (rawTraffic: unknown) => {
+    const cur = queryClient.getQueryData<RouterTelemetry>(["air6-telemetry"]);
+    if (cur && rawTraffic) {
+      const nextTraffic = normalizeTrafficStats(
+        rawTraffic,
+        cur.modem,
+        cur.throughputHistory
+      );
+      queryClient.setQueryData<RouterTelemetry>(["air6-telemetry"], {
+        ...cur,
+        modem: {
+          ...cur.modem,
+          peakDlMbps: nextTraffic.peakDlMbps,
+          peakUlMbps: nextTraffic.peakUlMbps,
+          rxGb:
+            Math.round((nextTraffic.sessionRxBytes / 1073741824) * 100) / 100,
+          txGb:
+            Math.round((nextTraffic.sessionTxBytes / 1073741824) * 100) / 100,
+          totalGb:
+            Math.round((nextTraffic.sessionTotalBytes / 1073741824) * 100) /
+            100,
+        },
+        throughputHistory: nextTraffic.realtimeSeries,
+        traffic: nextTraffic,
+      });
+    }
+  };
+
+  const handleSavePlan = async (clearCalibration = false) => {
+    const qNum = Number(quotaInput || "0");
+    if (Number.isNaN(qNum) || qNum < 0 || qNum > 100000) {
+      setFeedback({ ok: false, text: "套餐总额度请输入 0 ~ 100000 GB" });
+      return;
+    }
+    if (calibrateInput.trim() !== "") {
+      const cNum = Number(calibrateInput.trim());
+      if (Number.isNaN(cNum) || cNum < 0 || cNum > 100000) {
+        setFeedback({ ok: false, text: "已用流量校准值请输入有效 GB 数字" });
+        return;
+      }
+    }
+    setActionBusy(true);
+    setFeedback(null);
+    try {
+      const res = await postAir6Api<{ traffic?: unknown }>({
+        action: "traffic_action",
+        subAction: "save_plan",
+        quotaGb: qNum,
+        billingDay: billingDayInput,
+        warnPct: warnPctInput,
+        calibrateUsedGb: clearCalibration ? "" : calibrateInput.trim(),
+        clearCalibration,
+      });
+      if (res.traffic) {
+        applyReturnedTraffic(res.traffic);
+      } else {
+        const fresh = await fetchAir6Telemetry(false);
+        queryClient.setQueryData(["air6-telemetry"], fresh);
+      }
+      setCalibrateInput("");
+      setFeedback({
+        ok: true,
+        text: res.message || "套餐额度与结算配置已保存生效",
+      });
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : "保存套餐配置失败",
+      });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleResetStats = async (
+    scope: "session" | "today" | "month" | "all"
+  ) => {
+    if (
+      (scope === "month" || scope === "all") &&
+      confirmResetScope !== scope
+    ) {
+      setConfirmResetScope(scope);
+      return;
+    }
+    setActionBusy(true);
+    setFeedback(null);
+    try {
+      const res = await postAir6Api<{ traffic?: unknown }>({
+        action: "traffic_action",
+        subAction: "reset_stats",
+        scope,
+      });
+      if (res.traffic) {
+        applyReturnedTraffic(res.traffic);
+      } else {
+        const fresh = await fetchAir6Telemetry(false);
+        queryClient.setQueryData(["air6-telemetry"], fresh);
+      }
+      setConfirmResetScope(null);
+      setFeedback({ ok: true, text: res.message || "流量统计已清零" });
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : "清零流量统计失败",
+      });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  // Normalize active chart series
+  const series: NormalizedChartPoint[] = useMemo(() => {
+    if (mode === "realtime") {
+      const raw = traffic.realtimeSeries;
+      if (raw.length >= 2) {
+        return raw.map((p) => ({
+          label: p.time,
+          fullLabel: `实时采样 ${p.time}`,
+          dl: Math.max(0, Number(p.dl) || 0),
+          ul: Math.max(0, Number(p.ul) || 0),
+          total: Math.max(0, (Number(p.dl) || 0) + (Number(p.ul) || 0)),
+        }));
+      }
+      const singleDl = Math.max(0, traffic.dlMbps || 0);
+      const singleUl = Math.max(0, traffic.ulMbps || 0);
+      return [
+        { label: "--:--", fullLabel: "初始采样", dl: 0, ul: 0, total: 0 },
+        {
+          label: raw[0]?.time || "当前",
+          fullLabel: `实时采样 ${raw[0]?.time || "当前"}`,
+          dl: singleDl,
+          ul: singleUl,
+          total: singleDl + singleUl,
+        },
+      ];
+    }
+
+    if (mode === "hourly") {
+      if (traffic.hourlySeries.length >= 2) {
+        return traffic.hourlySeries.map((b) => ({
+          label: b.label,
+          fullLabel: `${b.fullLabel} 时段`,
+          dl: Math.max(0, Number(b.rxBytes) || 0),
+          ul: Math.max(0, Number(b.txBytes) || 0),
+          total: Math.max(0, Number(b.totalBytes) || 0),
+          peakDlMbps: Number(b.peakDlMbps) || 0,
+          peakUlMbps: Number(b.peakUlMbps) || 0,
+        }));
+      }
+      return Array.from({ length: 24 }, (_, idx) => ({
+        label: `${String(idx).padStart(2, "0")}:00`,
+        fullLabel: `${String(idx).padStart(2, "0")}:00 时段`,
+        dl: idx === 23 ? traffic.todayRxBytes : 0,
+        ul: idx === 23 ? traffic.todayTxBytes : 0,
+        total: idx === 23 ? traffic.todayTotalBytes : 0,
+      }));
+    }
+
+    if (traffic.dailySeries.length >= 2) {
+      return traffic.dailySeries.map((b) => ({
+        label: b.label,
+        fullLabel: b.fullLabel,
+        dl: Math.max(0, Number(b.rxBytes) || 0),
+        ul: Math.max(0, Number(b.txBytes) || 0),
+        total: Math.max(0, Number(b.totalBytes) || 0),
+        peakDlMbps: Number(b.peakDlMbps) || 0,
+        peakUlMbps: Number(b.peakUlMbps) || 0,
+      }));
+    }
+    return Array.from({ length: 14 }, (_, idx) => ({
+      label: `D-${13 - idx}`,
+      fullLabel: idx === 13 ? "今日" : `${13 - idx} 天前`,
+      dl: idx === 13 ? traffic.todayRxBytes : 0,
+      ul: idx === 13 ? traffic.todayTxBytes : 0,
+      total: idx === 13 ? traffic.todayTotalBytes : 0,
+    }));
+  }, [
+    mode,
+    traffic.realtimeSeries,
+    traffic.hourlySeries,
+    traffic.dailySeries,
+    traffic.dlMbps,
+    traffic.ulMbps,
+    traffic.todayRxBytes,
+    traffic.todayTxBytes,
+    traffic.todayTotalBytes,
+  ]);
+
+  const rawMax = useMemo(
+    () => Math.max(0, ...series.map((p) => Math.max(p.dl, p.ul))),
+    [series]
+  );
+
+  const yCeiling = useMemo(
+    () =>
+      mode === "realtime"
+        ? niceSpeedCeiling(Math.max(5, rawMax))
+        : niceBytesCeiling(Math.max(10 * 1048576, rawMax)),
+    [mode, rawMax]
+  );
+
+  const svgW = 1000;
+  const svgH = 260;
+  const padTop = 14;
+  const padBottom = 10;
+  const plotH = svgH - padTop - padBottom;
+
+  const { dlCoords, ulCoords, dlLine, ulLine, dlArea, ulArea } = useMemo(() => {
+    const count = Math.max(2, series.length);
+    const dPts = series.map((pt, idx) => {
+      const x = (idx / (count - 1)) * svgW;
+      const y =
+        padTop + plotH - (Math.min(yCeiling, pt.dl) / yCeiling) * plotH;
+      return { x, y };
+    });
+    const uPts = series.map((pt, idx) => {
+      const x = (idx / (count - 1)) * svgW;
+      const y =
+        padTop + plotH - (Math.min(yCeiling, pt.ul) / yCeiling) * plotH;
+      return { x, y };
+    });
+    const dL = buildMonotoneSmoothPath(dPts);
+    const uL = buildMonotoneSmoothPath(uPts);
+    const baseY = (padTop + plotH).toFixed(1);
+    return {
+      dlCoords: dPts,
+      ulCoords: uPts,
+      dlLine: dL,
+      ulLine: uL,
+      dlArea: `${dL} L${svgW},${baseY} L0,${baseY} Z`,
+      ulArea: `${uL} L${svgW},${baseY} L0,${baseY} Z`,
+    };
+  }, [series, yCeiling, plotH]);
+
+  const activeHoverIdx =
+    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < series.length
+      ? hoverIdx
+      : null;
+  const hoveredPoint =
+    activeHoverIdx !== null ? series[activeHoverIdx] : null;
+
+  const updatePointerIndex = (clientX: number) => {
+    const el = chartBoxRef.current;
+    if (!el || series.length === 0) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const idx = Math.round(ratio * (series.length - 1));
+    setHoverIdx(idx);
+  };
+
+  // X-axis ticks (5 evenly spaced labels)
+  const xTicks = useMemo(() => {
+    const n = series.length;
+    if (n <= 1) return [];
+    const indices = [
+      0,
+      Math.floor((n - 1) * 0.25),
+      Math.floor((n - 1) * 0.5),
+      Math.floor((n - 1) * 0.75),
+      n - 1,
+    ];
+    const seen = new Set<number>();
+    return indices
+      .filter((idx) => {
+        if (seen.has(idx)) return false;
+        seen.add(idx);
+        return true;
       })
-      .join(" ");
+      .map((idx) => ({
+        idx,
+        pct: (idx / (n - 1)) * 100,
+        text:
+          mode === "realtime" && idx === n - 1
+            ? "实时"
+            : series[idx]?.label || "",
+      }));
+  }, [series, mode]);
 
-  const dlLine = toPath("dl");
-  const ulLine = toPath("ul");
-  const dlArea = `${dlLine} L${w},${h} L0,${h} Z`;
+  // Mode-specific summary subtitle
+  const windowSummaryText = useMemo(() => {
+    if (mode === "realtime") {
+      return `窗口均值 ↓${traffic.avgDlMbps.toFixed(1)} / ↑${traffic.avgUlMbps.toFixed(1)} Mbps`;
+    }
+    if (mode === "hourly") {
+      const tot24 = series.reduce((acc, b) => acc + b.total, 0);
+      const maxHour = Math.max(0, ...series.map((b) => b.total));
+      return `近 24h 合计 ${formatBytesSmart(tot24)} · 单时最高 ${formatBytesSmart(maxHour)}`;
+    }
+    const tot30 = series.reduce((acc, b) => acc + b.total, 0);
+    const activeDays = Math.max(
+      1,
+      series.filter((b) => b.total > 0).length
+    );
+    return `近 30d 合计 ${formatBytesSmart(tot30)} · 活跃日均 ${formatBytesSmart(tot30 / activeDays)}`;
+  }, [mode, series, traffic.avgDlMbps, traffic.avgUlMbps]);
+
+  // LAN + Wi-Fi client traffic share
+  const wifiTotal =
+    traffic.interfaces.wifi.rxBytes + traffic.interfaces.wifi.txBytes;
+  const lanTotal =
+    traffic.interfaces.lan.rxBytes + traffic.interfaces.lan.txBytes;
+  const localDistTotal = Math.max(1, wifiTotal + lanTotal);
+  const wifiSharePct =
+    wifiTotal + lanTotal > 0
+      ? Math.round((wifiTotal / localDistTotal) * 100)
+      : 100;
+  const lanSharePct =
+    wifiTotal + lanTotal > 0 ? Math.max(0, 100 - wifiSharePct) : 0;
+
+  const planBarColor = traffic.plan.overLimit
+    ? "bg-rose-500"
+    : traffic.plan.nearLimit
+      ? "bg-amber-500"
+      : "bg-gradient-to-r from-blue-600 via-indigo-600 to-emerald-500";
 
   return (
-    <div className="mt-2.5 rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2">
-      <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-slate-500">
-        <span>实时速率波形</span>
-        <span className="font-mono tabular-nums text-slate-600">
-          会话峰值 ↓{peakDl.toFixed(1)} / ↑{peakUl.toFixed(1)} Mbps
-        </span>
+    <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.04),0_2px_6px_-1px_rgba(15,23,42,0.02)] sm:p-6">
+      {/* Top Bar: Title + Mode Switcher + Plan/Reset Controls */}
+      <div className="flex flex-col gap-3 border-b border-slate-100 pb-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-xs">
+            <Activity className="h-4.5 w-4.5" />
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[16.5px] font-extrabold tracking-tight text-slate-900">
+                全域流量监控曲线与多维统计明细
+              </h2>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 font-mono text-[11px] font-bold text-emerald-700 ring-1 ring-emerald-200/80">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                {wanIface} · 掉电持久统计
+              </span>
+            </div>
+            <p className="mt-0.5 text-[12px] font-medium text-slate-500">
+              实时 2.5s 双工速率采样 · 24 小时与 30 天历史趋势曲线 · 运营商账期与多通道分流统计
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {/* 3-Horizon Chart Switcher */}
+          <div className="inline-flex rounded-xl border border-slate-200/90 bg-slate-100/80 p-1">
+            {(
+              [
+                { id: "realtime", label: "实时速率" },
+                { id: "hourly", label: "24 小时趋势" },
+                { id: "daily", label: "30 天日账单" },
+              ] as const
+            ).map((tab) => {
+              const active = mode === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setMode(tab.id);
+                    setHoverIdx(null);
+                  }}
+                  className={`cursor-pointer rounded-lg px-3 py-1.5 text-[12px] font-extrabold transition-all ${
+                    active
+                      ? "bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/70"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={openPlanEditor}
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-bold transition ${
+              showPlanDrawer
+                ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50"
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>套餐与校准</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={openResetEditor}
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-bold transition ${
+              showResetDrawer
+                ? "border-rose-300 bg-rose-50 text-rose-700"
+                : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50"
+            }`}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>清零</span>
+          </button>
+        </div>
       </div>
-      <svg
-        viewBox={`0 0 ${w} ${h}`}
-        className="h-[34px] w-full overflow-visible"
-        preserveAspectRatio="none"
-      >
-        <defs>
-          <linearGradient id="sparkDlArea" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#3B82F6" stopOpacity="0.24" />
-            <stop offset="100%" stopColor="#3B82F6" stopOpacity="0.0" />
-          </linearGradient>
-        </defs>
-        <path d={dlArea} fill="url(#sparkDlArea)" />
-        <path
-          d={ulLine}
-          fill="none"
-          stroke="#10B981"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-          strokeDasharray="3 2"
-        />
-        <path
-          d={dlLine}
-          fill="none"
-          stroke="#2563EB"
-          strokeWidth="2.1"
-          strokeLinecap="round"
-        />
-      </svg>
-    </div>
+
+      {/* Feedback Banner */}
+      {feedback && (
+        <div
+          className={`mt-3.5 flex items-center justify-between rounded-xl border px-4 py-2.5 text-[12.5px] font-bold ${
+            feedback.ok
+              ? "border-emerald-200 bg-emerald-50/80 text-emerald-800"
+              : "border-rose-200 bg-rose-50/80 text-rose-700"
+          }`}
+        >
+          <span>{feedback.text}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="cursor-pointer text-[11.5px] font-semibold opacity-75 hover:opacity-100"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {/* Inline Drawer 1: Monthly Plan, Billing Day & Carrier Usage Calibration */}
+      {showPlanDrawer && (
+        <div className="mt-4 rounded-2xl border border-indigo-200/80 bg-gradient-to-br from-indigo-50/55 via-slate-50/70 to-white p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[13.5px] font-extrabold text-slate-900">
+              月度流量套餐、结算日与运营商已用校准
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11.5px] font-semibold text-slate-500">
+                快捷额度:
+              </span>
+              {[
+                { label: "不限量", val: "0" },
+                { label: "100G", val: "100" },
+                { label: "300G", val: "300" },
+                { label: "500G", val: "500" },
+                { label: "1000G", val: "1000" },
+                { label: "2000G", val: "2000" },
+              ].map((preset) => (
+                <button
+                  key={preset.val}
+                  type="button"
+                  onClick={() => setQuotaInput(preset.val)}
+                  className={`cursor-pointer rounded-lg border px-2 py-0.5 font-mono text-[11px] font-bold transition ${
+                    quotaInput === preset.val
+                      ? "border-indigo-600 bg-indigo-600 text-white"
+                      : "border-slate-200 bg-white text-slate-700 hover:border-indigo-300"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <label className="flex flex-col gap-1">
+              <span className="text-[11.5px] font-bold text-slate-600">
+                月度套餐总额度 (GB，0=不限量)
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={100000}
+                step="0.5"
+                value={quotaInput}
+                onChange={(e) => setQuotaInput(e.target.value)}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-[13px] font-bold text-slate-900 outline-none focus:border-indigo-500"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-[11.5px] font-bold text-slate-600">
+                每月账单结算日 (自动归档清零)
+              </span>
+              <select
+                value={billingDayInput}
+                onChange={(e) => setBillingDayInput(Number(e.target.value) || 1)}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-[13px] font-bold text-slate-900 outline-none focus:border-indigo-500"
+              >
+                {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                  <option key={d} value={d}>
+                    每月 {d} 日 00:00 结算
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-[11.5px] font-bold text-slate-600">
+                流量预警阈值 (%)
+              </span>
+              <select
+                value={warnPctInput}
+                onChange={(e) => setWarnPctInput(Number(e.target.value) || 80)}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-[13px] font-bold text-slate-900 outline-none focus:border-indigo-500"
+              >
+                {[70, 80, 85, 90, 95].map((pct) => (
+                  <option key={pct} value={pct}>
+                    达到 {pct}% 高亮预警
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-[11.5px] font-bold text-slate-600">
+                校准本月已用流量 (GB，选填)
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={100000}
+                step="0.01"
+                value={calibrateInput}
+                onChange={(e) => setCalibrateInput(e.target.value)}
+                placeholder={`当前 ${(traffic.monthTotalBytes / 1073741824).toFixed(2)} GB`}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-[13px] font-bold text-slate-900 outline-none focus:border-indigo-500"
+              />
+            </label>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11.5px] font-medium text-slate-500">
+              提示：若中途插卡，可填入掌厅 App 查询到的本月已用 GB，后续新增流量将在此基础上精准累加。
+            </span>
+            <div className="flex items-center gap-2">
+              {traffic.plan.calibrated && (
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() => handleSavePlan(true)}
+                  className="cursor-pointer rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-[12px] font-bold text-slate-700 transition hover:bg-slate-50 disabled:opacity-60"
+                >
+                  恢复设备原始实测
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => handleSavePlan(false)}
+                className="cursor-pointer rounded-xl bg-slate-900 px-4 py-2 text-[12.5px] font-bold text-white transition hover:bg-slate-800 disabled:opacity-60"
+              >
+                {actionBusy ? "正在保存..." : "保存套餐与校准"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Drawer 2: Scoped Traffic Reset */}
+      {showResetDrawer && (
+        <div className="mt-4 flex flex-col gap-2.5 rounded-2xl border border-rose-200/80 bg-rose-50/45 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="text-[13.5px] font-extrabold text-slate-900">
+              分项流量统计清零
+            </div>
+            <p className="text-[12px] font-medium text-slate-600">
+              支持仅清零本次在线会话，或独立重置今日、本月账期及全部跨重启历史账单。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => handleResetStats("session")}
+              className="cursor-pointer rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-bold text-slate-800 transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-60"
+            >
+              清零本次在线
+            </button>
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => handleResetStats("today")}
+              className="cursor-pointer rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-bold text-slate-800 transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-60"
+            >
+              清零今日流量
+            </button>
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => handleResetStats("month")}
+              className={`cursor-pointer rounded-xl border px-3 py-1.5 text-[12px] font-bold transition disabled:opacity-60 ${
+                confirmResetScope === "month"
+                  ? "border-amber-600 bg-amber-600 text-white"
+                  : "border-amber-200 bg-white text-amber-800 hover:bg-amber-50"
+              }`}
+            >
+              {confirmResetScope === "month" ? "再次点击确认清零本月" : "清零本月账期"}
+            </button>
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => handleResetStats("all")}
+              className={`cursor-pointer rounded-xl border px-3 py-1.5 text-[12px] font-bold transition disabled:opacity-60 ${
+                confirmResetScope === "all"
+                  ? "border-rose-600 bg-rose-600 text-white"
+                  : "border-rose-200 bg-white text-rose-700 hover:bg-rose-50"
+              }`}
+            >
+              {confirmResetScope === "all" ? "确认清空全部历史" : "全部历史清零"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main 12-Column Analytics Body */}
+      <div className="mt-4 grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* LEFT 8 COLS: Live Speed Header + Multi-Horizon Interactive Curve + 4-Period Ledger */}
+        <div className="flex flex-col justify-between gap-4 lg:col-span-8">
+          {/* Speed & Horizon Summary Strip */}
+          <div className="grid grid-cols-2 gap-3 rounded-2xl border border-slate-100 bg-slate-50/75 p-3.5 sm:grid-cols-3">
+            <div className="border-r border-slate-200/75 pr-2">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-bold text-slate-500">
+                <span className="h-2 w-2 rounded-full bg-blue-600" />
+                <ArrowDownLeft className="h-3.5 w-3.5 text-blue-600" />
+                <span>实时下行速率</span>
+              </div>
+              <div className="mt-0.5 flex items-baseline gap-1 tabular-nums">
+                <span className="font-mono text-[24px] font-black tracking-tight text-slate-900 sm:text-[26px]">
+                  {traffic.dlMbps.toFixed(1)}
+                </span>
+                <span className="text-[12px] font-bold text-slate-500">
+                  Mbps
+                </span>
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] font-semibold text-slate-500 tabular-nums">
+                会话峰值 ↓{traffic.peakDlMbps.toFixed(1)} Mbps
+              </div>
+            </div>
+
+            <div className="pl-1 sm:border-r sm:border-slate-200/75 sm:pr-2">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-bold text-slate-500">
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                <ArrowUpRight className="h-3.5 w-3.5 text-emerald-600" />
+                <span>实时上行速率</span>
+              </div>
+              <div className="mt-0.5 flex items-baseline gap-1 tabular-nums">
+                <span className="font-mono text-[24px] font-black tracking-tight text-slate-900 sm:text-[26px]">
+                  {traffic.ulMbps.toFixed(1)}
+                </span>
+                <span className="text-[12px] font-bold text-slate-500">
+                  Mbps
+                </span>
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] font-semibold text-slate-500 tabular-nums">
+                会话峰值 ↑{traffic.peakUlMbps.toFixed(1)} Mbps
+              </div>
+            </div>
+
+            <div className="col-span-2 flex flex-col justify-between border-t border-slate-200/70 pt-2.5 sm:col-span-1 sm:border-t-0 sm:pt-0 sm:pl-1">
+              <div className="flex items-center justify-between text-[11.5px] font-bold text-slate-500">
+                <span>
+                  {mode === "realtime"
+                    ? "实时采样窗口"
+                    : mode === "hourly"
+                      ? "24 小时趋势汇总"
+                      : "30 天账单汇总"}
+                </span>
+                <span className="font-mono text-[10.5px] font-bold text-indigo-600">
+                  {series.length} 采样点
+                </span>
+              </div>
+              <div className="mt-1 font-mono text-[13px] font-extrabold text-slate-900 tabular-nums">
+                {windowSummaryText}
+              </div>
+              <div className="mt-0.5 flex items-center gap-3 text-[11px] font-semibold text-slate-500">
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-block h-2 w-3 rounded-xs bg-blue-600" />
+                  下行曲线
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-block h-2 w-3 rounded-xs bg-emerald-500" />
+                  上行曲线
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* High-DPI Interactive Dual-Curve SVG Canvas */}
+          <div className="rounded-2xl border border-slate-200/75 bg-gradient-to-b from-slate-50/50 to-white px-3 pt-3 pb-2.5 sm:px-4">
+            <div className="grid grid-cols-[44px_1fr] gap-2">
+              {/* Crisp HTML Y-Axis Labels */}
+              <div className="flex h-[204px] flex-col justify-between py-1 text-right font-mono text-[10.5px] font-bold text-slate-400 tabular-nums select-none sm:h-[220px]">
+                {[1, 0.66, 0.33, 0].map((ratio) => {
+                  const val = yCeiling * ratio;
+                  return (
+                    <span key={ratio}>
+                      {mode === "realtime"
+                        ? formatAxisRate(val)
+                        : formatAxisVolume(val)}
+                    </span>
+                  );
+                })}
+              </div>
+
+              {/* Interactive Plot Area */}
+              <div
+                ref={chartBoxRef}
+                onMouseMove={(e) => updatePointerIndex(e.clientX)}
+                onMouseLeave={() => setHoverIdx(null)}
+                onTouchStart={(e) => {
+                  if (e.touches[0]) updatePointerIndex(e.touches[0].clientX);
+                }}
+                onTouchMove={(e) => {
+                  if (e.touches[0]) updatePointerIndex(e.touches[0].clientX);
+                }}
+                onTouchEnd={() => setHoverIdx(null)}
+                className="relative h-[204px] w-full cursor-crosshair select-none sm:h-[220px]"
+              >
+                <svg
+                  viewBox={`0 0 ${svgW} ${svgH}`}
+                  preserveAspectRatio="none"
+                  className="h-full w-full overflow-visible"
+                >
+                  <defs>
+                    <linearGradient
+                      id="air6DlCurveFill"
+                      x1="0"
+                      y1="0"
+                      x2="0"
+                      y2="1"
+                    >
+                      <stop offset="0%" stopColor="#2563EB" stopOpacity="0.28" />
+                      <stop
+                        offset="75%"
+                        stopColor="#3B82F6"
+                        stopOpacity="0.06"
+                      />
+                      <stop
+                        offset="100%"
+                        stopColor="#3B82F6"
+                        stopOpacity="0.0"
+                      />
+                    </linearGradient>
+                    <linearGradient
+                      id="air6UlCurveFill"
+                      x1="0"
+                      y1="0"
+                      x2="0"
+                      y2="1"
+                    >
+                      <stop offset="0%" stopColor="#10B981" stopOpacity="0.22" />
+                      <stop
+                        offset="80%"
+                        stopColor="#10B981"
+                        stopOpacity="0.04"
+                      />
+                      <stop
+                        offset="100%"
+                        stopColor="#10B981"
+                        stopOpacity="0.0"
+                      />
+                    </linearGradient>
+                  </defs>
+
+                  {/* Horizontal Reference Gridlines */}
+                  {[0, 0.3333, 0.6667, 1].map((r) => {
+                    const gy = padTop + plotH - r * plotH;
+                    return (
+                      <line
+                        key={r}
+                        x1={0}
+                        y1={gy}
+                        x2={svgW}
+                        y2={gy}
+                        stroke={r === 0 ? "#CBD5E1" : "#E2E8F0"}
+                        strokeDasharray={r === 0 ? undefined : "4 4"}
+                        strokeWidth="1"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    );
+                  })}
+
+                  {/* Smooth Area Fills */}
+                  <path d={ulArea} fill="url(#air6UlCurveFill)" />
+                  <path d={dlArea} fill="url(#air6DlCurveFill)" />
+
+                  {/* Smooth Monotone Cubic Strokes */}
+                  <path
+                    d={ulLine}
+                    fill="none"
+                    stroke="#10B981"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  <path
+                    d={dlLine}
+                    fill="none"
+                    stroke="#2563EB"
+                    strokeWidth="2.5"
+                    strokeLinecap="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                </svg>
+
+                {/* Hover Crosshair, Glowing Point Markers & Floating Glass Tooltip */}
+                {activeHoverIdx !== null &&
+                  hoveredPoint &&
+                  dlCoords[activeHoverIdx] &&
+                  ulCoords[activeHoverIdx] && (() => {
+                    const xPct = (dlCoords[activeHoverIdx].x / svgW) * 100;
+                    const dlYPct = (dlCoords[activeHoverIdx].y / svgH) * 100;
+                    const ulYPct = (ulCoords[activeHoverIdx].y / svgH) * 100;
+                    const alignRight = xPct > 64;
+                    return (
+                      <>
+                        <div
+                          style={{ left: `${xPct}%` }}
+                          className="pointer-events-none absolute top-0 bottom-0 w-px bg-indigo-400/80"
+                        />
+                        <div
+                          style={{ left: `${xPct}%`, top: `${ulYPct}%` }}
+                          className="pointer-events-none absolute h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-emerald-500 shadow-sm"
+                        />
+                        <div
+                          style={{ left: `${xPct}%`, top: `${dlYPct}%` }}
+                          className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-blue-600 shadow-sm"
+                        />
+                        <div
+                          style={{
+                            left: alignRight ? undefined : `${Math.max(2, xPct + 2)}%`,
+                            right: alignRight
+                              ? `${Math.max(2, 100 - xPct + 2)}%`
+                              : undefined,
+                          }}
+                          className="pointer-events-none absolute top-2 z-10 min-w-[168px] rounded-xl border border-slate-200/95 bg-white/95 px-3 py-2 shadow-lg backdrop-blur-xs"
+                        >
+                          <div className="border-b border-slate-100 pb-1 font-mono text-[11px] font-extrabold text-slate-800">
+                            {hoveredPoint.fullLabel}
+                          </div>
+                          <div className="mt-1.5 flex flex-col gap-1 font-mono text-[11.5px] tabular-nums">
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="inline-flex items-center gap-1 font-sans text-[11px] font-bold text-slate-600">
+                                <span className="h-2 w-2 rounded-full bg-blue-600" />
+                                下行
+                              </span>
+                              <span className="font-extrabold text-blue-700">
+                                {mode === "realtime"
+                                  ? `${hoveredPoint.dl.toFixed(1)} Mbps`
+                                  : formatBytesSmart(hoveredPoint.dl)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="inline-flex items-center gap-1 font-sans text-[11px] font-bold text-slate-600">
+                                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                                上行
+                              </span>
+                              <span className="font-extrabold text-emerald-700">
+                                {mode === "realtime"
+                                  ? `${hoveredPoint.ul.toFixed(1)} Mbps`
+                                  : formatBytesSmart(hoveredPoint.ul)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-3 border-t border-slate-100 pt-1 text-[11px]">
+                              <span className="font-sans font-bold text-slate-500">
+                                {mode === "realtime" ? "并发总速率" : "时段合计"}
+                              </span>
+                              <span className="font-extrabold text-slate-900">
+                                {mode === "realtime"
+                                  ? `${hoveredPoint.total.toFixed(1)} Mbps`
+                                  : formatBytesSmart(hoveredPoint.total)}
+                              </span>
+                            </div>
+                            {mode !== "realtime" &&
+                              (hoveredPoint.peakDlMbps || 0) > 0 && (
+                                <div className="flex items-center justify-between gap-3 text-[10.5px] text-slate-500">
+                                  <span className="font-sans">峰值速率</span>
+                                  <span>
+                                    ↓{(hoveredPoint.peakDlMbps || 0).toFixed(1)}{" "}
+                                    Mbps
+                                  </span>
+                                </div>
+                              )}
+                          </div>
+                        </div>
+                      </>
+                    );
+                  })()}
+              </div>
+            </div>
+
+            {/* Crisp HTML X-Axis Labels */}
+            <div className="mt-1.5 grid grid-cols-[44px_1fr] gap-2">
+              <div />
+              <div className="relative h-4 font-mono text-[10.5px] font-semibold text-slate-400 tabular-nums select-none">
+                {xTicks.map((t, i) => (
+                  <span
+                    key={t.idx}
+                    style={{
+                      left: `${t.pct}%`,
+                      transform:
+                        i === 0
+                          ? "translateX(0%)"
+                          : i === xTicks.length - 1
+                            ? "translateX(-100%)"
+                            : "translateX(-50%)",
+                    }}
+                    className={`absolute top-0 whitespace-nowrap ${
+                      i === xTicks.length - 1 && mode === "realtime"
+                        ? "font-bold text-emerald-600"
+                        : ""
+                    }`}
+                  >
+                    {t.text}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* 4-Period Traffic Ledger Strip */}
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            {/* 1. Current Session */}
+            <div className="rounded-xl border border-slate-200/75 bg-slate-50/70 p-3">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11.5px] font-bold text-slate-500">
+                  本次在线
+                </span>
+                <span className="truncate font-mono text-[10px] font-bold text-slate-400">
+                  {uptimeStr}
+                </span>
+              </div>
+              <div className="mt-1 font-mono text-[18px] font-black tracking-tight text-slate-900 tabular-nums">
+                {formatBytesSmart(traffic.sessionTotalBytes)}
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] font-semibold text-slate-500 tabular-nums">
+                <span className="text-blue-600">
+                  ↓{formatBytesSmart(traffic.sessionRxBytes)}
+                </span>
+                <span className="text-emerald-600">
+                  ↑{formatBytesSmart(traffic.sessionTxBytes)}
+                </span>
+              </div>
+            </div>
+
+            {/* 2. Today */}
+            <div className="rounded-xl border border-slate-200/75 bg-slate-50/70 p-3">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11.5px] font-bold text-slate-500">
+                  今日已用
+                </span>
+                <span className="font-mono text-[10px] font-bold text-blue-600 tabular-nums">
+                  {traffic.yesterdayTotalBytes > 0
+                    ? `昨日 ${formatBytesSmart(traffic.yesterdayTotalBytes)}`
+                    : `峰值 ↓${traffic.todayPeakDlMbps.toFixed(0)}M`}
+                </span>
+              </div>
+              <div className="mt-1 font-mono text-[18px] font-black tracking-tight text-slate-900 tabular-nums">
+                {formatBytesSmart(traffic.todayTotalBytes)}
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] font-semibold text-slate-500 tabular-nums">
+                <span className="text-blue-600">
+                  ↓{formatBytesSmart(traffic.todayRxBytes)}
+                </span>
+                <span className="text-emerald-600">
+                  ↑{formatBytesSmart(traffic.todayTxBytes)}
+                </span>
+              </div>
+            </div>
+
+            {/* 3. Current Billing Cycle / Month */}
+            <div className="rounded-xl border border-indigo-200/70 bg-indigo-50/35 p-3">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11.5px] font-bold text-indigo-900">
+                  本月账期
+                </span>
+                <span className="font-mono text-[10px] font-bold text-indigo-600">
+                  {traffic.plan.calibrated
+                    ? "含校准"
+                    : `${traffic.plan.billingDay}日结算`}
+                </span>
+              </div>
+              <div className="mt-1 font-mono text-[18px] font-black tracking-tight text-slate-900 tabular-nums">
+                {formatBytesSmart(traffic.monthTotalBytes)}
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] font-semibold text-slate-500 tabular-nums">
+                <span className="text-blue-600">
+                  ↓{formatBytesSmart(traffic.monthRxBytes)}
+                </span>
+                <span className="text-emerald-600">
+                  ↑{formatBytesSmart(traffic.monthTxBytes)}
+                </span>
+              </div>
+            </div>
+
+            {/* 4. Lifetime Cumulative */}
+            <div className="rounded-xl border border-slate-200/75 bg-slate-50/70 p-3">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11.5px] font-bold text-slate-500">
+                  历史累计
+                </span>
+                <span className="font-mono text-[10px] font-bold text-slate-400 tabular-nums">
+                  {traffic.sinceDate !== "--"
+                    ? traffic.sinceDate.slice(5) + "起"
+                    : "持久记录"}
+                </span>
+              </div>
+              <div className="mt-1 font-mono text-[18px] font-black tracking-tight text-slate-900 tabular-nums">
+                {formatBytesSmart(traffic.grandTotalBytes)}
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] font-semibold text-slate-500 tabular-nums">
+                <span className="text-blue-600">
+                  ↓{formatBytesSmart(traffic.totalRxBytes)}
+                </span>
+                <span className="text-emerald-600">
+                  ↑{formatBytesSmart(traffic.totalTxBytes)}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* RIGHT 4 COLS: Monthly Plan Progress + Multi-Interface Breakdown + NAT Conntrack & Top Clients */}
+        <div className="flex flex-col justify-between gap-3.5 lg:col-span-4">
+          {/* Sub-Card A: Monthly Quota & Billing Cycle */}
+          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/65 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[13.5px] font-extrabold text-slate-900">
+                <BarChart3 className="h-4 w-4 text-indigo-600" />
+                <span>月度套餐与账期看板</span>
+              </div>
+              <button
+                type="button"
+                onClick={openPlanEditor}
+                className="cursor-pointer font-mono text-[11px] font-bold text-indigo-600 hover:text-indigo-700"
+              >
+                {traffic.plan.quotaGb > 0
+                  ? `总额 ${traffic.plan.quotaGb} GB`
+                  : "设置套餐 →"}
+              </button>
+            </div>
+
+            {traffic.plan.quotaGb > 0 ? (
+              <div className="mt-2.5">
+                <div className="flex items-baseline justify-between font-mono text-[12px] tabular-nums">
+                  <span className="font-extrabold text-slate-900">
+                    已用 {formatBytesSmart(traffic.plan.usedBytes)}
+                  </span>
+                  <span
+                    className={`font-extrabold ${
+                      traffic.plan.overLimit
+                        ? "text-rose-600"
+                        : traffic.plan.nearLimit
+                          ? "text-amber-600"
+                          : "text-indigo-600"
+                    }`}
+                  >
+                    {traffic.plan.usedPct.toFixed(1)}%
+                  </span>
+                </div>
+                <div className="mt-1.5 h-2.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                  <div
+                    style={{
+                      width: `${Math.max(2, Math.min(100, traffic.plan.usedPct))}%`,
+                    }}
+                    className={`h-full rounded-full transition-all duration-300 ${planBarColor}`}
+                  />
+                </div>
+                <div className="mt-2.5 grid grid-cols-3 gap-1.5 text-center font-mono text-[11px] tabular-nums">
+                  <div className="rounded-lg border border-slate-200/75 bg-white px-2 py-1.5">
+                    <div className="font-sans text-[10px] font-semibold text-slate-400">
+                      剩余可用
+                    </div>
+                    <div className="mt-0.5 font-extrabold text-emerald-600">
+                      {formatBytesSmart(traffic.plan.remainBytes)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-200/75 bg-white px-2 py-1.5">
+                    <div className="font-sans text-[10px] font-semibold text-slate-400">
+                      距结算日
+                    </div>
+                    <div className="mt-0.5 font-extrabold text-slate-800">
+                      {traffic.plan.daysLeft} 天
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-200/75 bg-white px-2 py-1.5">
+                    <div className="font-sans text-[10px] font-semibold text-slate-400">
+                      日均可用
+                    </div>
+                    <div className="mt-0.5 font-extrabold text-indigo-600">
+                      {formatBytesSmart(traffic.plan.dailyAvailBytes)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-2.5 rounded-xl border border-slate-200/75 bg-white px-3 py-2.5">
+                <div className="flex items-center justify-between text-[12px]">
+                  <span className="font-bold text-slate-700">
+                    当前为不限流量统计模式
+                  </span>
+                  <span className="font-mono text-[11px] font-bold text-emerald-600">
+                    距下期 {traffic.plan.daysLeft} 天
+                  </span>
+                </div>
+                <div className="mt-1 font-mono text-[11px] text-slate-500 tabular-nums">
+                  账期范围:{" "}
+                  {traffic.plan.cycleStart !== "--"
+                    ? `${traffic.plan.cycleStart.slice(5)} ~ ${traffic.plan.cycleEnd.slice(5)}`
+                    : `每月 ${traffic.plan.billingDay} 日自动归档`}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Sub-Card B: Multi-Channel Interface Traffic Breakdown */}
+          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/65 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[13.5px] font-extrabold text-slate-900">
+                <Layers className="h-4 w-4 text-blue-600" />
+                <span>多通道收发分流明细</span>
+              </div>
+              <span className="font-mono text-[10.5px] font-bold text-slate-500 tabular-nums">
+                无线 {wifiSharePct}% / 有线 {lanSharePct}%
+              </span>
+            </div>
+
+            <div className="mt-2 flex h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+              <div
+                style={{ width: `${wifiSharePct}%` }}
+                className="h-full bg-indigo-500"
+              />
+              <div
+                style={{ width: `${lanSharePct}%` }}
+                className="h-full bg-emerald-500"
+              />
+            </div>
+
+            <div className="mt-2.5 flex flex-col gap-2 font-mono text-[11.5px] tabular-nums">
+              <div className="flex items-center justify-between rounded-xl border border-slate-200/70 bg-white px-3 py-2">
+                <div>
+                  <div className="font-sans text-[12px] font-bold text-slate-800">
+                    5G 蜂窝广域网 ({traffic.interfaces.wan.iface})
+                  </div>
+                  <div className="text-[10.5px] text-slate-400">
+                    {(
+                      traffic.interfaces.wan.rxPkts +
+                      traffic.interfaces.wan.txPkts
+                    ).toLocaleString()}{" "}
+                    数据包
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="font-extrabold text-blue-600">
+                    ↓{formatBytesSmart(traffic.interfaces.wan.rxBytes)}
+                  </div>
+                  <div className="text-[10.5px] font-bold text-emerald-600">
+                    ↑{formatBytesSmart(traffic.interfaces.wan.txBytes)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between rounded-xl border border-slate-200/70 bg-white px-3 py-2">
+                <div>
+                  <div className="font-sans text-[12px] font-bold text-slate-800">
+                    Wi-Fi 7 无线局域网
+                  </div>
+                  <div className="text-[10.5px] text-slate-400">
+                    MT7990 无线下发与上传
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="font-extrabold text-indigo-600">
+                    ↓{formatBytesSmart(traffic.interfaces.wifi.rxBytes)}
+                  </div>
+                  <div className="text-[10.5px] font-bold text-slate-600">
+                    ↑{formatBytesSmart(traffic.interfaces.wifi.txBytes)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between rounded-xl border border-slate-200/70 bg-white px-3 py-2">
+                <div>
+                  <div className="font-sans text-[12px] font-bold text-slate-800">
+                    双千兆有线交换机
+                  </div>
+                  <div className="text-[10.5px] text-slate-400">
+                    MT7531AE 有线下发与上传
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="font-extrabold text-slate-800">
+                    ↓{formatBytesSmart(traffic.interfaces.lan.rxBytes)}
+                  </div>
+                  <div className="text-[10.5px] font-bold text-slate-500">
+                    ↑{formatBytesSmart(traffic.interfaces.lan.txBytes)}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Sub-Card C: NAT Conntrack & Top Active Terminals */}
+          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/65 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[13.5px] font-extrabold text-slate-900">
+                <Gauge className="h-4 w-4 text-emerald-600" />
+                <span>NAT 并发会话与活跃终端</span>
+              </div>
+              <span className="font-mono text-[11px] font-extrabold text-slate-700 tabular-nums">
+                {traffic.connections.total} / {traffic.connections.max}
+              </span>
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] font-bold tabular-nums">
+              <span className="rounded-md bg-blue-100/80 px-2 py-0.5 text-blue-800">
+                TCP {traffic.connections.tcp}
+              </span>
+              <span className="rounded-md bg-emerald-100/80 px-2 py-0.5 text-emerald-800">
+                UDP {traffic.connections.udp}
+              </span>
+              {traffic.connections.other > 0 && (
+                <span className="rounded-md bg-slate-200/80 px-2 py-0.5 text-slate-700">
+                  其他 {traffic.connections.other}
+                </span>
+              )}
+            </div>
+
+            <div className="mt-2.5 flex flex-col gap-1.5">
+              {traffic.topClients.length > 0 ? (
+                traffic.topClients.slice(0, 3).map((client) => (
+                  <button
+                    key={client.ip}
+                    type="button"
+                    onClick={onJumpClients}
+                    className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-slate-200/70 bg-white px-2.5 py-1.5 text-left transition hover:border-indigo-300"
+                  >
+                    <div className="min-w-0 pr-2">
+                      <div className="flex items-center gap-1.5">
+                        <Wifi
+                          className={`h-3 w-3 shrink-0 ${
+                            client.isWireless
+                              ? "text-indigo-600"
+                              : "text-emerald-600"
+                          }`}
+                        />
+                        <span className="truncate text-[12px] font-bold text-slate-800">
+                          {client.name}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[10.5px] text-slate-400 tabular-nums">
+                        {client.ip} · {client.conns} 会话
+                      </div>
+                    </div>
+                    <div className="shrink-0 text-right font-mono text-[10.5px] font-bold tabular-nums">
+                      <div className="text-blue-600">
+                        ↓{formatBytesSmart(client.rxBytes)}
+                      </div>
+                      <div className="text-emerald-600">
+                        ↑{formatBytesSmart(client.txBytes)}
+                      </div>
+                    </div>
+                  </button>
+                ))
+              ) : (
+                <div className="rounded-xl border border-dashed border-slate-200 bg-white/70 px-3 py-2.5 text-center text-[11.5px] font-medium text-slate-400">
+                  当前暂无活跃局域网并发数据流
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   );
 }
 
 export function OverviewView({ telemetry }: { telemetry: RouterTelemetry }) {
   const { setActiveTab, setRfSubTab, setAdvSubMenu } = useConsoleStore();
   const queryClient = useQueryClient();
-  const { modem, wifi, clientCounts, mihomo, lan, system, throughputHistory } =
+  const { modem, wifi, clientCounts, mihomo, lan, system, traffic } =
     telemetry;
 
   const [pinInput, setPinInput] = useState("");
@@ -819,80 +2235,143 @@ export function OverviewView({ telemetry }: { telemetry: RouterTelemetry }) {
       </section>
 
       {/* =====================================================================
-          ROW 2: 3-COLUMN CORE TELEMETRY BENTO CARDS
+          ROW 2: FULL-WIDTH TRAFFIC CURVE CHART & DETAILED STATISTICS CENTER
+         ===================================================================== */}
+      <TrafficAnalyticsCenter
+        traffic={traffic}
+        wanIface={modem.wanIface || "ccmni2"}
+        uptimeStr={system.uptimeStr}
+        onJumpClients={() => setActiveTab("mihomo")}
+      />
+
+      {/* =====================================================================
+          ROW 3: 3-COLUMN CORE HARDWARE, RF & WI-FI 7 BENTO CARDS
          ===================================================================== */}
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        {/* CARD 1: Real-time Network Speed, Sparkline & Session Traffic */}
+        {/* CARD 1: WAN Bearer, System Load, Thermal & Dual Gigabit LAN Health */}
         <div className="flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-5 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.04)]">
           <div>
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-[16px] font-extrabold tracking-tight text-slate-900">
-                实时网络速率与流量统计
+                广域网承载与整机运行状态
               </h2>
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 font-mono text-[11px] font-bold text-emerald-700 ring-1 ring-emerald-200/80">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                {modem.wanIface || "ccmni2"}
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("bandlock");
+                  setAdvSubMenu("system");
+                }}
+                className="cursor-pointer text-[12px] font-bold text-indigo-600 transition hover:text-indigo-700"
+              >
+                系统管理 →
+              </button>
+            </div>
+
+            <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/90 px-3.5 py-2.5 text-[12.5px]">
+              <div className="flex items-center gap-2 min-w-0">
+                <Cpu className="h-4 w-4 shrink-0 text-indigo-600" />
+                <span className="truncate font-mono font-extrabold text-slate-900 tabular-nums">
+                  {ipv4Clean}
+                </span>
+              </div>
+              <span className="shrink-0 font-mono text-[11px] font-bold text-indigo-600">
+                APN {modem.apn || "自动"} · MTU {modem.wanMtu || 1500}
               </span>
             </div>
 
-            <div className="mt-3 grid grid-cols-2 gap-3 rounded-xl border border-slate-100 bg-slate-50/75 p-3">
-              <div className="border-r border-slate-200/80 pr-2">
-                <div className="flex items-center gap-1 text-[12px] font-bold text-slate-500">
-                  <ArrowDownLeft className="h-3.5 w-3.5 text-blue-600" />
-                  <span>实时下行速率</span>
+            <div className="mt-3.5 flex flex-col gap-2.5">
+              {/* CPU & Memory Progress */}
+              <div className="rounded-xl border border-slate-100 bg-slate-50/75 px-3.5 py-2.5">
+                <div className="flex items-center justify-between text-[12px]">
+                  <span className="font-bold text-slate-700">
+                    T830 四核 CPU 负载
+                  </span>
+                  <span className="font-mono font-extrabold text-slate-900 tabular-nums">
+                    {system.cpuPct.toFixed(1)}% · 负载{" "}
+                    {system.loadAvg.split("/")[0]?.trim() || "0.10"}
+                  </span>
                 </div>
-                <div className="mt-0.5 flex items-baseline gap-1 tabular-nums">
-                  <span className="font-mono text-[24px] font-black tracking-tight text-slate-900">
-                    {modem.dlMbps.toFixed(1)}
-                  </span>
-                  <span className="text-[12.5px] font-bold text-slate-500">
-                    Mbps
-                  </span>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                  <div
+                    style={{
+                      width: `${Math.max(3, Math.min(100, system.cpuPct))}%`,
+                    }}
+                    className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                  />
                 </div>
               </div>
 
-              <div className="pl-1">
-                <div className="flex items-center gap-1 text-[12px] font-bold text-slate-500">
-                  <ArrowUpRight className="h-3.5 w-3.5 text-emerald-600" />
-                  <span>实时上行速率</span>
-                </div>
-                <div className="mt-0.5 flex items-baseline gap-1 tabular-nums">
-                  <span className="font-mono text-[24px] font-black tracking-tight text-slate-900">
-                    {modem.ulMbps.toFixed(1)}
+              <div className="rounded-xl border border-slate-100 bg-slate-50/75 px-3.5 py-2.5">
+                <div className="flex items-center justify-between text-[12px]">
+                  <span className="font-bold text-slate-700">
+                    运行内存占用 (RAM)
                   </span>
-                  <span className="text-[12.5px] font-bold text-slate-500">
-                    Mbps
+                  <span className="font-mono font-extrabold text-slate-900 tabular-nums">
+                    {system.ramUsedMb} / {system.ramTotalMb} MB (
+                    {system.ramPct.toFixed(0)}%)
                   </span>
                 </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                  <div
+                    style={{
+                      width: `${Math.max(4, Math.min(100, system.ramPct))}%`,
+                    }}
+                    className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+                  />
+                </div>
+              </div>
+
+              {/* 4-Zone Thermal Strip */}
+              <div className="grid grid-cols-4 gap-1.5 text-center font-mono text-[11px] tabular-nums">
+                {[
+                  { label: "SoC", val: system.temps.socC },
+                  { label: "基带", val: system.temps.modemC },
+                  { label: "功放", val: system.temps.paC },
+                  { label: "Wi-Fi", val: system.temps.wifiC },
+                ].map((z) => (
+                  <div
+                    key={z.label}
+                    className="rounded-lg border border-slate-100 bg-slate-50/75 px-1.5 py-1.5"
+                  >
+                    <div className="font-sans text-[10px] font-semibold text-slate-400">
+                      {z.label}
+                    </div>
+                    <div className="mt-0.5 font-extrabold text-slate-800">
+                      {z.val.toFixed(0)}°C
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
-
-            <MiniThroughputSparkline
-              points={throughputHistory}
-              peakDl={modem.peakDlMbps}
-              peakUl={modem.peakUlMbps}
-            />
           </div>
 
           <div className="mt-3 flex flex-col gap-2 border-t border-slate-100 pt-3 text-[13px]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-slate-500">本次在线流量</span>
-              <span className="font-mono font-extrabold text-slate-900 tabular-nums">
-                ↓{modem.rxGb.toFixed(2)}G / ↑{modem.txGb.toFixed(2)}G (共{" "}
-                {modem.totalGb.toFixed(2)} GB)
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-slate-500">蜂窝 WAN 地址</span>
-              <span className="font-mono font-bold text-indigo-600 tabular-nums">
-                {ipv4Clean} · {modem.apn}
-              </span>
-            </div>
             <div className="flex items-center justify-between gap-2">
               <span className="font-medium text-slate-500">连续运行时间</span>
               <span className="font-mono font-bold text-slate-800 tabular-nums">
                 {system.uptimeStr}
               </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-slate-500">双千兆有线网口</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("bandlock");
+                  setAdvSubMenu("lan");
+                }}
+                className="cursor-pointer font-mono font-bold text-indigo-600 tabular-nums hover:text-indigo-700"
+              >
+                {lan.ports
+                  .map((p, idx) =>
+                    p.linkUp
+                      ? `LAN${idx + 1} ${p.speedMbps >= 1000 ? "1Gbps" : `${p.speedMbps}M`}`
+                      : !p.enabled
+                        ? `LAN${idx + 1} 已关`
+                        : `LAN${idx + 1} 空闲`
+                  )
+                  .join(" · ")}
+              </button>
             </div>
           </div>
         </div>
