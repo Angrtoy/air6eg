@@ -1,0 +1,258 @@
+#!/bin/sh
+# Front panel status LEDs for Air6 (aw9523 GPIO LEDs) and the LAN port LEDs.
+#
+#   power  : red while booting, green once the system is up
+#   status : system state (green when up)
+#   wifi   : factory WiFi LED model -
+#              off (no band up)  -> all off
+#              wifi on           -> green solid   (2.4G/5G; 6G -> blue)
+#              error / no radio   -> red
+#            (WPS blink removed)
+#   sim    : green = SIM ready/cfun1, red otherwise   (mipc_wan_cli --show_sim_status)
+#   lte    : red = not registered, green = 4G, blue = 5G (mipc_wan_cli --nw_show_register_rat)
+#   lan1/2 : down -> off, 100M -> red, 1000M+ -> green
+
+LEDS=/sys/class/leds
+CACHE=/tmp/.led_status
+
+mkdir -p "$CACHE" 2>/dev/null
+
+led_flag() {
+	local v
+	v=$(uci -q get "led_status.config.$1" 2>/dev/null)
+	[ "$v" = "0" ] && echo 0 || echo 1
+}
+
+led_num() {
+	local v
+	v=$(uci -q get "led_status.config.$1" 2>/dev/null)
+	case "$v" in
+		''|*[!0-9]*) echo "$2" ;;
+		*) [ "$v" -ge 1 ] && echo "$v" || echo "$2" ;;
+	esac
+}
+
+EN_WIFI=$(led_flag wifi)
+EN_SIM=$(led_flag sim)
+EN_LTE=$(led_flag lte)
+EN_LAN=$(led_flag lan)
+EN_POWER=$(led_flag power)
+EN_STATUS=$(led_flag status)
+
+led_sysfs() {
+	case "$1" in
+		aw9523:power:red)   echo power_red ;;
+		aw9523:power:green) echo power_green ;;
+		aw9523:status:green) echo status_green ;;
+		aw9523:wifi:red)    echo wifi_red ;;
+		aw9523:wifi:green)  echo wifi_green ;;
+		aw9523:wifi:blue)   echo wifi_blue ;;
+		aw9523:sim:red)     echo sim_red ;;
+		aw9523:sim:green)   echo sim_green ;;
+		aw9523:lte:red)     echo lte_red ;;
+		aw9523:lte:green)   echo lte_green ;;
+		aw9523:lte:blue)    echo lte_blue ;;
+		aw9523:lan1:red)    echo lan1_red ;;
+		aw9523:lan1:green)  echo lan1_green ;;
+		aw9523:lan2:red)    echo lan2_red ;;
+		aw9523:lan2:green)  echo lan2_green ;;
+		aw9523:level:red)   echo lv1_red ;;
+		aw9523:level:1)     echo lv1_blue ;;
+		aw9523:level:2)     echo lv2_blue ;;
+		aw9523:level:3)     echo lv3_blue ;;
+		*)                  echo "$1" ;;
+	esac
+}
+
+led_apply() {
+	local name spec="$2" cur f rest on off max
+
+	name=$(led_sysfs "$1")
+	[ -e "$LEDS/$name/brightness" ] || return 0
+
+	f="$CACHE/$name"
+	[ -f "$f" ] && read -r cur < "$f"
+	[ "$cur" = "$spec" ] && return 0
+	echo "$spec" > "$f"
+
+	case "$spec" in
+	off)
+		echo none > "$LEDS/$name/trigger"
+		echo 0 > "$LEDS/$name/brightness"
+		;;
+	on)
+		echo none > "$LEDS/$name/trigger"
+		max=$(cat "$LEDS/$name/max_brightness" 2>/dev/null)
+		[ -n "$max" ] && [ "$max" -gt 0 ] 2>/dev/null || max=1
+		echo "$max" > "$LEDS/$name/brightness"
+		;;
+	blink:*)
+		rest=${spec#blink:}
+		on=${rest%%:*}
+		off=${rest##*:}
+		echo timer > "$LEDS/$name/trigger"
+		max=$(cat "$LEDS/$name/max_brightness" 2>/dev/null)
+		[ -n "$max" ] && [ "$max" -gt 0 ] 2>/dev/null || max=1
+		echo "$max" > "$LEDS/$name/brightness"
+		echo "$on" > "$LEDS/$name/delay_on"
+		echo "$off" > "$LEDS/$name/delay_off"
+		;;
+	esac
+}
+
+iface_up() {
+	local st
+	read -r st < "/sys/class/net/$1/operstate" 2>/dev/null
+	[ "$st" = "up" ]
+}
+
+wifi_update() {
+	local g=0 b=0 any=0
+
+	if [ "$EN_WIFI" != "1" ]; then
+		led_apply "aw9523:wifi:green" off
+		led_apply "aw9523:wifi:blue" off
+		led_apply "aw9523:wifi:red" off
+		return
+	fi
+
+	iface_up ra0  && { any=1; g=1; }
+	iface_up rai0 && { any=1; g=1; }
+	iface_up rax0 && { any=1; b=1; }
+
+	if [ "$any" = "0" ]; then
+		led_apply "aw9523:wifi:green" off
+		led_apply "aw9523:wifi:blue" off
+		led_apply "aw9523:wifi:red" on
+	else
+		led_apply "aw9523:wifi:green" "$([ "$g" = 1 ] && echo on || echo off)"
+		led_apply "aw9523:wifi:blue"  "$([ "$b" = 1 ] && echo on || echo off)"
+		led_apply "aw9523:wifi:red" off
+	fi
+}
+
+# Check a list of candidate switch ports so boards wiring LAN1/LAN2 to Port 1/2
+# OR Port 0/3/4 all drive front-panel LAN1/LAN2 LEDs accurately.
+lan_port_multi() {
+	local ports="$1" green="$2" red="$3" swport out spd
+
+	for swport in $ports; do
+		out=$(swconfig dev switch0 port "$swport" get link 2>/dev/null)
+		if echo "$out" | grep -q 'link:up'; then
+			spd=$(echo "$out" | sed -n 's/.*speed:\([0-9]*\)baseT.*/\1/p' | head -1)
+			if [ "${spd:-0}" -ge 1000 ] 2>/dev/null; then
+				led_apply "$green" on
+				led_apply "$red" off
+			else
+				led_apply "$green" off
+				led_apply "$red" on
+			fi
+			return
+		fi
+	done
+
+	led_apply "$green" off
+	led_apply "$red" off
+}
+
+lan_update() {
+	if [ "$EN_LAN" != "1" ]; then
+		led_apply lan1_green off
+		led_apply lan1_red off
+		led_apply lan2_green off
+		led_apply lan2_red off
+		return
+	fi
+
+	lan_port_multi "1 0 3" lan1_green lan1_red
+	lan_port_multi "2 4" lan2_green lan2_red
+}
+
+sim_update() {
+	local out
+
+	if [ "$EN_SIM" != "1" ]; then
+		led_apply "aw9523:sim:green" off
+		led_apply "aw9523:sim:red" off
+		return
+	fi
+
+	out=$(mipc_wan_cli --show_sim_status 2>/dev/null)
+	if echo "$out" | grep -qE 'READY|CFUN[[:space:]]*1|RADIO_STATE_ON'; then
+		led_apply "aw9523:sim:green" on
+		led_apply "aw9523:sim:red" off
+	else
+		led_apply "aw9523:sim:green" off
+		led_apply "aw9523:sim:red" on
+	fi
+}
+
+lte_update() {
+	local out
+
+	if [ "$EN_LTE" != "1" ]; then
+		led_apply "aw9523:lte:red" off
+		led_apply "aw9523:lte:green" off
+		led_apply "aw9523:lte:blue" off
+		return
+	fi
+
+	out=$(mipc_wan_cli --nw_show_register_rat 2>/dev/null)
+
+	if echo "$out" | grep -q 'registered: 5G'; then
+		led_apply "aw9523:lte:red" off; led_apply "aw9523:lte:green" off; led_apply "aw9523:lte:blue" on
+	elif echo "$out" | grep -q 'registered: 4G'; then
+		led_apply "aw9523:lte:red" off; led_apply "aw9523:lte:green" on; led_apply "aw9523:lte:blue" off
+	else
+		led_apply "aw9523:lte:red" on; led_apply "aw9523:lte:green" off; led_apply "aw9523:lte:blue" off
+	fi
+}
+
+case "$1" in
+	boot)
+		[ "$EN_POWER" = "1" ] && led_apply "aw9523:power:red" on
+		led_apply "aw9523:power:green" off
+		led_apply "aw9523:status:green" off
+		;;
+	daemon)
+		if [ "$EN_POWER" = "1" ]; then
+			led_apply "aw9523:power:red" off
+			led_apply "aw9523:power:green" on
+		else
+			led_apply "aw9523:power:red" off
+			led_apply "aw9523:power:green" off
+		fi
+		if [ "$EN_STATUS" = "1" ]; then
+			led_apply "aw9523:status:green" on
+		else
+			led_apply "aw9523:status:green" off
+		fi
+
+		lan_update
+		sim_update
+		lte_update
+		wifi_update
+
+		POLL_LAN=$(led_num lan_interval 3)
+		POLL_WIFI=$(led_num wifi_interval 5)
+		POLL_SIM=$(led_num sim_interval 5)
+		POLL_LTE=$(led_num lte_interval 5)
+
+		PIDS=
+		( while :; do sleep "$POLL_LAN";  lan_update;  done ) & PIDS="$PIDS $!"
+		( while :; do sleep "$POLL_WIFI"; wifi_update; done ) & PIDS="$PIDS $!"
+		( while :; do sleep "$POLL_SIM";  sim_update;  done ) & PIDS="$PIDS $!"
+		( while :; do sleep "$POLL_LTE";  lte_update;  done ) & PIDS="$PIDS $!"
+
+		trap 'kill $PIDS 2>/dev/null; exit 0' TERM INT
+
+		while :; do
+			wait
+			sleep 1
+		done
+		;;
+	*)
+		echo "usage: $0 <boot|daemon>" >&2
+		exit 1
+		;;
+esac

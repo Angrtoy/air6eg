@@ -16,8 +16,7 @@ STOP=10
 EXTRA_COMMANDS="check_settled"
 EXTRA_HELP="	check_settled	Verify MT7531 PLL/AFE & VLAN state after cold-boot rail inrush"
 
-FRONT_PORTS="1 2"
-UNUSED_PORTS="0 3 4"
+FRONT_PORTS="0 1 2 3 4"
 REPROBE_FLAG="/data/.cold_eth_reprobe"
 LOCK_DIR="/var/run/switch_init.lock"
 SETTLE_FLAG="/var/run/switch_init.settled_watch"
@@ -85,14 +84,25 @@ port_hw_pvid_ok() {
 	[ -n "$v" ] && [ $((0x$v & 0xfff)) -eq 1 ]
 }
 
-# Exact check for whether MT7531AE suffered a post-probe hardware/brownout reset:
-# mt7531_sw_init writes 0x30e0=0x1e2f & 0x78bc=0xad0000; mt7531_sw_post_init writes cl45(0,0x1f,0x104)=0x608.
+# Exact check for whether MT7531AE is uncalibrated (e.g. wiped by Quectel eth_overlay_probe
+# pulsing pin 0x35 mt753x-reset low AFTER mt753x_probe, or cold-boot rail droop):
+#  - Uncalibrated reset defaults: 0x30e0=0x3e3f, cl45(0,0x1f,0x104)=0x2608, 0x7008=0x0
+#  - Calibrated values on MT7531AE rev 2 (0x780c=0x2): 0x30e0=0x3e2f (bit 13 RO=1),
+#    cl45(0,0x1f,0x104)=0x608, 0x7008=0x1f (and 0x78bc=0xad0000 when 0x780c bit 1 == 0).
 mt7531_cal_ok() {
-	local mfc plln afe
+	local mfc clkgen plln afe irq_en
 	mfc=$(regval 0x30e0)
+	clkgen=$(regval 0x780c)
 	plln=$(regval 0x78bc)
 	afe=$(phy_cl45 0 0x1f 0x104)
-	[ "$mfc" = "1e2f" ] && [ "$plln" = "ad0000" ] && [ "$afe" = "608" ]
+	irq_en=$(regval 0x7008)
+	[ -n "$mfc" ] && [ $((0x$mfc & 0x1fff)) -eq $((0x1e2f)) ] || return 1
+	[ "$afe" = "608" ] || return 1
+	[ -n "$irq_en" ] && [ $((0x$irq_en & 0x1f)) -eq $((0x1f)) ] || return 1
+	if [ -n "$clkgen" ] && [ $((0x$clkgen & 0x2)) -eq 0 ]; then
+		[ "$plln" = "ad0000" ] || return 1
+	fi
+	return 0
 }
 
 mt7531_setup_hsgmii_port() {
@@ -178,7 +188,9 @@ mt7531_reinit_after_reset() {
 		regw 0x7820 "$(hex32 "0x$v | 0x4")"
 	fi
 
-	# 3. Restore 2.5G HSGMII on Port 5 (and Port 6 if needed)
+	# 3. Restore Port 5 clock gating (0x7500) + 2.5G HSGMII on Port 5 (and Port 6 if needed)
+	v=$(regval 0x7500); [ -n "$v" ] || v=0
+	regw 0x7500 "$(hex32 "(0x$v & ~0x3c6) | 0x31")"
 	mt7531_setup_hsgmii_port 5
 	p6s=$(regval 0x6000); [ -n "$p6s" ] || p6s=0
 	if [ $((0x$p6s & 0x40000)) -eq 0 ]; then
@@ -265,12 +277,10 @@ mt7531_reinit_after_reset() {
 		phy_cl45_w 0 0x1f 0x403 "$(hex16 "0x$v & ~0x8")"
 	fi
 
-	# 5. Re-enable PHY link-change interrupts (SYS_INT_EN 0x7008=0x1f), power down unused PHYs,
-	#    and trigger fresh 1000BASE-T/100BASE-TX auto-negotiation on front RJ45 ports 1 & 2.
+	# 5. Clear pending IRQ status (0x700c), re-enable PHY link-change interrupts (SYS_INT_EN 0x7008=0x1f),
+	#    and wake + restart 1000BASE-T/100BASE-TX auto-negotiation on ALL 5 copper GPHY ports (0..4).
+	regw 0x700c 0x1f
 	regw 0x7008 0x1f
-	for p in $UNUSED_PORTS; do
-		phy_cl22_w "$p" 0x0 0x1840
-	done
 	for p in $FRONT_PORTS; do
 		phy_cl22_w "$p" 0x0 0x1340
 	done
@@ -345,21 +355,24 @@ wait_switch() {
 
 detect_cpu_port() {
 	local p5 p6 i
+	# Prefer Port 6 (eth0 / SGMII 0) first because SGMII 0 stays permanently powered up,
+	# whereas Quectel's mtk_mt7531_polling dynamically powers down SGMII 1 (Port 5) when
+	# all RJ45 ports are unplugged (which otherwise causes cpu_port 6 <-> 5 flip-flops).
 	for i in $(seq 1 10); do
-		p5=$(regval 0x5000)
 		p6=$(regval 0x6000)
-		if [ -n "$p5" ] && [ $((0x$p5 & 0x40000)) -ne 0 ]; then
-			echo 5
-			return
-		fi
+		p5=$(regval 0x5000)
 		if [ -n "$p6" ] && [ $((0x$p6 & 0x40000)) -ne 0 ]; then
 			echo 6
 			return
 		fi
+		if [ -n "$p5" ] && [ $((0x$p5 & 0x40000)) -ne 0 ]; then
+			echo 5
+			return
+		fi
 		sleep 1
 	done
-	log "no SGMII link on port5/port6 (p5=$p5 p6=$p6), fallback to port5"
-	echo 5
+	log "no SGMII link on port6/port5 (p6=$p6 p5=$p5), fallback to port6"
+	echo 6
 }
 
 ensure_uci_and_brlan_ports() {
@@ -478,18 +491,24 @@ run_switch_heal() {
 	if [ "$recal" -eq 0 ] \
 	   && [ "$cur_mac" = "f805633b" ] \
 	   && [ -z "$v0_ports" ] \
+	   && port_hw_pvid_ok 0 \
 	   && port_hw_pvid_ok 1 \
 	   && port_hw_pvid_ok 2 \
+	   && port_hw_pvid_ok 3 \
+	   && port_hw_pvid_ok 4 \
 	   && port_hw_pvid_ok "$cpu" \
+	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])0([[:space:]]|$)' \
 	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])1([[:space:]]|$)' \
 	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])2([[:space:]]|$)' \
+	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])3([[:space:]]|$)' \
+	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])4([[:space:]]|$)' \
 	   && printf '%s' "$cur_ports" | grep -Eq "(^|[[:space:]])${cpu}([[:space:]]|$)" \
 	   && ! printf '%s' "$cur_ports" | grep -Eq "(^|[[:space:]])${other_cpu}([[:space:]]|$)"; then
 		wake_front_phys
 		return 0
 	fi
 
-	log "MT7531 cpu_port=${cpu} (reset + untagged VLAN1 + HW PVID=1 + 2500base-X + PHY wake)"
+	log "MT7531 cpu_port=${cpu} (reset + untagged VLAN1 [0..4,${cpu}] + HW PVID=1 + 2500base-X + PHY wake)"
 
 	swconfig dev switch0 set reset 1
 	swconfig dev switch0 set enable_vlan 1
@@ -501,12 +520,9 @@ run_switch_heal() {
 	swconfig dev switch0 set apply 1
 
 	# Force active CPU port MAC link up (2500base-x, full duplex, TX/RX + FC),
-	# and hold unused CPU port down if its SGMII PCS has no link.
+	# and hold inactive CPU port down so br-lan never sees duplicate frames.
 	regw "0x3${cpu}00" 0xf805633b
-	other_pcs=$(regval "0x${other_cpu}000"); [ -n "$other_pcs" ] || other_pcs=0
-	if [ $((0x$other_pcs & 0x40000)) -eq 0 ]; then
-		regw "0x3${other_cpu}00" 0x80000000
-	fi
+	regw "0x3${other_cpu}00" 0x80000000
 
 	if [ "$recal" -eq 1 ]; then
 		for p in $FRONT_PORTS; do

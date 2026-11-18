@@ -263,6 +263,7 @@ def main() -> None:
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "usb.init"), "root/etc/init.d/usb.init", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "restart_usb.sh"), "root/etc/restart_usb.sh", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "switch_init"), "root/etc/init.d/switch_init", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "led-status"), "root/usr/sbin/led-status", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "ql_set_modem"), "root/etc/init.d/ql_set_modem", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "mipc_wan.init"), "root/etc/init.d/mipc_wan.init", 0o755),
                 (os.path.join(repo_dir, "nvdata_patch", "slot_a_watchdog_main.sh"), "root/data/slot_a_watchdog_main.sh", 0o755),
@@ -283,6 +284,7 @@ def main() -> None:
                 "    /etc/init.d/switch_init enable || true\n"
                 "    /etc/init.d/switch_init start || true\n"
                 "fi\n"
+                "[ -x /etc/init.d/led_status ] && /etc/init.d/led_status restart || true\n"
                 "if [ -f /var/run/.air6_owner_ok ]; then\n"
                 "    uci -q set dropbear.@dropbear[0].enable='1' && uci -q set dropbear.@dropbear[0].PasswordAuth='on' && uci -q set dropbear.@dropbear[0].RootPasswordAuth='on' && uci -q commit dropbear || true\n"
                 "    [ -x /etc/init.d/dropbear ] && /etc/init.d/dropbear enable && /etc/init.d/dropbear restart || true\n"

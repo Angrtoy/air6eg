@@ -5690,8 +5690,12 @@ elseif action == "system_action" then
 					done
 					echo "vlan0 ports: [$(swconfig dev switch0 vlan 0 get ports 2>/dev/null | tr -d '\r\n')]"
 					echo "vlan1 ports: [$(swconfig dev switch0 vlan 1 get ports 2>/dev/null | tr -d '\r\n')]"
+					echo "--- MT7531 MIB packet/error summary (Port 0..6) ---"
+					for p in 0 1 2 3 4 5 6; do
+						printf "Port %s MIB: %s\n" "$p" "$(swconfig dev switch0 port $p get mib 2>/dev/null | grep -E 'TxUni|TxBroad|TxByte|RxUni|RxBroad|RxByte|RxCRC|RxDrop' | tr '\n\t' '  ' | tr -s ' ')"
+					done
 					echo "--- MT7531 key registers ---"
-					for r in 2004 2010 2014 2104 2110 2114 2204 2210 2214 2504 2510 2514 2604 2610 2614 3000 30e0 3100 3200 3500 3600 5000 5128 6000 6128 7008 7800 780c 7820 78a8 78b0 78bc; do
+					for r in 2004 2010 2014 2104 2110 2114 2204 2210 2214 2314 2414 2504 2510 2514 2604 2610 2614 3000 3008 30e0 3100 3108 3200 3208 3300 3308 3400 3408 3500 3508 3600 3608 5000 5128 6000 6128 7008 700c 7500 7800 780c 7820 78a8 78b0 78bc 7c0c; do
 						printf "0x%s: %s\n" "$r" "$(switch reg r 0x$r 2>/dev/null | tr -d '\r\n')"
 					done
 					echo "--- MT7531 GPHY PLL & AFE Cl45 sentinels ---"
@@ -5734,7 +5738,7 @@ elseif action == "system_action" then
 
 				echo ""
 				echo "=== [6] CROSS-REBOOT BOOT HISTORY (/data/air6_boot_history.log) ==="
-				cat /data/air6_boot_history.log 2>/dev/null || echo "(no boot history yet)"
+				tr -d '\000' < /data/air6_boot_history.log 2>/dev/null || echo "(no boot history yet)"
 			]]) or ""
 
 			local mipc_dump = sys.exec([[
@@ -5807,11 +5811,13 @@ elseif action == "system_action" then
 
 			local lsum = exec_trim([[
 				if swconfig list 2>/dev/null | grep -q switch0; then
+					p0=$(swconfig dev switch0 port 0 get link 2>/dev/null | sed -n 's/.*link:\([^ ]*\).*/\1/p')
 					p1=$(swconfig dev switch0 port 1 get link 2>/dev/null | sed -n 's/.*link:\([^ ]*\).*/\1/p')
 					p2=$(swconfig dev switch0 port 2 get link 2>/dev/null | sed -n 's/.*link:\([^ ]*\).*/\1/p')
-					plln=$(switch reg r 0x78bc 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')
+					p3=$(swconfig dev switch0 port 3 get link 2>/dev/null | sed -n 's/.*link:\([^ ]*\).*/\1/p')
+					p4=$(swconfig dev switch0 port 4 get link 2>/dev/null | sed -n 's/.*link:\([^ ]*\).*/\1/p')
 					afe=$(switch phy cl45 r 0 0x1f 0x104 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')
-					printf "MT7531 就绪 (LAN1:%s / LAN2:%s / PLL:0x%s / AFE:%s)" "${p1:-down}" "${p2:-down}" "${plln:-?}" "${afe:-?}"
+					printf "MT7531 就绪 (P0..P4:%s/%s/%s/%s/%s | AFE:%s)" "${p0:-down}" "${p1:-down}" "${p2:-down}" "${p3:-down}" "${p4:-down}" "${afe:-?}"
 				elif grep -Eq '0x[1-9a-fA-F]' /proc/mtketh/sgmii_phy_id 2>/dev/null; then
 					printf "双独立 PHY 模式就绪"
 				else
