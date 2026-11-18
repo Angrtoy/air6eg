@@ -1,9 +1,19 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
-import { Mail, PhoneCall, RefreshCw, Wifi, WifiOff } from "lucide-react";
+import {
+  Eye,
+  EyeOff,
+  KeyRound,
+  LogOut,
+  Mail,
+  PhoneCall,
+  RefreshCw,
+  Wifi,
+  WifiOff,
+} from "lucide-react";
 import { MimoSignalBars } from "@/components/svg/ConsoleVisuals";
 import { OverviewView } from "@/components/views/OverviewView";
 import { WifiSettingsView } from "@/components/views/WifiSettingsView";
@@ -11,6 +21,7 @@ import { RfSmsView } from "@/components/views/RfSmsView";
 import { ClientsMihomoView } from "@/components/views/ClientsMihomoView";
 import { AdvancedSettingsView } from "@/components/views/AdvancedSettingsView";
 import { useRouterTelemetry } from "@/hooks/useRouterTelemetry";
+import { loginAir6Console, logoutAir6Console } from "@/lib/air6Api";
 import {
   useConsoleStore,
   type AdvSubMenu,
@@ -129,6 +140,98 @@ function SoftBankBrandLogo() {
   );
 }
 
+function AdminLoginGate({ onLoggedIn }: { onLoggedIn: () => Promise<unknown> }) {
+  const [pwd, setPwd] = useState("");
+  const [showPwd, setShowPwd] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pwd.trim()) {
+      setErrMsg("请输入管理员登录密码");
+      return;
+    }
+    setBusy(true);
+    setErrMsg(null);
+    try {
+      await loginAir6Console(pwd);
+      setPwd("");
+      await onLoggedIn();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "密码验证失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex min-h-screen flex-col items-center justify-center bg-[#F4F6F9] px-4 py-10 text-slate-900 antialiased">
+      <div className="w-full max-w-[410px] rounded-3xl border border-slate-200/90 bg-white p-7 shadow-[0_12px_40px_-10px_rgba(15,23,42,0.09)] sm:p-8">
+        <div className="flex flex-col items-center text-center">
+          <SoftBankBrandLogo />
+          <div className="mt-2.5 inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-0.5 font-mono text-[11.5px] font-bold text-slate-600">
+            <span>Air6 5G CPE Pro</span>
+            <span className="text-slate-300">·</span>
+            <span>管理控制台</span>
+          </div>
+          <h1 className="mt-4 text-[19px] font-extrabold tracking-tight text-slate-900">
+            管理员安全登录
+          </h1>
+          <p className="mt-1 text-[12.5px] font-medium text-slate-500">
+            设备已启用管理密码保护，请输入后台管理员密码继续访问
+          </p>
+        </div>
+
+        <form onSubmit={handleSubmit} className="mt-6 flex flex-col gap-3.5">
+          <div>
+            <label className="mb-1.5 flex items-center gap-1.5 text-[12px] font-bold text-slate-600">
+              <KeyRound className="h-3.5 w-3.5 text-indigo-600" />
+              <span>管理员密码</span>
+            </label>
+            <div className="relative">
+              <input
+                type={showPwd ? "text" : "password"}
+                autoFocus
+                value={pwd}
+                onChange={(e) => setPwd(e.target.value)}
+                placeholder="输入后台管理员密码"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2.5 pr-10 pl-3.5 font-mono text-[14px] font-bold text-slate-900 outline-none transition focus:border-indigo-500 focus:bg-white"
+              />
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={() => setShowPwd((v) => !v)}
+                className="absolute inset-y-0 right-2.5 inline-flex cursor-pointer items-center text-slate-400 hover:text-slate-600"
+              >
+                {showPwd ? (
+                  <EyeOff className="h-4 w-4" />
+                ) : (
+                  <Eye className="h-4 w-4" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {errMsg && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50/90 px-3.5 py-2 text-[12px] font-bold text-rose-700">
+              {errMsg}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={busy}
+            className="mt-1 inline-flex w-full cursor-pointer items-center justify-center rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 py-2.5 text-[13.5px] font-extrabold text-white shadow-[0_4px_14px_rgba(37,99,235,0.24)] transition hover:opacity-95 disabled:opacity-60"
+          >
+            {busy ? "正在验证身份..." : "进入管理控制台"}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 function ConsoleInner() {
   const {
     activeTab,
@@ -137,6 +240,8 @@ function ConsoleInner() {
     setAdvSubMenu,
     toastMessage,
     toastKind,
+    authRequired,
+    showToast,
   } = useConsoleStore();
   const { data: telemetry, refreshNow } = useRouterTelemetry();
   const [manualSpin, setManualSpin] = React.useState(false);
@@ -148,6 +253,11 @@ function ConsoleInner() {
     } finally {
       setTimeout(() => setManualSpin(false), 500);
     }
+  };
+
+  const handleLogout = async () => {
+    await logoutAir6Console();
+    showToast("已安全退出管理后台");
   };
 
   useEffect(() => {
@@ -231,6 +341,10 @@ function ConsoleInner() {
   ]
     .filter(Boolean)
     .join("/");
+
+  if (authRequired) {
+    return <AdminLoginGate onLoggedIn={() => refreshNow(true)} />;
+  }
 
   return (
     <div className="min-h-screen bg-[#F4F6F9] text-slate-900 antialiased selection:bg-indigo-500 selection:text-white">
@@ -372,6 +486,18 @@ function ConsoleInner() {
               />
               <span className="hidden sm:inline">同步状态</span>
             </button>
+
+            {telemetry.system.hasAdminPassword && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200/90 bg-white px-2.5 py-1 text-[12px] font-bold whitespace-nowrap text-slate-600 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
+                title="安全退出管理后台登录状态"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">退出</span>
+              </button>
+            )}
           </div>
         </div>
 

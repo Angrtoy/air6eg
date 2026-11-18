@@ -21,6 +21,7 @@ interface ConsoleState {
   atLogs: AtLogEntry[];
   toastMessage: string | null;
   toastKind: "ok" | "err";
+  authRequired: boolean;
 
   setActiveTab: (tab: NavTab) => void;
   setRfSubTab: (sub: RfSubTab) => void;
@@ -30,6 +31,7 @@ interface ConsoleState {
   appendAtLog: (entry: Omit<AtLogEntry, "id">) => void;
   clearAtLogs: () => void;
   showToast: (msg: string, kind?: "ok" | "err") => void;
+  setAuthRequired: (v: boolean) => void;
 }
 
 export const useConsoleStore = create<ConsoleState>((set, get) => ({
@@ -41,12 +43,14 @@ export const useConsoleStore = create<ConsoleState>((set, get) => ({
   atLogs: [],
   toastMessage: null,
   toastKind: "ok",
+  authRequired: false,
 
   setActiveTab: (activeTab) => set({ activeTab }),
   setRfSubTab: (rfSubTab) => set({ rfSubTab }),
   setAdvSubMenu: (advSubMenu) => set({ advSubMenu }),
   setTheme: (theme) => set({ theme }),
   setClientSearch: (clientSearch) => set({ clientSearch }),
+  setAuthRequired: (authRequired) => set({ authRequired }),
   appendAtLog: (entry) =>
     set((s) => ({
       atLogs: [

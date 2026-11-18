@@ -1,3 +1,5 @@
+import { useConsoleStore } from "@/store/useConsoleStore";
+
 export interface Air6Carrier {
   role: string;
   roleLabel: string;
@@ -21,6 +23,8 @@ export interface Air6Modem {
   badge: string;
   signalBars: number;
   simReady: boolean;
+  simPinLocked?: boolean;
+  simPukLocked?: boolean;
   simStatus: string;
   radioOn: boolean;
   ratCode: number;
@@ -31,6 +35,7 @@ export interface Air6Modem {
   imsOn: boolean;
   imsReg: boolean;
   imei: string;
+  origImei?: string;
   iccid: string;
   imsi: string;
   apn: string;
@@ -204,6 +209,7 @@ export interface Air6System {
   watchdogRunning: boolean;
   engMaintOpen?: boolean;
   ownerMode?: boolean;
+  hasAdminPassword?: boolean;
   unreadSms: number;
   temps: {
     socC: number;
@@ -400,6 +406,52 @@ function asArray<T>(val: unknown): T[] {
   return [];
 }
 
+const SESSION_STORAGE_KEY = "air6_console_sid";
+
+export function getStoredSessionToken(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(SESSION_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredSessionToken(token: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (token && token.length === 64) {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+function getSessionHeaders(extra?: Record<string, string>): Record<string, string> {
+  const hdrs: Record<string, string> = { ...(extra || {}) };
+  const sid = getStoredSessionToken();
+  if (sid) {
+    hdrs["X-Air6-Session"] = sid;
+  }
+  return hdrs;
+}
+
+export function calcImeiLuhnDigit(d14: string): string {
+  let sum = 0;
+  for (let i = 0; i < 14; i++) {
+    let n = Number(d14[i]) || 0;
+    if (i % 2 === 1) {
+      n *= 2;
+      if (n >= 10) n -= 9;
+    }
+    sum += n;
+  }
+  return String((10 - (sum % 10)) % 10);
+}
+
 function getApiEndpoint(): string {
   if (typeof window !== "undefined") {
     const host = window.location.hostname;
@@ -418,8 +470,10 @@ export function getVoiceStreamEndpoint(dir: "dl" | "ul" | "stop"): string {
       prefix = "http://192.168.1.100";
     }
   }
+  const sid = getStoredSessionToken();
+  const sidParam = sid ? `&sid=${encodeURIComponent(sid)}` : "";
   const suffix = dir === "dl" ? `&_t=${Date.now()}` : "";
-  return `${prefix}/cgi-bin/air6-voice-stream?dir=${dir}${suffix}`;
+  return `${prefix}/cgi-bin/air6-voice-stream?dir=${dir}${sidParam}${suffix}`;
 }
 
 export const INITIAL_TELEPHONY_STATUS: Air6TelephonyStatus = {
@@ -453,6 +507,8 @@ export const INITIAL_TELEMETRY: Air6Telemetry = {
     badge: "同步中",
     signalBars: 0,
     simReady: false,
+    simPinLocked: false,
+    simPukLocked: false,
     simStatus: "正在检测...",
     radioOn: true,
     ratCode: 21,
@@ -463,6 +519,7 @@ export const INITIAL_TELEMETRY: Air6Telemetry = {
     imsOn: true,
     imsReg: false,
     imei: "",
+    origImei: "",
     iccid: "",
     imsi: "",
     apn: "",
@@ -613,6 +670,7 @@ export const INITIAL_TELEMETRY: Air6Telemetry = {
     watchdogRunning: true,
     engMaintOpen: false,
     ownerMode: false,
+    hasAdminPassword: false,
     unreadSms: 0,
     temps: {
       socC: 47.0,
@@ -636,13 +694,26 @@ export async function fetchAir6Telemetry(forceModem = false): Promise<Air6Teleme
   const res = await fetch(`${base}${qs}`, {
     method: "GET",
     cache: "no-store",
+    credentials: "include",
+    headers: getSessionHeaders(),
   });
+  if (res.status === 401) {
+    useConsoleStore.getState().setAuthRequired(true);
+    throw new Error("AUTH_REQUIRED");
+  }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
   const raw = await res.json();
+  if (raw?.authRequired) {
+    useConsoleStore.getState().setAuthRequired(true);
+    throw new Error("AUTH_REQUIRED");
+  }
   if (!raw || !raw.ok) {
     throw new Error(raw?.error || "Telemetry error");
+  }
+  if (useConsoleStore.getState().authRequired) {
+    useConsoleStore.getState().setAuthRequired(false);
   }
 
   const modem: Air6Modem = {
@@ -716,7 +787,13 @@ export async function fetchAir6TelephonyStatus(): Promise<Air6TelephonyStatus> {
   const res = await fetch(`${base}?action=telephony_status`, {
     method: "GET",
     cache: "no-store",
+    credentials: "include",
+    headers: getSessionHeaders(),
   });
+  if (res.status === 401) {
+    useConsoleStore.getState().setAuthRequired(true);
+    throw new Error("请先输入管理员密码登录控制台");
+  }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
@@ -735,7 +812,13 @@ export async function fetchAir6SmsList(): Promise<Air6SmsMessage[]> {
   const res = await fetch(`${base}?action=sms_list`, {
     method: "GET",
     cache: "no-store",
+    credentials: "include",
+    headers: getSessionHeaders(),
   });
+  if (res.status === 401) {
+    useConsoleStore.getState().setAuthRequired(true);
+    throw new Error("请先输入管理员密码登录控制台");
+  }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
@@ -807,7 +890,13 @@ export async function fetchAir6CellScan(
   const res = await fetch(`${base}?action=cell_scan&mode=${mode}`, {
     method: "GET",
     cache: "no-store",
+    credentials: "include",
+    headers: getSessionHeaders(),
   });
+  if (res.status === 401) {
+    useConsoleStore.getState().setAuthRequired(true);
+    throw new Error("请先输入管理员密码登录控制台");
+  }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
@@ -820,20 +909,74 @@ export async function fetchAir6CellScan(
 
 export async function postAir6Api<T = Record<string, unknown>>(
   payload: Record<string, unknown>
-): Promise<{ ok: boolean; message?: string; error?: string } & T> {
+): Promise<{ ok: boolean; message?: string; error?: string; sessionToken?: string } & T> {
   const base = getApiEndpoint();
   const res = await fetch(base, {
     method: "POST",
-    headers: {
+    credentials: "include",
+    headers: getSessionHeaders({
       "Content-Type": "application/json",
-    },
+    }),
     body: JSON.stringify(payload),
   });
   const data = await res.json();
+  if (res.status === 401 || data?.authRequired) {
+    if (payload.action !== "auth_login") {
+      useConsoleStore.getState().setAuthRequired(true);
+    }
+    throw new Error(data?.error || "请先输入管理员密码登录控制台");
+  }
   if (!res.ok || !data?.ok) {
     throw new Error(data?.error || `操作失败 (HTTP ${res.status})`);
   }
+  if (typeof data.sessionToken === "string" && data.sessionToken.length === 64) {
+    setStoredSessionToken(data.sessionToken);
+  }
+  if (payload.subAction === "clear_password" || payload.subAction === "reset_defaults") {
+    setStoredSessionToken(null);
+  }
   return data;
+}
+
+export async function loginAir6Console(password: string): Promise<{ ok: boolean; message?: string }> {
+  const base = getApiEndpoint();
+  const res = await fetch(base, {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ action: "auth_login", password }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || "管理员密码验证失败");
+  }
+  if (typeof data.sessionToken === "string" && data.sessionToken.length === 64) {
+    setStoredSessionToken(data.sessionToken);
+  }
+  useConsoleStore.getState().setAuthRequired(false);
+  return data;
+}
+
+export async function logoutAir6Console(): Promise<void> {
+  const base = getApiEndpoint();
+  try {
+    const res = await fetch(base, {
+      method: "POST",
+      credentials: "include",
+      headers: getSessionHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ action: "auth_logout" }),
+    });
+    const data = await res.json().catch(() => ({}));
+    setStoredSessionToken(null);
+    if (data?.authRequired !== false) {
+      useConsoleStore.getState().setAuthRequired(true);
+    }
+  } catch {
+    setStoredSessionToken(null);
+    useConsoleStore.getState().setAuthRequired(true);
+  }
 }
 
 export interface Air6OtaVersionInfo {
@@ -892,7 +1035,13 @@ export async function fetchAir6OtaStatus(): Promise<Air6OtaStatus> {
   const res = await fetch(`${base}?action=ota_status&_t=${Date.now()}`, {
     method: "GET",
     cache: "no-store",
+    credentials: "include",
+    headers: getSessionHeaders(),
   });
+  if (res.status === 401) {
+    useConsoleStore.getState().setAuthRequired(true);
+    throw new Error("请先输入管理员密码登录控制台");
+  }
   const raw = await res.json();
   if (!res.ok || !raw?.ok) {
     throw new Error(raw?.error || `获取版本状态失败 (HTTP ${res.status})`);
@@ -903,11 +1052,16 @@ export async function fetchAir6OtaStatus(): Promise<Air6OtaStatus> {
 export async function uploadAir6OtaPackage(file: File): Promise<Air6OtaStatus> {
   const res = await fetch(getOtaUploadEndpoint(), {
     method: "POST",
-    headers: {
+    credentials: "include",
+    headers: getSessionHeaders({
       "Content-Type": "application/octet-stream",
-    },
+    }),
     body: file,
   });
+  if (res.status === 401) {
+    useConsoleStore.getState().setAuthRequired(true);
+    throw new Error("请先输入管理员密码登录控制台");
+  }
   const raw = await res.json();
   if (!res.ok || !raw?.ok) {
     throw new Error(raw?.error || `加密包验签或安装失败 (HTTP ${res.status})`);

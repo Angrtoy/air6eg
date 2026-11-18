@@ -1,0 +1,107 @@
+#!/bin/sh /etc/rc.common
+# Enhanced MT7531 & Dual-PHY early switch init for Air6 (RG620T).
+# Runs at START=21 (immediately after S20network) so physical RJ45 LAN ports
+# come online within ~12s of power-on and can never be blocked by S98/S99 modem scripts.
+
+START=21
+STOP=10
+
+FRONT_PORTS="1 2"
+
+log() {
+	logger -t switch_init "$*"
+}
+
+regval() {
+	switch reg r "$1" 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n' | tr 'A-F' 'a-f'
+}
+
+wait_switch() {
+	local i
+	for i in $(seq 1 30); do
+		swconfig list 2>/dev/null | grep -q switch0 && return 0
+		sleep 1
+	done
+	return 1
+}
+
+detect_cpu_port() {
+	local p5 p6 i
+	for i in $(seq 1 10); do
+		p5=$(regval 0x5000)
+		p6=$(regval 0x6000)
+		if [ -n "$p5" ] && [ $((0x$p5 & 0x40000)) -ne 0 ]; then
+			echo 5
+			return
+		fi
+		if [ -n "$p6" ] && [ $((0x$p6 & 0x40000)) -ne 0 ]; then
+			echo 6
+			return
+		fi
+		sleep 1
+	done
+	log "no SGMII link on port5/port6 (p5=$p5 p6=$p6), fallback to port5"
+	echo 5
+}
+
+ensure_brlan_ports() {
+	local i dev
+	for i in $(seq 1 10); do
+		[ -d /sys/class/net/br-lan ] && break
+		sleep 1
+	done
+	[ -d /sys/class/net/br-lan ] || return 0
+	for dev in eth0 eth1; do
+		if [ -d "/sys/class/net/$dev" ]; then
+			ip link set "$dev" up 2>/dev/null || true
+			if [ ! -d "/sys/class/net/$dev/brport" ]; then
+				ip link set "$dev" master br-lan 2>/dev/null || brctl addif br-lan "$dev" 2>/dev/null || true
+			fi
+		fi
+	done
+}
+
+start() {
+	local cpu p cur_mac cur_ports
+
+	ensure_brlan_ports
+
+	if ! grep -q 0x181d /proc/mtketh/sgmii_phy_id 2>/dev/null; then
+		log "no MT7531 (dual-PHY variant), eth0/eth1 bridged"
+		return 0
+	fi
+
+	wait_switch || {
+		log "switch0 not found, skip"
+		return 0
+	}
+
+	cpu=$(detect_cpu_port)
+	cur_mac=$(regval "0x3${cpu}00")
+	cur_ports=$(swconfig dev switch0 vlan 1 get ports 2>/dev/null || true)
+	if [ "$cur_mac" = "f805633b" ] \
+	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])1([[:space:]]|$)' \
+	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])2([[:space:]]|$)' \
+	   && printf '%s' "$cur_ports" | grep -Eq "(^|[[:space:]])${cpu}([[:space:]]|$)"; then
+		return 0
+	fi
+
+	log "MT7531 cpu_port=${cpu} (untagged VLAN1 + PVID=1 + 2500base-X)"
+
+	ip link set eth0 up 2>/dev/null || true
+	swconfig dev switch0 set reset 1
+	swconfig dev switch0 set enable_vlan 1
+	swconfig dev switch0 vlan 1 set vid 1
+	swconfig dev switch0 vlan 1 set ports "$FRONT_PORTS $cpu" || return 1
+	for p in $FRONT_PORTS "$cpu"; do
+		swconfig dev switch0 port "$p" set pvid 1
+	done
+	swconfig dev switch0 set apply 1
+
+	# Force CPU port MAC link up (2500base-x, full duplex, TX/RX + FC).
+	switch reg w "0x3${cpu}00" 0xf805633b >/dev/null 2>&1
+}
+
+reload() {
+	start
+}

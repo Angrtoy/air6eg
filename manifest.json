@@ -1,7 +1,7 @@
 {
   "package_name": "SoftBank-Air6-RG620T-Golden-Production-Firmware",
   "source_reference": "192.168.1.100 (Linux 5.15.167 v202409231234 + MOLY.NR16.R2.MD800.MP.V109.P23 + DRDI Set 8)",
-  "generated_at": "2026-11-12T12:05:00+0800",
+  "generated_at": "2026-11-18T21:07:43+0800",
   "chunk_size_bytes": 41943040,
   "partitions": [
     {
@@ -397,15 +397,15 @@
     },
     {
       "path": "nvdata_patch/slot_b_watchdog_main.sh",
-      "size": 2845,
-      "md5": "13036cf42af85aba11bb4e16816bf08e",
-      "sha256": "839aa9ba7e6293cc33665b1ce0aab032851d85b29607449776f9e924fbb6a825"
+      "size": 2966,
+      "md5": "e1661a1fbbac80d848b2b730d3f0bc1e",
+      "sha256": "509a1d206f82a8bd414af19568564905459e37c23a24a1d241d791fbcef6a2d9"
     },
     {
       "path": "nvdata_patch/slot_a_watchdog_main.sh",
-      "size": 2646,
-      "md5": "5c67f4d7555e20253603ad4e6075babc",
-      "sha256": "bf50d8780d51da09c67a1c06f8e1d3cca9844b6740b39c96b12adb6f6ed1008c"
+      "size": 2767,
+      "md5": "3dd8191b8d97a1ffe0faccb2a2fbe488",
+      "sha256": "c5cb38b62695dc11eef4a664074e85a78221802c14777c885f0435796a523d14"
     },
     {
       "path": "nvdata_patch/golden_nv_backup/misc_slot_a.bin",
@@ -421,7 +421,7 @@
     }
   ],
   "overlay": {
-    "entries_kept": 1145,
+    "entries_kept": 1149,
     "whiteouts_preserved": [
       "www/cgi-bin/cgi-exec",
       "etc/uci-defaults/luci-i18n-vnstat2-zh-cn",
@@ -483,19 +483,19 @@
       "usr/share/openclash/openclash_curl.sh.bak",
       "usr/share/openclash/openclash.sh.bak"
     ],
-    "gz_size": 62103600,
-    "gz_sha256": "9e322ba07fdf49496ef9a9bf952bf9251480d0dd4f3a262eb0ff33a9456ed8a8",
+    "gz_size": 62121361,
+    "gz_sha256": "b528af663f50050fdf25b9d466f024a92b0adc83d3d893f0b3e05f21af4f2405",
     "chunked": true,
     "files": [
       {
         "path": "overlay/overlay_upper.tar.gz.part.00",
         "size": 41943040,
-        "sha256": "acaa78ed3e2c6151d3c25a6da351008d6001d8cd44a92af2f9c2099eacd9056e"
+        "sha256": "1537e6db31690270c302e18166075b48b83f4338fdd3c5cda395c9d3ac3b0057"
       },
       {
         "path": "overlay/overlay_upper.tar.gz.part.01",
-        "size": 20160560,
-        "sha256": "b2fbc4e0083e4da0250ab153686c7e059ce3b3b3e9cc0cdfc149595882295530"
+        "size": 20178321,
+        "sha256": "cc72a124022c148edbc8c11997a440dd4f275e6302abcf11bc82521c8afcba07"
       }
     ],
     "whiteouts": [

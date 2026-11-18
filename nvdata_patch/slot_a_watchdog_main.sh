@@ -56,6 +56,7 @@ LAN_IP=$(uci -q get network.lan.ipaddr 2>/dev/null)
 NET_OK=0
 for i in $(seq 1 18); do
 	sleep 5
+	[ -d /sys/class/net/br-lan ] && [ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init start >/dev/null 2>&1 || true
 	if ! ip addr show br-lan 2>/dev/null | grep -q "${LAN_IP}/"; then
 		ip addr add "${LAN_IP}/24" dev br-lan 2>/dev/null || true
 		ip link set br-lan up 2>/dev/null || true

@@ -2,10 +2,12 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   CloudDownload,
   Cpu,
   FileUp,
+  Fingerprint,
   Globe,
   KeyRound,
   Lock,
@@ -14,6 +16,7 @@ import {
   Power,
   Radio,
   RefreshCw,
+  RotateCcw,
   Save,
   Shield,
   Sparkles,
@@ -23,6 +26,7 @@ import {
 import { Switch } from "@/components/ui/Switch";
 import { type RouterTelemetry } from "@/hooks/useRouterTelemetry";
 import {
+  calcImeiLuhnDigit,
   fetchAir6OtaStatus,
   postAir6Api,
   uploadAir6OtaPackage,
@@ -63,6 +67,9 @@ export function AdvancedSettingsView({
   const [pdpType, setPdpType] = useState(modem.pdpType || "IPV4V6");
   const [apnDirty, setApnDirty] = useState(false);
   const [simPin, setSimPin] = useState("");
+  const [disableSimPinLock, setDisableSimPinLock] = useState(true);
+  const [imeiInput, setImeiInput] = useState("");
+  const [confirmImeiWrite, setConfirmImeiWrite] = useState(false);
   const [busyMobile, setBusyMobile] = useState(false);
 
   // 3) LAN & DHCP State
@@ -103,9 +110,11 @@ export function AdvancedSettingsView({
   const [runningAt, setRunningAt] = useState(false);
 
   // 6) System Maintenance & OTA State
+  const [oldPwd, setOldPwd] = useState("");
   const [newPwd, setNewPwd] = useState("");
   const [confirmPwd, setConfirmPwd] = useState("");
   const [confirmReboot, setConfirmReboot] = useState(false);
+  const [confirmResetDefaults, setConfirmResetDefaults] = useState(false);
   const [pendingSlot, setPendingSlot] = useState<null | "a" | "b">(null);
   const [slotAuthInput, setSlotAuthInput] = useState("");
   const [showEngAuth, setShowEngAuth] = useState(false);
@@ -349,11 +358,13 @@ export function AdvancedSettingsView({
     try {
       const res = await postAir6Api({ action: "system_action", ...payload });
       showToast(res.message || "系统维护操作执行成功");
-      if (subAct !== "reboot_router") {
+      if (subAct !== "reboot_router" && subAct !== "reset_defaults") {
         await onRefresh(true);
       }
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : "操作失败", "err");
+      return false;
     } finally {
       setBusySys(false);
       setBusySysSub(null);
@@ -362,6 +373,10 @@ export function AdvancedSettingsView({
 
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (system.hasAdminPassword && !oldPwd) {
+      showToast("请输入当前管理员密码以验证身份", "err");
+      return;
+    }
     if (newPwd.length < 4) {
       showToast("新密码长度至少为 4 位", "err");
       return;
@@ -370,10 +385,46 @@ export function AdvancedSettingsView({
       showToast("两次输入的管理员密码不一致", "err");
       return;
     }
-    await execSystemAction({ subAction: "set_password", password: newPwd });
-    setNewPwd("");
-    setConfirmPwd("");
+    const ok = await execSystemAction({
+      subAction: "set_password",
+      oldPassword: oldPwd,
+      password: newPwd,
+    });
+    if (ok) {
+      setOldPwd("");
+      setNewPwd("");
+      setConfirmPwd("");
+    }
   };
+
+  const handleClearPassword = async () => {
+    if (!oldPwd) {
+      showToast("请先在上方填写当前管理员密码，再点击关闭密码保护", "err");
+      return;
+    }
+    const ok = await execSystemAction({
+      subAction: "clear_password",
+      oldPassword: oldPwd,
+    });
+    if (ok) {
+      setOldPwd("");
+      setNewPwd("");
+      setConfirmPwd("");
+    }
+  };
+
+  const cleanImeiDigits = imeiInput.replace(/[\s-]/g, "");
+  const imeiDigitsValid = /^\d+$/.test(cleanImeiDigits);
+  const imeiD14 =
+    imeiDigitsValid && cleanImeiDigits.length >= 14
+      ? cleanImeiDigits.slice(0, 14)
+      : "";
+  const imeiExpectedD15 = imeiD14 ? calcImeiLuhnDigit(imeiD14) : "";
+  const imeiFullPreview = imeiD14 ? `${imeiD14}${imeiExpectedD15}` : "";
+  const imeiLuhnMismatch =
+    imeiDigitsValid &&
+    cleanImeiDigits.length === 15 &&
+    cleanImeiDigits[14] !== imeiExpectedD15;
 
   const formatBytes = (bytes?: number) => {
     const n = Number(bytes) || 0;
@@ -828,6 +879,8 @@ export function AdvancedSettingsView({
                 <div className="mt-2 flex gap-2">
                   <input
                     type="password"
+                    inputMode="numeric"
+                    maxLength={8}
                     value={simPin}
                     onChange={(e) => setSimPin(e.target.value)}
                     placeholder="如 SIM 卡启用了 PIN 锁，输入 PIN 解锁"
@@ -835,15 +888,206 @@ export function AdvancedSettingsView({
                   />
                   <button
                     type="button"
+                    disabled={busyMobile}
                     onClick={() => {
-                      execMobile({ subAction: "pin", pin: simPin });
+                      execMobile({
+                        subAction: "pin",
+                        pin: simPin,
+                        disablePinLock: disableSimPinLock,
+                      });
                       setSimPin("");
                     }}
-                    className="cursor-pointer rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-[12.5px] font-bold text-slate-700 hover:bg-slate-50"
+                    className="cursor-pointer rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-[12.5px] font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
                   >
                     解锁 PIN
                   </button>
                 </div>
+                <label className="mt-2 inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] font-semibold text-slate-600 select-none">
+                  <input
+                    type="checkbox"
+                    checked={disableSimPinLock}
+                    onChange={(e) => setDisableSimPinLock(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
+                  />
+                  <span>解锁后顺便永久关闭该卡开机 PIN 锁（断电重启免重复输入）</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Bottom Full-Width Card: Device IMEI Management & Luhn-Validated Modification */}
+            <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.04)] sm:p-6 md:col-span-2">
+              <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Fingerprint className="h-4.5 w-4.5 text-indigo-600" />
+                    <h3 className="text-[16.5px] font-extrabold text-slate-900">
+                      设备串号 (IMEI) 管理与修改
+                    </h3>
+                    <span
+                      className={`rounded-lg px-2.5 py-0.5 font-mono text-[11.5px] font-extrabold ${
+                        modem.origImei &&
+                        modem.imei &&
+                        modem.origImei !== modem.imei
+                          ? "bg-indigo-50 text-indigo-700"
+                          : "bg-emerald-50 text-emerald-700"
+                      }`}
+                    >
+                      {modem.origImei &&
+                      modem.imei &&
+                      modem.origImei !== modem.imei
+                        ? "已自定义伪装串号"
+                        : "本机出厂原装串号"}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[12.5px] font-medium text-slate-500">
+                    支持输入 14 位（自动计算第 15 位 Luhn 校验码）或完整 15 位合规串号，首次修改前自动归档原机串号支持一键还原。
+                  </p>
+                </div>
+
+                {modem.origImei &&
+                  modem.imei &&
+                  modem.origImei !== modem.imei && (
+                    <button
+                      type="button"
+                      disabled={busyMobile}
+                      onClick={() => {
+                        setConfirmImeiWrite(false);
+                        execMobile({ subAction: "imei", mode: "restore" });
+                      }}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-[12.5px] font-extrabold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>恢复本机出厂 IMEI</span>
+                    </button>
+                  )}
+              </div>
+
+              <div className="mt-3.5 flex items-start gap-2.5 rounded-xl border border-amber-200/90 bg-amber-50/75 px-3.5 py-2.5 text-[12px] font-semibold text-amber-900">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <span>
+                  机卡绑定防锁卡提醒：部分物联网卡或广电/政企宽带套餐启用了机卡串号绑定，修改 IMEI 前请务必确认当前插入的 SIM 卡未开启串号锁定（或先拔卡修改），以免触发运营商锁卡。
+                </span>
+              </div>
+
+              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="rounded-xl border border-slate-100 bg-slate-50/85 px-3.5 py-2.5">
+                  <div className="text-[11.5px] font-bold text-slate-500">
+                    当前基带生效 IMEI
+                  </div>
+                  <div className="mt-0.5 font-mono text-[15px] font-extrabold tracking-wide text-slate-900 tabular-nums">
+                    {modem.imei || "正在读取..."}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-100 bg-slate-50/85 px-3.5 py-2.5">
+                  <div className="text-[11.5px] font-bold text-slate-500">
+                    本机出厂备份 IMEI
+                  </div>
+                  <div className="mt-0.5 font-mono text-[15px] font-extrabold tracking-wide text-slate-700 tabular-nums">
+                    {modem.origImei || modem.imei || "自动归档就绪"}
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 flex flex-col gap-2.5">
+                <div className="flex flex-col gap-2.5 sm:flex-row">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={17}
+                    value={imeiInput}
+                    onChange={(e) => {
+                      setConfirmImeiWrite(false);
+                      setImeiInput(e.target.value);
+                    }}
+                    placeholder="输入 14 位（自动算校验位）或 15 位目标 IMEI 数字"
+                    className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 font-mono text-[14px] font-bold text-slate-900 outline-none focus:border-indigo-500 focus:bg-white"
+                  />
+
+                  {!confirmImeiWrite ? (
+                    <button
+                      type="button"
+                      disabled={
+                        busyMobile ||
+                        !imeiDigitsValid ||
+                        (cleanImeiDigits.length !== 14 &&
+                          cleanImeiDigits.length !== 15)
+                      }
+                      onClick={() => setConfirmImeiWrite(true)}
+                      className="inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-5 py-2.5 text-[13px] font-extrabold text-white shadow-xs transition hover:opacity-95 disabled:opacity-50"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      <span>写入新 IMEI</span>
+                    </button>
+                  ) : (
+                    <div className="flex shrink-0 gap-2">
+                      <button
+                        type="button"
+                        disabled={busyMobile}
+                        onClick={async () => {
+                          setConfirmImeiWrite(false);
+                          await execMobile({
+                            subAction: "imei",
+                            mode: "set",
+                            imei: imeiFullPreview || cleanImeiDigits,
+                            autoFixLuhn: true,
+                          });
+                          setImeiInput("");
+                        }}
+                        className="cursor-pointer rounded-xl bg-amber-600 px-4 py-2.5 text-[13px] font-extrabold text-white hover:bg-amber-700 disabled:opacity-60"
+                      >
+                        确认写入 {imeiFullPreview || cleanImeiDigits}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmImeiWrite(false)}
+                        className="cursor-pointer rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[13px] font-bold text-slate-600 hover:bg-slate-50"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {cleanImeiDigits.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 text-[12px] font-semibold">
+                    {!imeiDigitsValid ? (
+                      <span className="text-rose-600">
+                        仅允许输入纯数字串号
+                      </span>
+                    ) : cleanImeiDigits.length === 14 ? (
+                      <span className="text-indigo-700">
+                        已自动计算第 15 位 Luhn 校验位：完整合规串号为{" "}
+                        <code className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono font-extrabold">
+                          {imeiFullPreview}
+                        </code>
+                      </span>
+                    ) : cleanImeiDigits.length === 15 && !imeiLuhnMismatch ? (
+                      <span className="text-emerald-700">
+                        15 位标准 3GPP Luhn 校验通过 ✓
+                      </span>
+                    ) : cleanImeiDigits.length === 15 && imeiLuhnMismatch ? (
+                      <>
+                        <span className="text-amber-700">
+                          第 15 位校验码不匹配，合规校验串号应为{" "}
+                          <code className="rounded bg-amber-100/80 px-1.5 py-0.5 font-mono font-extrabold">
+                            {imeiFullPreview}
+                          </code>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setImeiInput(imeiFullPreview)}
+                          className="cursor-pointer rounded-lg border border-amber-300 bg-white px-2 py-0.5 text-[11.5px] font-extrabold text-amber-800 hover:bg-amber-50"
+                        >
+                          一键修正校验位
+                        </button>
+                      </>
+                    ) : (
+                      <span className="text-slate-500">
+                        当前已输入 {cleanImeiDigits.length} 位（需满 14 或 15 位）
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -1793,65 +2037,137 @@ export function AdvancedSettingsView({
                 )}
               </div>
 
-              <div className="mt-5 grid grid-cols-2 gap-3 border-t border-slate-100 pt-4">
-                <button
-                  type="button"
-                  disabled={busySys}
-                  onClick={() =>
-                    execSystemAction({ subAction: "restart_wan" })
-                  }
-                  className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white py-2.5 text-[13px] font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-                >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${
-                      busySysSub === "restart_wan" ? "animate-spin" : ""
-                    }`}
-                  />
-                  <span>
-                    {busySysSub === "restart_wan"
-                      ? "重拨校验中..."
-                      : "重新拨号 WAN"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={busySys}
-                  onClick={() =>
-                    execSystemAction({ subAction: "reboot_modem" })
-                  }
-                  className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/75 py-2.5 text-[13px] font-extrabold text-indigo-700 hover:bg-indigo-100 disabled:opacity-60"
-                >
-                  <Radio
-                    className={`h-3.5 w-3.5 ${
-                      busySysSub === "reboot_modem" ? "animate-pulse" : ""
-                    }`}
-                  />
-                  <span>
-                    {busySysSub === "reboot_modem"
-                      ? "重启驻网中..."
-                      : "软重启 5G 基带"}
-                  </span>
-                </button>
+              <div className="mt-5 flex flex-col gap-2.5 border-t border-slate-100 pt-4">
+                <div className="grid grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    disabled={busySys}
+                    onClick={() =>
+                      execSystemAction({ subAction: "restart_wan" })
+                    }
+                    className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white py-2.5 text-[13px] font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${
+                        busySysSub === "restart_wan" ? "animate-spin" : ""
+                      }`}
+                    />
+                    <span>
+                      {busySysSub === "restart_wan"
+                        ? "重拨校验中..."
+                        : "重新拨号 WAN"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busySys}
+                    onClick={() =>
+                      execSystemAction({ subAction: "reboot_modem" })
+                    }
+                    className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/75 py-2.5 text-[13px] font-extrabold text-indigo-700 hover:bg-indigo-100 disabled:opacity-60"
+                  >
+                    <Radio
+                      className={`h-3.5 w-3.5 ${
+                        busySysSub === "reboot_modem" ? "animate-pulse" : ""
+                      }`}
+                    />
+                    <span>
+                      {busySysSub === "reboot_modem"
+                        ? "重启驻网中..."
+                        : "软重启 5G 基带"}
+                    </span>
+                  </button>
+                </div>
+
+                {!confirmResetDefaults ? (
+                  <button
+                    type="button"
+                    disabled={busySys}
+                    onClick={() => setConfirmResetDefaults(true)}
+                    className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50/80 py-2.5 text-[13px] font-extrabold text-amber-800 transition hover:bg-amber-100 disabled:opacity-60"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>一键重置到默认配置</span>
+                  </button>
+                ) : (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50/90 p-3">
+                    <p className="mb-2 text-[12px] font-semibold text-amber-950">
+                      确认恢复默认配置？将重置 Wi-Fi 密码为 12345678、网关为 192.168.1.100、自动 APN，并清空分流订阅、短信与后台登录密码（保留系统版本与当前 IMEI 不变）。
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={busySys}
+                        onClick={() => {
+                          setConfirmResetDefaults(false);
+                          void execSystemAction({
+                            subAction: "reset_defaults",
+                          });
+                        }}
+                        className="flex-1 cursor-pointer rounded-xl bg-amber-600 py-2 text-[12.5px] font-extrabold text-white hover:bg-amber-700 disabled:opacity-60"
+                      >
+                        {busySysSub === "reset_defaults"
+                          ? "正在重置重启..."
+                          : "确认重置并重启"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busySys}
+                        onClick={() => setConfirmResetDefaults(false)}
+                        className="cursor-pointer rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-[12.5px] font-bold text-slate-600 hover:bg-slate-50"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
             {/* Right: Admin Password & Router Reboot */}
             <div className="flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-5 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.04)] sm:p-6">
               <form onSubmit={handlePasswordChange}>
-                <div className="flex items-center gap-2">
-                  <KeyRound className="h-4 w-4 text-indigo-600" />
-                  <h3 className="text-[16.5px] font-extrabold text-slate-900">
-                    修改系统管理员密码
-                  </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-indigo-600" />
+                    <h3 className="text-[16.5px] font-extrabold text-slate-900">
+                      后台登录密码与访问保护
+                    </h3>
+                  </div>
+                  <span
+                    className={`rounded-lg px-2.5 py-0.5 text-[11.5px] font-extrabold ${
+                      system.hasAdminPassword
+                        ? "bg-emerald-50 text-emerald-700"
+                        : "bg-slate-100 text-slate-600"
+                    }`}
+                  >
+                    {system.hasAdminPassword ? "已开启密码拦截" : "出厂默认免密直进"}
+                  </span>
                 </div>
                 <p className="mt-0.5 text-[12.5px] font-medium text-slate-500">
-                  修改设备管理后台面板的管理员密码
+                  {system.hasAdminPassword
+                    ? "当前访问管理后台需输入密码验证；可在此修改密码或关闭密码保护恢复免密。"
+                    : "出厂默认免密直接进入；设置管理员密码后将同步开启后台登录密码拦截。"}
                 </p>
 
                 <div className="mt-4 flex flex-col gap-3">
+                  {system.hasAdminPassword && (
+                    <div>
+                      <label className="mb-1 block text-[12px] font-bold text-slate-600">
+                        当前管理员密码
+                      </label>
+                      <input
+                        type="password"
+                        value={oldPwd}
+                        onChange={(e) => setOldPwd(e.target.value)}
+                        placeholder="输入当前正在使用的管理员密码"
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-[13.5px] outline-none focus:border-indigo-500 focus:bg-white"
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="mb-1 block text-[12px] font-bold text-slate-600">
-                      新管理员密码
+                      {system.hasAdminPassword ? "新管理员密码" : "设置后台登录密码"}
                     </label>
                     <input
                       type="password"
@@ -1878,8 +2194,20 @@ export function AdvancedSettingsView({
                     disabled={busySys}
                     className="mt-1 cursor-pointer rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 py-2.5 text-[13.5px] font-extrabold text-white shadow-xs hover:opacity-95 disabled:opacity-60"
                   >
-                    更新系统管理员密码
+                    {system.hasAdminPassword
+                      ? "更新后台管理员密码"
+                      : "启用后台登录密码保护"}
                   </button>
+                  {system.hasAdminPassword && (
+                    <button
+                      type="button"
+                      disabled={busySys}
+                      onClick={handleClearPassword}
+                      className="cursor-pointer rounded-xl border border-slate-200 bg-slate-50 py-2 text-[12.5px] font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-60"
+                    >
+                      关闭密码保护（恢复出厂免密直进）
+                    </button>
+                  )}
                 </div>
               </form>
 

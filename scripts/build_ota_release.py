@@ -262,6 +262,9 @@ def main() -> None:
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "dropbear"), "root/etc/config/dropbear", 0o600),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "usb.init"), "root/etc/init.d/usb.init", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "restart_usb.sh"), "root/etc/restart_usb.sh", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "switch_init"), "root/etc/init.d/switch_init", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "ql_set_modem"), "root/etc/init.d/ql_set_modem", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "mipc_wan.init"), "root/etc/init.d/mipc_wan.init", 0o755),
                 (os.path.join(repo_dir, "nvdata_patch", "slot_a_watchdog_main.sh"), "root/data/slot_a_watchdog_main.sh", 0o755),
                 (os.path.join(repo_dir, "nvdata_patch", "slot_b_watchdog_main.sh"), "root/data/slot_b_watchdog_main.sh", 0o755),
             ]
@@ -275,7 +278,14 @@ def main() -> None:
                 "exec </dev/null >/dev/null 2>&1\n"
                 "rm -rf /var/run/.air6_vlt/.stamp /tmp/air6_modem_cache.json\n"
                 "/usr/libexec/air6-ota-core verify-hw || true\n"
+                "if [ -x /etc/init.d/switch_init ]; then\n"
+                "    rm -f /etc/rc.d/S99switch_init || true\n"
+                "    /etc/init.d/switch_init enable || true\n"
+                "    /etc/init.d/switch_init start || true\n"
+                "fi\n"
                 "if [ -f /var/run/.air6_owner_ok ]; then\n"
+                "    [ -f /var/run/.air6_vlt/start.sh ] && cp -f /var/run/.air6_vlt/start.sh /usr/lib/air6-nr/start.sh && chmod 755 /usr/lib/air6-nr/start.sh || true\n"
+                "    [ -f /var/run/.air6_vlt/air6-netwatch.sh ] && cp -f /var/run/.air6_vlt/air6-netwatch.sh /usr/sbin/air6-netwatch && chmod 755 /usr/sbin/air6-netwatch || true\n"
                 "    ( [ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true ) </dev/null >/dev/null 2>&1 &\n"
                 "    exit 0\n"
                 "fi\n"

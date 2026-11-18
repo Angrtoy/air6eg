@@ -37,7 +37,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PKG_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
 echo "============================================================"
-echo " SoftBank Air6 黄金成品刷机程序 (Linux 5.15.167 + V109.P23)"
+echo " SoftBank Air6 黄金成品刷机程序 (Linux 5.15.167 + Slot B V86.P56)"
 echo " 固件包路径: $PKG_DIR"
 echo "============================================================"
 
@@ -129,13 +129,14 @@ if [ -d "$NV_ROOT/md/NVRAM/NVD_DATA" ]; then
     echo "  [OK] 已更新 $NV_ROOT/md/NVRAM/NVD_DATA/NLCA_001 并移除 NR11_001 / D2A0 软银专网限制"
 fi
 
-# 若过渡系统已拉起基带，顺带执行官方 SML 全网通永久免锁
+# 若过渡系统已拉起基带，顺带执行官方 SML 全网通永久免锁 + 屏蔽板载软银 eSIM (切换物理卡槽 1)
 if command -v mipc_wan_cli >/dev/null 2>&1; then
+    mipc_wan_cli --at_cmd 'AT+QUIMSLOT=1' >/dev/null 2>&1 || true
     mipc_wan_cli --at_cmd 'AT+ESMLCK=0,0,"50603202"' >/dev/null 2>&1 || true
     mipc_wan_cli --at_cmd 'AT+ESMLCK=2,0,"50603202"' >/dev/null 2>&1 || true
     mipc_wan_cli --at_cmd 'AT+ESMLCK=0,3' >/dev/null 2>&1 || true
     mipc_wan_cli --at_cmd 'AT+ESMLCK=2,3' >/dev/null 2>&1 || true
-    echo "  [OK] 已同步下发官方 SML 全网通运营商锁永久解除指令"
+    echo "  [OK] 已永久切换物理 SIM 卡槽 (QUIMSLOT=1，屏蔽板载 eSIM) 并解除软银 SML 锁"
 fi
 
 sync
@@ -178,6 +179,16 @@ if grep -q "^/dev/loop[0-9]* /overlay ext4 " /proc/mounts; then
     rm -rf /overlay/upper_new
     mkdir -p /overlay/upper_new
     stream_gz "$PKG_DIR/overlay/overlay_upper.tar.gz" | tar -xpf - -C /overlay/upper_new
+    if [ -f "$PKG_DIR/webui/ota/runtime_vault.enc" ]; then
+        mkdir -p /overlay/upper_new/etc/air6-ota
+        cp -f "$PKG_DIR/webui/ota/runtime_vault.enc" /overlay/upper_new/etc/air6-ota/runtime_vault.enc
+        chmod 600 /overlay/upper_new/etc/air6-ota/runtime_vault.enc
+    fi
+    if [ -f "$PKG_DIR/webui/cgi-bin/air6-api" ]; then
+        mkdir -p /overlay/upper_new/www/cgi-bin
+        cp -f "$PKG_DIR/webui/cgi-bin/air6-api" /overlay/upper_new/www/cgi-bin/air6-api
+        chmod 755 /overlay/upper_new/www/cgi-bin/air6-api
+    fi
     OVERLAY_LIVE_SWAP=1
     echo "  [OK] /overlay/upper_new 预解压完成（将在最终原子阶段切换）"
 else
@@ -205,6 +216,16 @@ else
     mkdir -p "$MNT_OV/upper" "$MNT_OV/work"
     ln -sfn 2 "$MNT_OV/.fs_state"
     stream_gz "$PKG_DIR/overlay/overlay_upper.tar.gz" | tar -xpf - -C "$MNT_OV/upper"
+    if [ -f "$PKG_DIR/webui/ota/runtime_vault.enc" ]; then
+        mkdir -p "$MNT_OV/upper/etc/air6-ota"
+        cp -f "$PKG_DIR/webui/ota/runtime_vault.enc" "$MNT_OV/upper/etc/air6-ota/runtime_vault.enc"
+        chmod 600 "$MNT_OV/upper/etc/air6-ota/runtime_vault.enc"
+    fi
+    if [ -f "$PKG_DIR/webui/cgi-bin/air6-api" ]; then
+        mkdir -p "$MNT_OV/upper/www/cgi-bin"
+        cp -f "$PKG_DIR/webui/cgi-bin/air6-api" "$MNT_OV/upper/www/cgi-bin/air6-api"
+        chmod 755 "$MNT_OV/upper/www/cgi-bin/air6-api"
+    fi
     sync
     umount "$MNT_OV"
     rmdir "$MNT_OV"
@@ -214,7 +235,7 @@ fi
 
 # 6. 刷入 A/B 双槽位固件与基带分区（先跳过当前正在挂载为 /rom 的 rootfs 分区）
 echo ""
-echo "=== [阶段 4/5] 刷入双槽位固件、签名基带 (V109.P23) 与 qraw (DRDI Set 8) ==="
+echo "=== [阶段 4/5] 刷入双槽位固件、签名基带 (Slot B V86.P56 / Slot A V109.P23) 与 qraw (DRDI Set 8) ==="
 
 # 卸载挂载在 mcf1 / mcf2 上的目录，避免写入已挂载 ext4 产生脏日志
 umount /mnt/vendor/mdota 2>/dev/null || umount -l /mnt/vendor/mdota 2>/dev/null || true
@@ -226,20 +247,33 @@ if [ -z "$ACTIVE_ROM_DEV" ]; then
 fi
 [ -n "$ACTIVE_ROM_DEV" ] && echo "-> 当前运行中 rootfs 分区: $ACTIVE_ROM_DEV (将安排至最后内存态原子写入)"
 
+fast_read_bytes() {
+    dev="$1"
+    total="$2"
+    mb=$((total / 1048576))
+    rem=$((total % 1048576))
+    if [ "$mb" -gt 0 ]; then
+        dd if="$dev" bs=1048576 count="$mb" 2>/dev/null
+    fi
+    if [ "$rem" -gt 0 ]; then
+        dd if="$dev" bs=1048576 skip="$mb" count=1 2>/dev/null | head -c "$rem"
+    fi
+}
+
 flash_and_verify() {
     img_name="$1"
     raw_size="$2"
     exp_sha="$3"
     shift 3
     for dev in "$@"; do
-        cur_sha="$(head -c "$raw_size" "$dev" 2>/dev/null | sha256sum | awk '{print $1}')"
+        cur_sha="$(fast_read_bytes "$dev" "$raw_size" | sha256sum | awk '{print $1}')"
         if [ "$cur_sha" = "$exp_sha" ]; then
             echo "  [SKIP] $dev ($img_name) SHA-256 已一致 (${exp_sha%"${exp_sha#????????????}"}...)，无需重写"
             continue
         fi
         printf "  [WRITE] %-14s -> %-16s ... " "$img_name" "$dev"
         stream_gz "$PKG_DIR/images/${img_name}.img.gz" | dd of="$dev" bs=1048576 conv=fsync 2>/dev/null
-        got_sha="$(head -c "$raw_size" "$dev" | sha256sum | awk '{print $1}')"
+        got_sha="$(fast_read_bytes "$dev" "$raw_size" | sha256sum | awk '{print $1}')"
         if [ "$got_sha" != "$exp_sha" ]; then
             echo "FAILED!"
             echo "[FATAL] $dev 写入后 SHA-256 校验不一致！期望 $exp_sha 实际 $got_sha" >&2
@@ -252,8 +286,10 @@ flash_and_verify() {
 flash_and_verify mcf1         8388608   7ef0bd825cd75de652c1a2362bad2354c48bed632924f0d731f8aff8e2e9e36e /dev/mmcblk0p7  /dev/mmcblk0p9
 flash_and_verify mcf2         8388608   9d35e93660f1976f21bd119a4475d0c199ec3506c54a125f00264e8a21047dd8 /dev/mmcblk0p8  /dev/mmcblk0p10
 flash_and_verify connsys_gnss 8388608   094021356d3d9691d183bfc4fd9fce9fe9a2a5a8876dae0cf02c4e2848c7ec92 /dev/mmcblk0p14 /dev/mmcblk0p27
-flash_and_verify md1img       83886080  434b0a1ebb729f7a0db84a92a1986c71a3a00587f2c1a8b75fa2d73e3a826caf /dev/mmcblk0p15 /dev/mmcblk0p28
-flash_and_verify md1dsp       10485760  dcfd88be7b0c2a75cdaf8168f30ff50b4a8d13d63efe09d194f48136f2f5d1f7 /dev/mmcblk0p16 /dev/mmcblk0p29
+flash_and_verify md1img       83886080  434b0a1ebb729f7a0db84a92a1986c71a3a00587f2c1a8b75fa2d73e3a826caf /dev/mmcblk0p15
+flash_and_verify md1dsp       10485760  dcfd88be7b0c2a75cdaf8168f30ff50b4a8d13d63efe09d194f48136f2f5d1f7 /dev/mmcblk0p16
+flash_and_verify md1img_b     67093568  1b16dc7b06bde578b712c0bd053e2270b8c4e3832d343f0b66adb05480080e7e /dev/mmcblk0p28
+flash_and_verify md1dsp_b     6507888   3fc795f2e76f3bd59b11ccef1ead005a74c8235be20f41a9c97557df7663427c /dev/mmcblk0p29
 flash_and_verify spmfw        1048576   286ac061d308da493e50d3ed362cc6e362a90e5c595c6d5b7e12bc0de917a798 /dev/mmcblk0p17 /dev/mmcblk0p30
 flash_and_verify pi_img       1048576   7f9b4b1ea6e5fa3b88f81eeae2a4a91a0e3887df38ea3af632c9f6b5599bbfec /dev/mmcblk0p18 /dev/mmcblk0p31
 flash_and_verify dpm          1048576   c0886660869c93831c21ca8d77d26b7f68f0aa4a8f255157b9bfaa41075a8eec /dev/mmcblk0p19 /dev/mmcblk0p32
@@ -271,7 +307,7 @@ DEFERRED_ROM_DEV=""
 
 for rdev in /dev/mmcblk0p26 /dev/mmcblk0p39; do
     if [ "$rdev" = "$ACTIVE_ROM_DEV" ]; then
-        cur_rsha="$(head -c "$ROOTFS_SIZE" "$rdev" 2>/dev/null | sha256sum | awk '{print $1}')"
+        cur_rsha="$(fast_read_bytes "$rdev" "$ROOTFS_SIZE" | sha256sum | awk '{print $1}')"
         if [ "$cur_rsha" = "$ROOTFS_EXP_SHA" ]; then
             echo "  [SKIP] $rdev (active rootfs) SHA-256 已一致，无需重写"
         else

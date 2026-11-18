@@ -1,9 +1,11 @@
 "use client";
 
-import React from "react";
-import { ArrowDownLeft, ArrowUpRight, ChevronRight } from "lucide-react";
+import React, { useState } from "react";
+import { ArrowDownLeft, ArrowUpRight, ChevronRight, KeyRound } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ColorfulIcon } from "@/components/svg/ColorfulIcons";
 import { type RouterTelemetry } from "@/hooks/useRouterTelemetry";
+import { fetchAir6Telemetry, postAir6Api } from "@/lib/air6Api";
 import { useConsoleStore } from "@/store/useConsoleStore";
 
 /**
@@ -555,8 +557,49 @@ function MiniThroughputSparkline({
 
 export function OverviewView({ telemetry }: { telemetry: RouterTelemetry }) {
   const { setActiveTab, setRfSubTab } = useConsoleStore();
+  const queryClient = useQueryClient();
   const { modem, wifi, clientCounts, mihomo, lan, system, throughputHistory } =
     telemetry;
+
+  const [pinInput, setPinInput] = useState("");
+  const [disablePinLock, setDisablePinLock] = useState(true);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinMsg, setPinMsg] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
+
+  const handleUnlockPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = pinInput.replace(/\D/g, "");
+    if (clean.length < 4 || clean.length > 8) {
+      setPinMsg({ ok: false, text: "请输入 4~8 位数字 SIM PIN 码" });
+      return;
+    }
+    setPinBusy(true);
+    setPinMsg(null);
+    try {
+      const res = await postAir6Api({
+        action: "set_mobile",
+        subAction: "pin",
+        pin: clean,
+        disablePinLock,
+      });
+      setPinInput("");
+      setPinMsg({
+        ok: true,
+        text: res.message || "SIM PIN 解锁成功，正在自动配网拨号...",
+      });
+      const fresh = await fetchAir6Telemetry(true);
+      queryClient.setQueryData(["air6-telemetry"], fresh);
+    } catch (err) {
+      setPinMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : "SIM PIN 解锁失败",
+      });
+    } finally {
+      setPinBusy(false);
+    }
+  };
 
   const carrierSummary =
     modem.carriers.length >= 2
@@ -577,6 +620,82 @@ export function OverviewView({ telemetry }: { telemetry: RouterTelemetry }) {
 
   return (
     <div className="flex flex-col gap-5">
+      {(modem.simPinLocked || pinMsg) && (
+        <section
+          className={`rounded-2xl border px-5 py-4 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.05)] sm:px-6 ${
+            modem.simPinLocked
+              ? "border-amber-200 bg-amber-50/80"
+              : pinMsg?.ok
+                ? "border-emerald-200 bg-emerald-50/80"
+                : "border-rose-200 bg-rose-50/80"
+          }`}
+        >
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-700">
+                <KeyRound className="h-4.5 w-4.5" />
+              </div>
+              <div>
+                <div className="text-[14.5px] font-extrabold text-slate-900">
+                  {modem.simPinLocked
+                    ? `检测到 ${modem.operatorShort || "SIM 卡"} 已启用 PIN 码保护`
+                    : pinMsg?.text}
+                </div>
+                <p className="mt-0.5 text-[12.5px] font-medium text-slate-600">
+                  {modem.simPinLocked
+                    ? "请输入 4~8 位 SIM PIN 码解锁；系统将自动完成运营商 APN 匹配（含广电 cbnet）与 5G 拨号。"
+                    : "SIM 卡 PIN 状态已更新。"}
+                </p>
+                {modem.simPinLocked && pinMsg && (
+                  <p
+                    className={`mt-1 text-[12px] font-bold ${
+                      pinMsg.ok ? "text-emerald-700" : "text-rose-600"
+                    }`}
+                  >
+                    {pinMsg.text}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {modem.simPinLocked && (
+              <form
+                onSubmit={handleUnlockPin}
+                className="flex flex-col gap-2 sm:items-end"
+              >
+                <div className="flex w-full gap-2 sm:w-auto">
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    placeholder="输入 4~8 位 PIN 码"
+                    className="min-w-0 flex-1 rounded-xl border border-amber-300/90 bg-white px-3.5 py-2 font-mono text-[13px] font-bold text-slate-900 outline-none focus:border-amber-500 sm:w-44"
+                  />
+                  <button
+                    type="submit"
+                    disabled={pinBusy}
+                    className="cursor-pointer rounded-xl bg-slate-900 px-4 py-2 text-[12.5px] font-bold whitespace-nowrap text-white transition hover:bg-slate-800 disabled:opacity-60"
+                  >
+                    {pinBusy ? "正在解锁..." : "立即解锁并拨号"}
+                  </button>
+                </div>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] font-semibold text-slate-700 select-none">
+                  <input
+                    type="checkbox"
+                    checked={disablePinLock}
+                    onChange={(e) => setDisablePinLock(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 accent-slate-900"
+                  />
+                  <span>同时永久关闭该卡开机 PIN 锁（推荐，断电重启免输）</span>
+                </label>
+              </form>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* =====================================================================
           ROW 1: Symmetrical 3-Stage Visual Network Topology
          ===================================================================== */}

@@ -89,13 +89,28 @@ dns_guard() {
 # 2. SIM hot-swap & delayed insertion guard: zero-reboot multi-carrier plug-and-play
 last_seen_sim_state=""
 sim_tick=0
+esim_checked=0
 sim_guard() {
     local sim_st cpin imsi last_imsi boot_id now
+    if [ "$esim_checked" = "0" ]; then
+        qslot=$(at "AT+QUIMSLOT?" 5)
+        if printf '%s\n' "$qslot" | grep -q '+QUIMSLOT: *1'; then
+            esim_checked=1
+        elif printf '%s\n' "$qslot" | grep -q '+QUIMSLOT: *2'; then
+            if at "AT+QUIMSLOT=1" 10 | grep -q "OK"; then
+                log "SIM guard: Switched from onboard eSIM (Slot 2) to physical SIM1"
+                esim_checked=1
+                rm -f /tmp/air6_modem_cache.json
+                sleep 3
+            fi
+        fi
+    fi
     sim_st=$(mipc_wan_cli --show_sim_status 2>/dev/null || true)
     boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
 
     # Fast path via binary MIPC IPC (0 AT channel load when SIM is absent)
     if printf '%s' "$sim_st" | grep -q "NOT_INSERT"; then
+        rm -f /var/run/.air6_sim_pin
         last_seen_sim_state="NOT_READY"
         return 1
     fi
@@ -115,6 +130,14 @@ sim_guard() {
         rmdir /tmp/air6-nr-attempted 2>/dev/null || true
         now=$(cut -d. -f1 /proc/uptime)
         AIR6_RUN_SUFFIX="-unlock$now" /bin/sh /usr/lib/air6-nr/start.sh
+        fails=0
+        return 0
+    fi
+    if printf '%s\n' "$cpin" | grep -q "SIM PIN" && [ -f /var/run/.air6_sim_pin ]; then
+        log "SIM guard: SIM PIN re-locked with active session PIN -> restoring automatically"
+        rmdir /tmp/air6-nr-attempted 2>/dev/null || true
+        now=$(cut -d. -f1 /proc/uptime)
+        AIR6_RUN_SUFFIX="-pinrestore$now" /bin/sh /usr/lib/air6-nr/start.sh
         fails=0
         return 0
     fi
@@ -189,10 +212,12 @@ seal_guard() {
 }
 
 seal_guard
+[ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init start >/dev/null 2>&1 || true
 sleep 35
 fails=0
 while :; do
     seal_guard
+    [ $((tick % 4)) -eq 0 ] && [ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init start >/dev/null 2>&1 || true
     dns_guard
     if [ -d /tmp/air6-nr-worker.lock ]; then sleep 20; continue; fi
     if ! sim_guard; then

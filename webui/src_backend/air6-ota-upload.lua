@@ -2,19 +2,48 @@
 local nixio = require("nixio")
 local fs = nixio.fs
 local sys = require("luci.sys")
+local jsonc = require("luci.jsonc")
 
 local method = os.getenv("REQUEST_METHOD") or ""
+local req_origin = os.getenv("HTTP_ORIGIN")
+local cors_origin = (req_origin and req_origin ~= "") and req_origin or "*"
+
 if method == "OPTIONS" then
-	io.stdout:write("Status: 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Filename\r\n\r\n")
+	io.stdout:write("Status: 204 No Content\r\nAccess-Control-Allow-Origin: " .. cors_origin .. "\r\n")
+	if req_origin and req_origin ~= "" then
+		io.stdout:write("Access-Control-Allow-Credentials: true\r\nVary: Origin\r\n")
+	end
+	io.stdout:write("Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Filename, X-Air6-Session\r\n\r\n")
 	io.stdout:flush()
 	os.exit(0)
 end
 
-local function send_err(msg)
-	io.stdout:write("Status: 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n")
-	io.stdout:write('{"ok":false,"error":"' .. tostring(msg):gsub('"', '\\"') .. '"}\n')
+local function send_err(msg, code)
+	local st_line = (code == 401) and "401 Unauthorized" or "400 Bad Request"
+	io.stdout:write("Status: " .. st_line .. "\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: " .. cors_origin .. "\r\n")
+	if req_origin and req_origin ~= "" then
+		io.stdout:write("Access-Control-Allow-Credentials: true\r\nVary: Origin\r\n")
+	end
+	io.stdout:write("\r\n")
+	local auth_flag = (code == 401) and ',"authRequired":true' or ""
+	io.stdout:write('{"ok":false' .. auth_flag .. ',"error":"' .. tostring(msg):gsub('"', '\\"') .. '"}\n')
 	io.stdout:flush()
 	os.exit(0)
+end
+
+local pwd_raw = fs.readfile("/etc/air6-ota/.adm_pwd")
+local pwd_hash = pwd_raw and (pwd_raw:gsub("%s+", ""):lower()) or ""
+if #pwd_hash == 64 and pwd_hash:match("^%x+$") then
+	local tok = (os.getenv("HTTP_X_AIR6_SESSION") or ""):gsub("%s+", ""):lower()
+	if #tok ~= 64 or not tok:match("^%x+$") then
+		tok = ((os.getenv("HTTP_COOKIE") or ""):match("air6_sid=(%x+)") or ""):lower()
+	end
+	local sraw = fs.readfile("/var/run/.air6_web_sessions.json")
+	local stbl = sraw and jsonc.parse(sraw)
+	local ent = (type(stbl) == "table" and #tok == 64) and stbl[tok] or nil
+	if not ent or ent.pwdHash ~= pwd_hash or (tonumber(ent.exp) or 0) <= os.time() then
+		send_err("请先输入管理员密码登录控制台", 401)
+	end
 end
 
 if not fs.stat("/var/run/.air6_vlt/.hw_ok") then

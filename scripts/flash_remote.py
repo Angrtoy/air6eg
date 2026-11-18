@@ -113,7 +113,16 @@ def main() -> None:
     with subprocess.Popen(upload_cmd, stdin=subprocess.PIPE) as proc:
         assert proc.stdin is not None
         with tarfile.open(fileobj=proc.stdin, mode="w|") as tf:
-            for rel in ["checksums.sha256", "manifest.json", "images", "nvdata_patch", "overlay", "scripts"]:
+            for rel in [
+                "checksums.sha256",
+                "manifest.json",
+                "images",
+                "nvdata_patch",
+                "overlay",
+                "scripts",
+                "webui/ota/runtime_vault.enc",
+                "webui/cgi-bin/air6-api",
+            ]:
                 p = REPO_DIR / rel
                 if p.exists():
                     tf.add(str(p), arcname=rel)

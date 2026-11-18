@@ -1,0 +1,37 @@
+#!/bin/sh /etc/rc.common
+
+. /usr/share/libubox/jshn.sh
+
+START=99
+USE_PROCD=1
+
+radio_on_async() {
+	(
+		local t=10 p
+		ql_datacall --nw_radio_state_set 2 >/dev/null 2>&1 &
+		p=$!
+		while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do
+			sleep 1
+			t=$((t - 1))
+		done
+		kill -0 "$p" 2>/dev/null && kill "$p" 2>/dev/null || true
+	) </dev/null >/dev/null 2>&1 &
+}
+
+boot() {
+	local bootmode auto proto
+	bootmode=$(hexdump -v /proc/device-tree/chosen/atag,boot 2>/dev/null | awk '{print $6}')
+	[ "$bootmode" = "0001" ] && return 0
+
+	radio_on_async
+
+	[ -s "/etc/config/network" ] || return 0
+	auto="$(uci -q get system.@system[0].ql_wan_lan_auto_adapt)"
+	[ "$auto" = "1" ] && return 0
+
+	proto="$(uci -q get network.wan.proto)"
+	case "$proto" in
+		mipc|ql_mipc|ql_datacall) return 0 ;;
+	esac
+	return 0
+}

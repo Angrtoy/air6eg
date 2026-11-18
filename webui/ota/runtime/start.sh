@@ -55,8 +55,42 @@ at() {
     printf '%s\n' "$txt"
 }
 
+try_auto_pin_unlock() {
+    local pin_file=/var/run/.air6_sim_pin raw saved_iccid saved_pin cur_iccid v_out
+    [ -f "$pin_file" ] || return 1
+    raw=$(head -n 1 "$pin_file" 2>/dev/null | tr -d '\r\n' || true)
+    saved_iccid=${raw%%|*}
+    saved_pin=${raw#*|}
+    case "$saved_pin" in
+        [0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+        *) rm -f "$pin_file"; return 1 ;;
+    esac
+    if [ -n "$saved_iccid" ] && [ "$saved_iccid" != "$raw" ]; then
+        cur_iccid=$(at "AT+ICCID" 5 | grep -Eo '[0-9]{15,22}' | head -n 1 || true)
+        if [ -n "$cur_iccid" ] && [ "$cur_iccid" != "$saved_iccid" ]; then
+            log "ICCID changed ($saved_iccid -> $cur_iccid); clearing cached SIM PIN"
+            rm -f "$pin_file"
+            return 1
+        fi
+    fi
+    log "SIM PIN re-locked (e.g. across CFUN=0/1); re-verifying session SIM PIN..."
+    v_out=$(mipc_wan_cli --sim_verify_pin "$saved_pin" 2>&1 || true)
+    if printf '%s' "$v_out" | grep -qiE "fail|error"; then
+        log "Session SIM PIN re-verify failed; clearing cached PIN to protect attempts"
+        rm -f "$pin_file"
+        return 1
+    fi
+    sleep 2
+    if at "AT+CPIN?" 5 | grep -q "READY"; then
+        log "Session SIM PIN re-verified -> SIM READY"
+        return 0
+    fi
+    rm -f "$pin_file"
+    return 1
+}
+
 wait_sim() { # $1 = seconds
-    local i=0 cpin_resp
+    local i=0 pin_seen=0 cpin_resp
     while [ "$i" -lt "$1" ]; do
         cpin_resp=$(at "AT+CPIN?" 5)
         printf '%s\n' "$cpin_resp" | grep -q "READY" && return 0
@@ -72,6 +106,19 @@ wait_sim() { # $1 = seconds
             at "AT+CFUN=1" 15 >/dev/null
             sleep 2; i=$((i + 2))
             continue
+        fi
+        if printf '%s\n' "$cpin_resp" | grep -q "SIM PIN"; then
+            if try_auto_pin_unlock; then
+                return 0
+            fi
+            pin_seen=$((pin_seen + 1))
+            if [ "$pin_seen" -ge 2 ]; then
+                log "SIM PIN locked; standing by for user PIN unlock via WebUI"
+                return 1
+            fi
+        elif printf '%s\n' "$cpin_resp" | grep -q "SIM PUK"; then
+            log "SIM PUK locked; standing by"
+            return 1
         fi
         if [ "$i" -eq 14 ] || [ "$i" -eq 34 ]; then
             if at "AT+CFUN?" 5 | grep -q "+CFUN: *0"; then
@@ -114,7 +161,13 @@ if [ -z "${AIR6_RUN_SUFFIX:-}" ]; then
 fi
 log "flow begin boot=$boot suffix=${AIR6_RUN_SUFFIX:-boot}"
 
-# 0. Never keep any stale cell lock
+# 0. Shield onboard SoftBank eSIM (Slot 2 / 44100) -> enforce physical Nano-SIM tray (Slot 1), and clear stale cell lock
+if at "AT+QUIMSLOT?" 5 | grep -q '+QUIMSLOT: *2'; then
+    log "Onboard SoftBank eSIM (QUIMSLOT=2) active; switching permanently to physical Nano-SIM slot (QUIMSLOT=1)"
+    at "AT+QUIMSLOT=1" 10 >/dev/null
+    rm -f /tmp/air6_modem_cache.json
+    sleep 3
+fi
 at "AT+EMMCHLCK=0" 5 >/dev/null
 
 # 1. Wait for SIM ready; if booting without SIM, exit cleanly (air6-netwatch sim_guard will re-trigger upon insertion)

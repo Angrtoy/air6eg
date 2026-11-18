@@ -20,16 +20,29 @@ if not nixio.fs.stat("/var/run/.air6_vlt/.hw_ok") then
 end
 local IS_OWNER_UNIT = (nixio.fs.stat("/var/run/.air6_owner_ok") ~= nil)
 
-local function send_json(status_code, tbl)
+local function send_json(status_code, tbl, extra_headers)
 	local status_text = (status_code == 200 and "200 OK")
 		or (status_code == 400 and "400 Bad Request")
+		or (status_code == 401 and "401 Unauthorized")
+		or (status_code == 403 and "403 Forbidden")
 		or "500 Internal Server Error"
+	local req_origin = os.getenv("HTTP_ORIGIN")
 	io.write("Status: " .. status_text .. "\r\n")
 	io.write("Content-Type: application/json; charset=utf-8\r\n")
 	io.write("Cache-Control: no-store, no-cache, must-revalidate\r\n")
-	io.write("Access-Control-Allow-Origin: *\r\n")
+	io.write("Access-Control-Allow-Origin: " .. (req_origin and req_origin ~= "" and req_origin or "*") .. "\r\n")
+	if req_origin and req_origin ~= "" then
+		io.write("Access-Control-Allow-Credentials: true\r\n")
+		io.write("Vary: Origin\r\n")
+	end
 	io.write("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
-	io.write("Access-Control-Allow-Headers: Content-Type\r\n\r\n")
+	io.write("Access-Control-Allow-Headers: Content-Type, X-Air6-Session, X-Filename\r\n")
+	if type(extra_headers) == "table" then
+		for _, hline in ipairs(extra_headers) do
+			io.write(hline .. "\r\n")
+		end
+	end
+	io.write("\r\n")
 	io.write(jsonc.stringify(tbl or {}) .. "\n")
 	io.flush()
 end
@@ -102,6 +115,130 @@ end
 
 local function exec_trim(cmd)
 	return trim(sys.exec(cmd .. " 2>/dev/null") or "")
+end
+
+local ADM_PWD_FILE = "/etc/air6-ota/.adm_pwd"
+local WEB_SESS_FILE = "/var/run/.air6_web_sessions.json"
+local LOGIN_GUARD_FILE = "/var/run/.air6_login_guard.json"
+local ORIG_IMEI_DATA = "/data/orig_imei.txt"
+local ORIG_IMEI_ETC = "/etc/air6-ota/.orig_imei"
+
+local function get_admin_pwd_hash()
+	local raw = read_file_str(ADM_PWD_FILE)
+	if not raw then return nil end
+	local h = trim(raw):lower()
+	if #h == 64 and h:match("^%x+$") then
+		return h
+	end
+	return nil
+end
+
+local function hash_admin_password(pwd)
+	local ptmp = "/var/run/.adm_h_" .. tostring(nixio.getpid())
+	write_file_str(ptmp, "AIROS_CONSOLE_ADMIN_V1:" .. tostring(pwd or ""))
+	nixio.fs.chmod(ptmp, 600)
+	local dgst = exec_trim("sha256sum " .. sh_quote(ptmp) .. " | awk '{print $1}'"):lower()
+	os.remove(ptmp)
+	return (#dgst == 64 and dgst:match("^%x+$")) and dgst or nil
+end
+
+local function extract_request_session_token()
+	local hdr_tok = trim(os.getenv("HTTP_X_AIR6_SESSION") or ""):lower()
+	if #hdr_tok == 64 and hdr_tok:match("^%x+$") then
+		return hdr_tok
+	end
+	local ck = os.getenv("HTTP_COOKIE") or ""
+	local ck_tok = ck:match("air6_sid=(%x+)")
+	if ck_tok and #ck_tok == 64 then
+		return ck_tok:lower()
+	end
+	return nil
+end
+
+local function read_web_sessions()
+	local raw = read_file_str(WEB_SESS_FILE)
+	local parsed = raw and jsonc.parse(raw)
+	return (type(parsed) == "table") and parsed or {}
+end
+
+local function write_web_sessions(tbl)
+	write_file_atomic(WEB_SESS_FILE, jsonc.stringify(tbl or {}))
+	nixio.fs.chmod(WEB_SESS_FILE, 600)
+end
+
+local function is_web_session_valid()
+	local pwd_hash = get_admin_pwd_hash()
+	if not pwd_hash then
+		return true
+	end
+	local tok = extract_request_session_token()
+	if not tok then
+		return false
+	end
+	local sessions = read_web_sessions()
+	local entry = sessions[tok]
+	if type(entry) == "table" and entry.pwdHash == pwd_hash and (tonumber(entry.exp) or 0) > os.time() then
+		return true
+	end
+	return false
+end
+
+local function create_web_session(pwd_hash, clear_others)
+	local tok = exec_trim("openssl rand -hex 32"):lower()
+	if #tok ~= 64 or not tok:match("^%x+$") then
+		local rtmp = "/var/run/.sid_r_" .. tostring(nixio.getpid())
+		write_file_str(rtmp, (read_file_str("/proc/sys/kernel/random/uuid") or "") .. ":" .. tostring(os.time()) .. ":" .. tostring(nixio.getpid()))
+		tok = exec_trim("sha256sum " .. sh_quote(rtmp) .. " | awk '{print $1}'"):lower()
+		os.remove(rtmp)
+	end
+	local now_ts = os.time()
+	local sessions = clear_others and {} or read_web_sessions()
+	local kept = {}
+	local count = 0
+	for k, v in pairs(sessions) do
+		if type(k) == "string" and #k == 64 and type(v) == "table" and v.pwdHash == pwd_hash and (tonumber(v.exp) or 0) > now_ts and count < 11 then
+			kept[k] = v
+			count = count + 1
+		end
+	end
+	kept[tok] = {
+		pwdHash = pwd_hash,
+		exp = now_ts + 604800,
+	}
+	write_web_sessions(kept)
+	return tok
+end
+
+local function calc_imei_luhn_digit(d14)
+	local sum = 0
+	for i = 1, 14 do
+		local n = tonumber(d14:sub(i, i)) or 0
+		if i % 2 == 0 then
+			n = n * 2
+			if n >= 10 then n = n - 9 end
+		end
+		sum = sum + n
+	end
+	return tostring((10 - (sum % 10)) % 10)
+end
+
+local function get_or_record_orig_imei(live_imei)
+	local saved = trim(read_file_str(ORIG_IMEI_DATA) or read_file_str(ORIG_IMEI_ETC) or "")
+	if saved:match("^%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d$") and saved ~= "000000000000000" then
+		return saved
+	end
+	local clean_live = trim(live_imei or "")
+	if clean_live:match("^%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d$") and clean_live ~= "000000000000000" then
+		if nixio.fs.stat("/data") then
+			write_file_atomic(ORIG_IMEI_DATA, clean_live .. "\n")
+			nixio.fs.chmod(ORIG_IMEI_DATA, 600)
+		end
+		os.execute("mkdir -p /etc/air6-ota && chmod 700 /etc/air6-ota")
+		write_file_atomic(ORIG_IMEI_ETC, clean_live .. "\n")
+		nixio.fs.chmod(ORIG_IMEI_ETC, 600)
+		return clean_live
+	end
+	return ""
 end
 
 local function clear_stuck_sms_prompt()
@@ -333,6 +470,18 @@ local function collect_modem_cached(force)
 	local sim_raw = exec_trim("mipc_wan_cli --show_sim_status")
 	local sim_ready = (sim_raw:find("COMPLETE_READY", 1, true) ~= nil)
 		or (sim_raw:find("SIM_STATUS_READY", 1, true) ~= nil)
+	local sim_pin_locked = (not sim_ready) and (sim_raw:find("SIM_PIN", 1, true) ~= nil)
+	local sim_puk_locked = (not sim_ready) and (sim_raw:find("SIM_PUK", 1, true) ~= nil)
+	if (not sim_ready) and (not sim_pin_locked) and (not sim_puk_locked) and (not sim_raw:find("NOT_INSERT", 1, true)) then
+		local cpin_chk = at_cmd("AT+CPIN?")
+		if cpin_chk:find("SIM PIN", 1, true) then
+			sim_pin_locked = true
+		elseif cpin_chk:find("SIM PUK", 1, true) then
+			sim_puk_locked = true
+		elseif cpin_chk:find("READY", 1, true) then
+			sim_ready = true
+		end
+	end
 	local radio_raw = exec_trim("mipc_wan_cli --nw_radio_state_get")
 	local radio_on = (radio_raw:find("RADIO_STATE_ON", 1, true) ~= nil)
 	local rat_raw = exec_trim("mipc_wan_cli --nw_get_rat")
@@ -576,8 +725,30 @@ local function collect_modem_cached(force)
 
 	local egmr = at_cmd("AT+EGMR=0,7")
 	local imei = egmr:match("(%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d?)") or ""
-	local iccid_raw = sim_ready and at_cmd("AT+ICCID") or ""
+	local orig_imei = get_or_record_orig_imei(imei)
+	local iccid_raw = (sim_ready or sim_pin_locked or sim_puk_locked) and at_cmd("AT+ICCID") or ""
 	local iccid = iccid_raw:match("(%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d+)") or ""
+	if (sim_pin_locked or sim_puk_locked) and mccmnc == "" and #iccid >= 6 then
+		local icc_p6 = iccid:sub(1, 6)
+		local icc_carrier = nil
+		if icc_p6 == "898615" then
+			icc_carrier = "中国广电"
+		elseif icc_p6 == "898600" or icc_p6 == "898602" or icc_p6 == "898604" or icc_p6 == "898607" or icc_p6 == "898608" then
+			icc_carrier = "中国移动"
+		elseif icc_p6 == "898601" or icc_p6 == "898606" or icc_p6 == "898609" then
+			icc_carrier = "中国联通"
+		elseif icc_p6 == "898603" or icc_p6 == "898611" then
+			icc_carrier = "中国电信"
+		end
+		op_short = icc_carrier or (sim_pin_locked and "SIM 卡已锁 PIN" or "SIM 卡已锁 PUK")
+		operator_full = icc_carrier and (icc_carrier .. (sim_pin_locked and " · 待解锁 PIN" or " · 待解锁 PUK")) or op_short
+	elseif sim_pin_locked and mccmnc == "" then
+		op_short = "SIM 卡已锁 PIN"
+		operator_full = "SIM 卡已启用 PIN 锁"
+	elseif sim_puk_locked and mccmnc == "" then
+		op_short = "SIM 卡已锁 PUK"
+		operator_full = "SIM 卡已锁 PUK"
+	end
 
 	local cgd = at_cmd("AT+CGDCONT?")
 	local u_wan = uci_mod.cursor()
@@ -644,17 +815,27 @@ local function collect_modem_cached(force)
 			or "离线",
 		signalBars = bars,
 		simReady = sim_ready,
-		simStatus = sim_ready and "已就绪" or (sim_raw ~= "" and sim_raw or "未插入 SIM 卡"),
+		simPinLocked = sim_pin_locked,
+		simPukLocked = sim_puk_locked,
+		simStatus = sim_ready and "已就绪"
+			or (sim_pin_locked and "已启用 PIN 锁（待解锁）")
+			or (sim_puk_locked and "已锁 PUK（需 PUK 码）")
+			or (sim_raw:find("NOT_INSERT", 1, true) and "未插入 SIM 卡")
+			or (sim_raw ~= "" and sim_raw or "未插入 SIM 卡"),
 		radioOn = radio_on,
 		ratCode = rat_code,
 		ratCur = rat_cur,
 		registered = is_registered,
 		roaming = reg_status:find("ROAMING", 1, true) ~= nil,
 		regStateText = reg_status:find("HOME", 1, true) and "已注册（本地网络）"
-			or (reg_status:find("ROAMING", 1, true) and "已注册（漫游）" or "未注册 / 搜索中"),
+			or (reg_status:find("ROAMING", 1, true) and "已注册（漫游）")
+			or (sim_pin_locked and "等待输入 SIM PIN 解锁")
+			or (sim_puk_locked and "SIM PUK 已锁定")
+			or "未注册 / 搜索中",
 		imsOn = ims_cfg_raw:find("On", 1, true) ~= nil,
 		imsReg = ims_reg_raw == "Registered" or ims_reg_raw:find(": Registered", 1, true) ~= nil,
 		imei = imei,
+		origImei = orig_imei,
 		iccid = iccid,
 		imsi = imsi,
 		apn = apn_val or "cmnet",
@@ -1607,6 +1788,7 @@ local function get_system_summary(rt)
 		watchdogRunning = watchdog_ok,
 		engMaintOpen = eng_open,
 		ownerMode = IS_OWNER_UNIT,
+		hasAdminPassword = (get_admin_pwd_hash() ~= nil),
 		unreadSms = unread_sms,
 		temps = get_thermals(),
 	}
@@ -3688,6 +3870,23 @@ local query = parse_query(os.getenv("QUERY_STRING") or "")
 
 if method == "GET" then
 	local action = query.action or "telemetry"
+	if action == "auth_status" then
+		send_json(200, {
+			ok = true,
+			passwordConfigured = (get_admin_pwd_hash() ~= nil),
+			authenticated = is_web_session_valid(),
+		})
+		os.exit(0)
+	end
+	if not is_web_session_valid() then
+		send_json(401, {
+			ok = false,
+			authRequired = true,
+			passwordConfigured = true,
+			error = "请先输入管理员密码登录控制台",
+		})
+		os.exit(0)
+	end
 	if action == "telemetry" then
 		local u = uci_mod.cursor()
 		local rt = get_realtime_wan_and_speed()
@@ -4145,6 +4344,97 @@ end
 -- ============================================================================
 local body = read_body_json()
 local action = body.action or query.action or ""
+
+if action == "auth_login" then
+	local pwd_hash = get_admin_pwd_hash()
+	if not pwd_hash then
+		send_json(200, {
+			ok = true,
+			authenticated = true,
+			passwordConfigured = false,
+			message = "当前未启用后台密码保护",
+		})
+		os.exit(0)
+	end
+	local now_ts = os.time()
+	local g_raw = read_file_str(LOGIN_GUARD_FILE)
+	local g_tbl = g_raw and jsonc.parse(g_raw)
+	if type(g_tbl) ~= "table" then g_tbl = {} end
+	local lock_until = tonumber(g_tbl.lockUntil) or 0
+	if now_ts < lock_until then
+		send_json(401, {
+			ok = false,
+			authRequired = true,
+			error = string.format("密码连续错误次数过多，请等待 %d 秒后再试", lock_until - now_ts),
+		})
+		os.exit(0)
+	end
+	local input_pwd = tostring(body.password or "")
+	local input_hash = (#input_pwd >= 1 and #input_pwd <= 128) and hash_admin_password(input_pwd) or nil
+	if input_hash and input_hash == pwd_hash then
+		os.remove(LOGIN_GUARD_FILE)
+		local tok = create_web_session(pwd_hash, false)
+		send_json(200, {
+			ok = true,
+			authenticated = true,
+			passwordConfigured = true,
+			sessionToken = tok,
+			message = "管理员登录成功",
+		}, {
+			"Set-Cookie: air6_sid=" .. tok .. "; Path=/; Max-Age=604800; SameSite=Lax; HttpOnly",
+		})
+		os.exit(0)
+	else
+		local fails = (tonumber(g_tbl.fails) or 0) + 1
+		local penalty = 0
+		if fails >= 10 then
+			penalty = 300
+		elseif fails >= 5 then
+			penalty = 30
+		end
+		write_file_atomic(LOGIN_GUARD_FILE, jsonc.stringify({
+			fails = fails,
+			lockUntil = penalty > 0 and (now_ts + penalty) or 0,
+			updatedAt = now_ts,
+		}))
+		nixio.fs.chmod(LOGIN_GUARD_FILE, 600)
+		nixio.nanosleep(0, 250000000)
+		send_json(401, {
+			ok = false,
+			authRequired = true,
+			error = penalty > 0
+				and string.format("管理员密码错误，已开启安全冷却 %d 秒", penalty)
+				or "管理员密码错误，请核对后重试",
+		})
+		os.exit(0)
+	end
+elseif action == "auth_logout" then
+	local tok = extract_request_session_token()
+	if tok then
+		local sessions = read_web_sessions()
+		sessions[tok] = nil
+		write_web_sessions(sessions)
+	end
+	send_json(200, {
+		ok = true,
+		authRequired = (get_admin_pwd_hash() ~= nil),
+		message = "已安全退出管理后台",
+	}, {
+		"Set-Cookie: air6_sid=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly",
+	})
+	os.exit(0)
+end
+
+if not is_web_session_valid() then
+	send_json(401, {
+		ok = false,
+		authRequired = true,
+		passwordConfigured = true,
+		error = "登录会话已过期，请重新输入管理员密码",
+	})
+	os.exit(0)
+end
+
 local u = uci_mod.cursor()
 
 if action == "save_wifi" then
@@ -4293,17 +4583,157 @@ elseif action == "set_mobile" then
 		end
 	elseif sub == "pin" then
 		local pin = tostring(body.pin or ""):gsub("[^%d]", "")
-		if #pin >= 4 then
+		local disable_lock = (body.disablePinLock == true or tostring(body.disablePinLock) == "true" or tostring(body.disablePinLock) == "1")
+		if #pin >= 4 and #pin <= 8 then
 			local out = exec_trim("mipc_wan_cli --sim_verify_pin " .. sh_quote(pin))
-			local m = collect_modem_cached(true)
-			if m.simReady or not out:lower():find("fail") then
-				send_json(200, { ok = true, message = "SIM PIN 验证成功：SIM 卡状态 " .. m.simStatus })
+			local out_low = out:lower()
+			local pin_ok = false
+			if not out_low:find("fail", 1, true) and not out_low:find("error", 1, true) then
+				for _ = 1, 5 do
+					local st_chk = exec_trim("mipc_wan_cli --show_sim_status")
+					if st_chk:find("COMPLETE_READY", 1, true) or st_chk:find("SIM_STATUS_READY", 1, true) then
+						pin_ok = true
+						break
+					end
+					local cp_chk = at_cmd("AT+CPIN?")
+					if cp_chk:find("READY", 1, true) then
+						pin_ok = true
+						break
+					end
+					nixio.nanosleep(0, 800000000)
+				end
+			end
+			if pin_ok then
+				local icc_r = at_cmd("AT+ICCID")
+				local cur_icc = icc_r:match("(%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d+)") or ""
+				local extra_note = ""
+				if disable_lock then
+					local clck_resp = at_cmd(string.format('AT+CLCK="SC",0,"%s"', pin))
+					if clck_resp:find("OK", 1, true) then
+						os.remove("/var/run/.air6_sim_pin")
+						extra_note = "，并已永久关闭该卡开机 PIN 锁（重启免重复输入）"
+					else
+						nixio.fs.writefile("/var/run/.air6_sim_pin", (cur_icc ~= "" and (cur_icc .. "|") or "") .. pin .. "\n")
+						nixio.fs.chmod("/var/run/.air6_sim_pin", 600)
+					end
+				else
+					nixio.fs.writefile("/var/run/.air6_sim_pin", (cur_icc ~= "" and (cur_icc .. "|") or "") .. pin .. "\n")
+					nixio.fs.chmod("/var/run/.air6_sim_pin", 600)
+				end
+				os.remove(MODEM_CACHE_PATH)
+				os.execute(string.format(
+					"( rmdir /tmp/air6-nr-attempted 2>/dev/null || true; AIR6_RUN_SUFFIX='-pin%d' /bin/sh /usr/lib/air6-nr/start.sh; ifup wan ) </dev/null >/dev/null 2>&1 &",
+					os.time()
+				))
+				local m = collect_modem_cached(true)
+				send_json(200, {
+					ok = true,
+					message = "SIM PIN 解锁成功，正在自动匹配运营商 APN 并拨号上网" .. extra_note,
+					simStatus = m.simStatus,
+				})
 			else
-				send_json(400, { ok = false, error = "SIM PIN 解锁失败：PIN 码错误或已被锁定" })
+				send_json(400, { ok = false, error = "SIM PIN 解锁失败：PIN 码错误或剩余次数不足，请核对后再试" })
 			end
 		else
 			send_json(400, { ok = false, error = "请输入有效的 4~8 位数字 PIN 码" })
 		end
+	elseif sub == "imei" then
+		local imei_mode = tostring(body.mode or "set")
+		local cur_egmr = at_cmd("AT+EGMR=0,7")
+		local cur_imei = cur_egmr:match("(%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d)") or ""
+		local orig_imei = get_or_record_orig_imei(cur_imei)
+		local target_imei = ""
+		if imei_mode == "restore" then
+			if #orig_imei ~= 15 then
+				send_json(400, { ok = false, error = "未找到本机出厂备份 IMEI，无法自动恢复" })
+				os.exit(0)
+			end
+			target_imei = orig_imei
+		else
+			local raw_in = tostring(body.imei or ""):gsub("[%s%-]", "")
+			if not raw_in:match("^%d+$") then
+				send_json(400, { ok = false, error = "IMEI 必须为纯数字（支持输入 14 位自动补校验位，或完整 15 位）" })
+				os.exit(0)
+			end
+			if #raw_in == 14 then
+				target_imei = raw_in .. calc_imei_luhn_digit(raw_in)
+			elseif #raw_in == 15 then
+				local exp_d15 = calc_imei_luhn_digit(raw_in:sub(1, 14))
+				if raw_in:sub(15, 15) ~= exp_d15 then
+					if body.autoFixLuhn == true then
+						target_imei = raw_in:sub(1, 14) .. exp_d15
+					else
+						send_json(400, {
+							ok = false,
+							expectedImei = raw_in:sub(1, 14) .. exp_d15,
+							error = string.format(
+								"第 15 位 Luhn 校验码不正确（前 14 位对应的合规串号应为 %s%s，请核对或一键修正）",
+								raw_in:sub(1, 14),
+								exp_d15
+							),
+						})
+						os.exit(0)
+					end
+				else
+					target_imei = raw_in
+				end
+			else
+				send_json(400, { ok = false, error = "请输入有效的 14 位或 15 位数字 IMEI" })
+				os.exit(0)
+			end
+			if target_imei == "000000000000000" then
+				send_json(400, { ok = false, error = "禁止写入全 0 非法串号" })
+				os.exit(0)
+			end
+		end
+
+		if target_imei == cur_imei then
+			send_json(200, {
+				ok = true,
+				imei = target_imei,
+				origImei = orig_imei,
+				message = "当前设备生效串号已是 " .. target_imei .. "，无需重复写入",
+			})
+			os.exit(0)
+		end
+
+		at_cmd(string.format('AT+EGMR=1,7,"%s"', target_imei))
+		sleep_ms(500)
+		local verify_imei = (at_cmd("AT+EGMR=0,7"):match("(%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d)") or "")
+		if verify_imei ~= target_imei then
+			at_cmd("AT+CFUN=0")
+			sleep_ms(700)
+			at_cmd(string.format('AT+EGMR=1,7,"%s"', target_imei))
+			sleep_ms(600)
+			at_cmd("AT+CFUN=1")
+			sleep_ms(900)
+			verify_imei = (at_cmd("AT+EGMR=0,7"):match("(%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d)") or "")
+		end
+
+		if verify_imei ~= target_imei then
+			send_json(500, { ok = false, error = "基带拒绝写入该 IMEI，原设备串号保持不变" })
+			os.exit(0)
+		end
+
+		write_file_atomic("/tmp/imei", target_imei .. "\n")
+		os.remove(MODEM_CACHE_PATH)
+		os.execute("sync")
+		at_cmd("AT+CFUN=4")
+		sleep_ms(700)
+		at_cmd("AT+CFUN=1")
+		os.execute(string.format(
+			"( if [ -f /var/run/.air6_sim_pin ]; then rmdir /tmp/air6-nr-attempted 2>/dev/null || true; AIR6_RUN_SUFFIX='-imei%d' /bin/sh /usr/lib/air6-nr/start.sh; else sleep 4; ifup wan; fi ) </dev/null >/dev/null 2>&1 &",
+			os.time()
+		))
+		local m = collect_modem_cached(true)
+		send_json(200, {
+			ok = true,
+			imei = target_imei,
+			origImei = m.origImei,
+			message = (imei_mode == "restore")
+				and ("已恢复本机出厂原装 IMEI：" .. target_imei .. "，射频正在重新驻网拨号")
+				or ("设备串号修改成功：新 IMEI " .. target_imei .. " 已写入生效，正在重新驻网拨号"),
+		})
 	else
 		send_json(400, { ok = false, error = "未知移动网络子操作" })
 	end
@@ -4519,6 +4949,12 @@ elseif action == "set_mihomo" then
 	elseif sub == "mode" then
 		local m = tostring(body.mode or "rule"):lower()
 		if m ~= "rule" and m ~= "global" and m ~= "direct" then m = "rule" end
+		if m == "global" then
+			sys.exec(string.format(
+				"curl -sS -m 2 -o /dev/null -X PUT -H %s -H 'Content-Type: application/json' -d %s http://127.0.0.1:%s/proxies/GLOBAL 2>/dev/null",
+				auth_hdr, sh_quote(jsonc.stringify({ name = "⚡ 自动最低延迟" })), cn_port
+			))
+		end
 		local hc = exec_trim(string.format(
 			"curl -sS -m 3 -o /dev/null -w '%%{http_code}' -X PATCH -H %s -H 'Content-Type: application/json' -d %s http://127.0.0.1:%s/configs",
 			auth_hdr, sh_quote(jsonc.stringify({ mode = m })), cn_port
@@ -4909,34 +5345,65 @@ elseif action == "system_action" then
 			send_json(500, { ok = false, error = "WAN 重拨后暂未分配到 IP 地址，请检查蜂窝驻网与 APN 状态" })
 		end
 	elseif sub == "set_password" then
+		local cur_hash = get_admin_pwd_hash()
+		if cur_hash then
+			local old_pwd = tostring(body.oldPassword or "")
+			local old_h = (#old_pwd >= 1 and #old_pwd <= 128) and hash_admin_password(old_pwd) or nil
+			if not old_h or old_h ~= cur_hash then
+				send_json(400, { ok = false, error = "当前管理员密码不正确，请核对后再修改" })
+				os.exit(0)
+			end
+		end
 		local pwd = tostring(body.password or "")
 		if #pwd < 4 or #pwd > 128 then
 			send_json(400, { ok = false, error = "新密码长度需在 4 到 128 位之间" })
 			os.exit(0)
 		end
+		os.execute("mkdir -p /etc/air6-ota && chmod 700 /etc/air6-ota")
+		local dgst = hash_admin_password(pwd)
 		if IS_OWNER_UNIT then
 			local q = sh_quote(pwd)
-			local rc = os.execute("printf '%s\\n%s\\n' " .. q .. " " .. q .. " | passwd root >/dev/null 2>&1")
-			if rc == 0 or rc == true then
-				send_json(200, { ok = true, message = "系统管理员密码修改成功" })
-			else
-				send_json(500, { ok = false, error = "系统管理员密码修改失败" })
-			end
+			os.execute("printf '%s\\n%s\\n' " .. q .. " " .. q .. " | passwd root >/dev/null 2>&1 || true")
 		else
-			os.execute("mkdir -p /etc/air6-ota && chmod 700 /etc/air6-ota")
-			local ptmp = "/tmp/.adm_p_" .. tostring(nixio.getpid())
-			write_file_str(ptmp, "AIROS_CONSOLE_ADMIN_V1:" .. pwd)
-			nixio.fs.chmod(ptmp, 600)
-			local dgst = exec_trim("sha256sum " .. sh_quote(ptmp) .. " | awk '{print $1}'")
-			os.remove(ptmp)
 			os.execute("passwd -l root >/dev/null 2>&1 || true")
-			if #dgst == 64 and write_file_atomic("/etc/air6-ota/.adm_pwd", dgst .. "\n") then
-				nixio.fs.chmod("/etc/air6-ota/.adm_pwd", 600)
-				send_json(200, { ok = true, message = "面板管理密码已更新保存" })
-			else
-				send_json(500, { ok = false, error = "面板管理密码保存失败" })
-			end
 		end
+		if dgst and #dgst == 64 and write_file_atomic(ADM_PWD_FILE, dgst .. "\n") then
+			nixio.fs.chmod(ADM_PWD_FILE, 600)
+			os.remove(LOGIN_GUARD_FILE)
+			local new_tok = create_web_session(dgst, true)
+			send_json(200, {
+				ok = true,
+				passwordConfigured = true,
+				sessionToken = new_tok,
+				message = cur_hash and "后台管理员登录密码已更新生效（其他浏览器会话已下线）" or "后台登录密码保护已开启生效",
+			}, {
+				"Set-Cookie: air6_sid=" .. new_tok .. "; Path=/; Max-Age=604800; SameSite=Lax; HttpOnly",
+			})
+		else
+			send_json(500, { ok = false, error = "面板管理密码保存失败" })
+		end
+	elseif sub == "clear_password" then
+		local cur_hash = get_admin_pwd_hash()
+		if not cur_hash then
+			send_json(200, { ok = true, passwordConfigured = false, message = "当前已是出厂免密直接进入状态" })
+			os.exit(0)
+		end
+		local old_pwd = tostring(body.oldPassword or "")
+		local old_h = (#old_pwd >= 1 and #old_pwd <= 128) and hash_admin_password(old_pwd) or nil
+		if not old_h or old_h ~= cur_hash then
+			send_json(400, { ok = false, error = "当前管理员密码不正确，无法取消密码保护" })
+			os.exit(0)
+		end
+		os.remove(ADM_PWD_FILE)
+		os.remove(WEB_SESS_FILE)
+		os.remove(LOGIN_GUARD_FILE)
+		send_json(200, {
+			ok = true,
+			passwordConfigured = false,
+			message = "已关闭后台登录密码保护，恢复出厂免密直接进入",
+		}, {
+			"Set-Cookie: air6_sid=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly",
+		})
 	elseif sub == "eng_maint" then
 		if not nixio.fs.stat("/usr/libexec/air6-ota-core") then
 			send_json(500, { ok = false, error = "系统安全校验组件未就绪" })
@@ -4978,6 +5445,126 @@ elseif action == "system_action" then
 		end
 	elseif sub == "reboot_router" then
 		send_json(200, { ok = true, message = "重启指令已确认生效：整机即将重新启动，请约 60 秒后重新连接" })
+		os.execute("(sleep 1; /sbin/reboot) >/dev/null 2>&1 &")
+	elseif sub == "reset_defaults" then
+		-- 1. Reset OpenClash / Mihomo to clean disabled state (preserving rules & kernel)
+		u:set("openclash", "config", "enable", "0")
+		u:set("openclash", "config", "proxy_mode", "rule")
+		u:foreach("openclash", "config_subscribe", function(s)
+			u:set("openclash", s[".name"], "address", "")
+		end)
+		u:commit("openclash")
+		os.execute("/etc/init.d/openclash stop </dev/null >/dev/null 2>&1 || true; killall -q clash 2>/dev/null || true")
+		pcall(update_yaml_provider_url, CONFIG_YAML_PATH, "")
+		pcall(update_yaml_provider_url, RUNTIME_YAML_PATH, "")
+		os.remove(SUB_META_PATH)
+		os.execute("rm -f /etc/openclash/proxy_provider/*.yaml 2>/dev/null || true")
+
+		-- 2. Reset Wi-Fi 7 SSIDs, keys & TX power to Golden defaults
+		u:set("wireless", "ra0", "disabled", "0")
+		u:set("wireless", "ra0", "ssid", "AP_MTK_2.4G")
+		u:set("wireless", "ra0", "key", "12345678")
+		u:set("wireless", "ra0", "encryption", "sae-mixed")
+		u:set("wireless", "rai0", "disabled", "0")
+		u:set("wireless", "rai0", "ssid", "AP_MTK_MLO")
+		u:set("wireless", "rai0", "key", "12345678")
+		u:set("wireless", "rai0", "encryption", "sae-mixed")
+		u:set("wireless", "rax0", "disabled", "1")
+		u:set("wireless", "rax0", "ssid", "AP_MTK_MT7990_6G")
+		u:set("wireless", "rax0", "key", "12345678")
+		u:set("wireless", "rax0", "encryption", "sae-mixed")
+		u:commit("wireless")
+		if u:get("mtwifipower", "settings") then
+			u:set("mtwifipower", "settings", "level", "high")
+			u:commit("mtwifipower")
+		end
+
+		-- 3. Reset LAN gateway (192.168.1.100 / 192.168.3.1), DHCP pool, static leases & DNS
+		u:set("network", "lan", "ipaddr", "192.168.1.100")
+		u:set("network", "lan", "netmask", "255.255.255.0")
+		u:delete("network", "lan", "dns")
+		if u:get("network", "lan_compat") then
+			u:set("network", "lan_compat", "ipaddr", "192.168.3.1")
+			u:set("network", "lan_compat", "netmask", "255.255.255.0")
+		end
+		u:delete("network", "wan", "manual_apn_imsi")
+		u:set("network", "wan", "proto", "ql_datacall")
+		u:set("network", "wan", "device", "ccmni")
+		u:set("network", "wan", "apn", "")
+		u:set("network", "wan", "iaapn", "")
+		u:set("network", "wan", "plmn", "")
+		u:set("network", "wan", "auth", "0")
+		u:set("network", "wan", "username", "")
+		u:set("network", "wan", "password", "")
+		u:set("network", "wan", "iptype", "3")
+		u:set("network", "wan", "iaiptype", "3")
+		u:set("network", "wan", "roamingtype", "3")
+		u:set("network", "wan", "iaroamingtype", "3")
+		u:set("network", "wan", "dataroaming", "1")
+		u:set("network", "wan", "mtu", "1500")
+		u:set("network", "wan", "auto_conf", "1")
+		u:commit("network")
+
+		u:set("dhcp", "lan", "ignore", "0")
+		u:set("dhcp", "lan", "start", "100")
+		u:set("dhcp", "lan", "limit", "150")
+		u:set("dhcp", "lan", "leasetime", "12h")
+		u:set("dhcp", "lan", "ra", "disabled")
+		u:set("dhcp", "lan", "dhcpv6", "disabled")
+		local host_secs = {}
+		u:foreach("dhcp", "host", function(s) host_secs[#host_secs + 1] = s[".name"] end)
+		for _, hn in ipairs(host_secs) do u:delete("dhcp", hn) end
+		u:foreach("dhcp", "dnsmasq", function(s)
+			u:delete("dhcp", s[".name"], "server")
+			u:delete("dhcp", s[".name"], "noresolv")
+		end)
+		u:commit("dhcp")
+
+		-- 4. Reset Firewall rules, port forwards & DMZ (enforcing flow_offloading=0)
+		local redir_secs = {}
+		u:foreach("firewall", "redirect", function(s) redir_secs[#redir_secs + 1] = s[".name"] end)
+		for _, rn in ipairs(redir_secs) do u:delete("firewall", rn) end
+		u:foreach("firewall", "defaults", function(s)
+			u:set("firewall", s[".name"], "syn_flood", "1")
+			u:set("firewall", s[".name"], "drop_invalid", "0")
+			u:set("firewall", s[".name"], "flow_offloading", "0")
+			u:set("firewall", s[".name"], "flow_offloading_hw", "0")
+		end)
+		u:foreach("firewall", "rule", function(s)
+			if s.name == "Allow-Ping" and s.src == "wan" then
+				u:set("firewall", s[".name"], "target", "DROP")
+			end
+		end)
+		u:commit("firewall")
+
+		-- 5. Clear cellular cell/RAT locks (IMEI intentionally untouched to prevent carrier SIM lock!)
+		at_cmd("AT+EMMCHLCK=0")
+		at_cmd("AT+ECASW=1")
+		at_cmd("AT+ERAT=21,128")
+		os.remove("/data/air6-nr/last_imsi")
+		os.remove("/var/run/.air6_sim_pin")
+		os.remove(MODEM_CACHE_PATH)
+
+		-- 6. Clear SMS, call history & Web Console login password -> factory passwordless default
+		pcall(function()
+			ensure_sms_db()
+			sqlite_exec("DELETE FROM sms;")
+		end)
+		os.remove(CALL_HISTORY_PATH)
+		os.remove(TELEPHONY_STATE_PATH)
+		os.remove(ADM_PWD_FILE)
+		os.remove(WEB_SESS_FILE)
+		os.remove(LOGIN_GUARD_FILE)
+		os.execute("[ -x /etc/init.d/switch_init ] && { rm -f /etc/rc.d/S99switch_init || true; /etc/init.d/switch_init enable || true; } >/dev/null 2>&1")
+		os.execute("sync")
+
+		send_json(200, {
+			ok = true,
+			passwordConfigured = false,
+			message = "已恢复出厂默认配置（Wi-Fi 密码 12345678 / 网关 192.168.1.100 / 免密登录，本机串号保持不变），整机正在重启...",
+		}, {
+			"Set-Cookie: air6_sid=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly",
+		})
 		os.execute("(sleep 1; /sbin/reboot) >/dev/null 2>&1 &")
 	else
 		send_json(400, { ok = false, error = "未知系统维护操作" })

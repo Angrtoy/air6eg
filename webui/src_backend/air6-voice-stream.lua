@@ -1,12 +1,32 @@
 #!/usr/bin/lua
 local nixio = require("nixio")
 local fs = nixio.fs
+local jsonc = require("luci.jsonc")
 
 if not fs.stat("/var/run/.air6_vlt/.hw_ok") then
 	local rc = os.execute("/usr/libexec/air6-ota-core verify-hw >/dev/null 2>&1")
 	if rc ~= 0 and rc ~= true then
 		io.stdout:write("Status: 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\"ok\":false}\n")
 		os.exit(1)
+	end
+end
+
+local pwd_raw = fs.readfile("/etc/air6-ota/.adm_pwd")
+local pwd_hash = pwd_raw and (pwd_raw:gsub("%s+", ""):lower()) or ""
+if #pwd_hash == 64 and pwd_hash:match("^%x+$") then
+	local tok = (os.getenv("HTTP_X_AIR6_SESSION") or ""):gsub("%s+", ""):lower()
+	if #tok ~= 64 or not tok:match("^%x+$") then
+		tok = ((os.getenv("HTTP_COOKIE") or ""):match("air6_sid=(%x+)") or ""):lower()
+	end
+	if #tok ~= 64 then
+		tok = ((os.getenv("QUERY_STRING") or ""):match("sid=(%x+)") or ""):lower()
+	end
+	local sraw = fs.readfile("/var/run/.air6_web_sessions.json")
+	local stbl = sraw and jsonc.parse(sraw)
+	local ent = (type(stbl) == "table" and #tok == 64) and stbl[tok] or nil
+	if not ent or ent.pwdHash ~= pwd_hash or (tonumber(ent.exp) or 0) <= os.time() then
+		io.stdout:write("Status: 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n{\"ok\":false,\"authRequired\":true}\n")
+		os.exit(0)
 	end
 end
 
