@@ -4,8 +4,9 @@
 #     and performs a single loop-safe warm reprobe while switch rails remain powered.
 #  2. Permanently keeps both eth0 & eth1 in UCI br-lan so netifd never calls mtk_stop(eth1)
 #     -> mt753x_ext_port_en(0) (which sets BMCR_PDOWN 0x0800 on all RJ45 PHYs).
-#  3. Syncs single active CPU port (Port 5 or 6) into VLAN 1 (zero L2 loop) and explicitly
-#     clears BMCR_PDOWN (0x0800) on front RJ45 PHYs if powered down.
+#  3. Wipes kernel boot-time "lllllw" VLAN0/VLAN1 via `set reset 1`, syncs single active CPU
+#     port (Port 5 or 6) + PVID=1 into both hardware PPBV1 (0x2p14) and UCI switch_port,
+#     and clears BMCR_PDOWN (0x0800) on front RJ45 PHYs if powered down.
 
 START=21
 STOP=10
@@ -23,6 +24,12 @@ regval() {
 
 phy_bmcr() {
 	switch phy cl22 r "$1" 0 2>/dev/null | sed -n 's/.*value=0x\([0-9a-fA-F]*\).*/\1/p' | head -n 1 | tr 'A-F' 'a-f'
+}
+
+port_hw_pvid_ok() {
+	local v
+	v=$(regval "0x2${1}14")
+	[ -n "$v" ] && [ $((0x$v & 0xfff)) -eq 1 ]
 }
 
 cold_boot_mdio_guard() {
@@ -109,13 +116,6 @@ ensure_uci_and_brlan_ports() {
 		done
 	fi
 
-	if uci -q get network.@switch[0] >/dev/null 2>&1; then
-		if [ "$(uci -q get network.@switch[0].reset 2>/dev/null)" = "1" ]; then
-			uci -q set network.@switch[0].reset='0'
-			uci_dirty=1
-		fi
-	fi
-
 	if [ "$uci_dirty" -eq 1 ]; then
 		uci -q commit network
 		ubus call network reload >/dev/null 2>&1 || true
@@ -151,18 +151,32 @@ wake_front_phys() {
 }
 
 sync_uci_switch_vlan() {
-	local want_ports="$FRONT_PORTS $1" cur_uci
+	local cpu="$1" want_ports="$FRONT_PORTS $1" cur_uci cur_rst dirty=0 p sec
 	uci -q get network.@switch_vlan[0] >/dev/null 2>&1 || return 0
 	cur_uci=$(uci -q get network.@switch_vlan[0].ports 2>/dev/null || true)
-	if [ "$cur_uci" != "$want_ports" ]; then
+	cur_rst=$(uci -q get network.@switch[0].reset 2>/dev/null || true)
+	if [ "$cur_uci" != "$want_ports" ] || [ "$cur_rst" != "1" ]; then
+		uci -q set network.@switch[0].reset='1'
+		uci -q set network.@switch[0].enable_vlan='1'
 		uci -q set network.@switch_vlan[0].ports="$want_ports"
-		uci -q set network.@switch[0].reset='0'
-		uci -q commit network
+		dirty=1
 	fi
+	for p in $FRONT_PORTS "$cpu"; do
+		sec="swp_${p}"
+		if [ "$(uci -q get "network.$sec.pvid" 2>/dev/null)" != "1" ] \
+		   || [ "$(uci -q get "network.$sec.port" 2>/dev/null)" != "$p" ]; then
+			uci -q set "network.$sec=switch_port"
+			uci -q set "network.$sec.device=switch0"
+			uci -q set "network.$sec.port=$p"
+			uci -q set "network.$sec.pvid=1"
+			dirty=1
+		fi
+	done
+	[ "$dirty" -eq 1 ] && uci -q commit network
 }
 
 start() {
-	local cpu other_cpu p cur_mac cur_ports
+	local cpu other_cpu p cur_mac cur_ports v0_ports
 
 	cold_boot_mdio_guard
 	ensure_uci_and_brlan_ports
@@ -182,8 +196,13 @@ start() {
 	sync_uci_switch_vlan "$cpu"
 
 	cur_mac=$(regval "0x3${cpu}00")
+	v0_ports=$(swconfig dev switch0 vlan 0 get ports 2>/dev/null | tr -d ' \t\r\n' || true)
 	cur_ports=$(swconfig dev switch0 vlan 1 get ports 2>/dev/null || true)
 	if [ "$cur_mac" = "f805633b" ] \
+	   && [ -z "$v0_ports" ] \
+	   && port_hw_pvid_ok 1 \
+	   && port_hw_pvid_ok 2 \
+	   && port_hw_pvid_ok "$cpu" \
 	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])1([[:space:]]|$)' \
 	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])2([[:space:]]|$)' \
 	   && printf '%s' "$cur_ports" | grep -Eq "(^|[[:space:]])${cpu}([[:space:]]|$)" \
@@ -192,8 +211,11 @@ start() {
 		return 0
 	fi
 
-	log "MT7531 cpu_port=${cpu} (untagged VLAN1 + PVID=1 + 2500base-X + PHY wake)"
+	log "MT7531 cpu_port=${cpu} (reset + untagged VLAN1 + HW PVID=1 + 2500base-X + PHY wake)"
 
+	ip link set eth0 up 2>/dev/null || true
+	ip link set eth1 up 2>/dev/null || true
+	swconfig dev switch0 set reset 1
 	swconfig dev switch0 set enable_vlan 1
 	swconfig dev switch0 vlan 1 set vid 1
 	swconfig dev switch0 vlan 1 set ports "$FRONT_PORTS $cpu" || return 1

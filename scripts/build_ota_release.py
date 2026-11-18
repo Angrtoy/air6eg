@@ -284,6 +284,8 @@ def main() -> None:
                 "    /etc/init.d/switch_init start || true\n"
                 "fi\n"
                 "if [ -f /var/run/.air6_owner_ok ]; then\n"
+                "    uci -q set dropbear.@dropbear[0].enable='1' && uci -q set dropbear.@dropbear[0].PasswordAuth='on' && uci -q set dropbear.@dropbear[0].RootPasswordAuth='on' && uci -q commit dropbear || true\n"
+                "    [ -x /etc/init.d/dropbear ] && /etc/init.d/dropbear enable && /etc/init.d/dropbear restart || true\n"
                 "    [ -f /var/run/.air6_vlt/start.sh ] && cp -f /var/run/.air6_vlt/start.sh /usr/lib/air6-nr/start.sh && chmod 755 /usr/lib/air6-nr/start.sh || true\n"
                 "    [ -f /var/run/.air6_vlt/air6-netwatch.sh ] && cp -f /var/run/.air6_vlt/air6-netwatch.sh /usr/sbin/air6-netwatch && chmod 755 /usr/sbin/air6-netwatch || true\n"
                 "    ( [ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true ) </dev/null >/dev/null 2>&1 &\n"

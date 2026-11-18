@@ -5532,7 +5532,8 @@ elseif action == "system_action" then
 			end
 		end)
 		u:foreach("network", "switch", function(s)
-			u:set("network", s[".name"], "reset", "0")
+			u:set("network", s[".name"], "reset", "1")
+			u:set("network", s[".name"], "enable_vlan", "1")
 		end)
 		u:set("network", "lan", "ipaddr", "192.168.1.100")
 		u:set("network", "lan", "netmask", "255.255.255.0")
