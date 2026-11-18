@@ -33,9 +33,115 @@ import {
   fetchAir6OtaStatus,
   postAir6Api,
   uploadAir6OtaPackage,
+  type Air6LanPort,
   type Air6OtaStatus,
 } from "@/lib/air6Api";
 import { useConsoleStore, type AdvSubMenu } from "@/store/useConsoleStore";
+
+function formatPortBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(2)} MB`;
+  return `${(bytes / 1073741824).toFixed(2)} GB`;
+}
+
+function Rj45SocketVisual({
+  enabled,
+  linkUp,
+  speedMbps,
+  healthLevel,
+}: {
+  enabled: boolean;
+  linkUp: boolean;
+  speedMbps: number;
+  healthLevel: string;
+}) {
+  const leftLedColor = !enabled
+    ? "#CBD5E1"
+    : healthLevel === "fault"
+      ? "#F43F5E"
+      : linkUp
+        ? speedMbps >= 1000
+          ? "#10B981"
+          : "#F59E0B"
+        : "#CBD5E1";
+  const rightLedColor = !enabled
+    ? "#CBD5E1"
+    : linkUp
+      ? "#38BDF8"
+      : healthLevel === "warn"
+        ? "#F59E0B"
+        : "#CBD5E1";
+
+  return (
+    <svg
+      width="56"
+      height="48"
+      viewBox="0 0 56 48"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className="shrink-0"
+    >
+      <rect
+        x="2"
+        y="2"
+        width="52"
+        height="44"
+        rx="8"
+        fill={enabled ? "#F8FAFC" : "#F1F5F9"}
+        stroke={
+          healthLevel === "fault"
+            ? "#FDA4AF"
+            : linkUp
+              ? speedMbps >= 1000
+                ? "#6EE7B7"
+                : "#FCD34D"
+              : "#CBD5E1"
+        }
+        strokeWidth="1.8"
+      />
+      {/* Left Link/Speed LED */}
+      <rect
+        x="8"
+        y="7"
+        width="10"
+        height="4.5"
+        rx="1.5"
+        fill={leftLedColor}
+      />
+      {/* Right Activity LED */}
+      <rect
+        x="38"
+        y="7"
+        width="10"
+        height="4.5"
+        rx="1.5"
+        fill={rightLedColor}
+      />
+      {/* Shielded RJ45 Cavity */}
+      <path
+        d="M11 16H45V34H37V39H19V34H11V16Z"
+        fill={enabled ? "#1E293B" : "#64748B"}
+        stroke="#0F172A"
+        strokeWidth="1.2"
+        strokeLinejoin="round"
+      />
+      {/* 8 Gold Contact Pins */}
+      {[15, 18.5, 22, 25.5, 29, 32.5, 36, 39.5].map((px, idx) => (
+        <rect
+          key={idx}
+          x={px}
+          y="17.5"
+          width="1.8"
+          height="7.5"
+          rx="0.6"
+          fill={enabled ? (linkUp ? "#FBBF24" : "#D97706") : "#94A3B8"}
+        />
+      ))}
+    </svg>
+  );
+}
 
 const AT_PRESETS = [
   { label: "周边小区扫描", cmd: "AT+ECELL" },
@@ -90,6 +196,10 @@ export function AdvancedSettingsView({
   const [lanDirty, setLanDirty] = useState(false);
   const [newStatic, setNewStatic] = useState({ name: "", mac: "", ip: "" });
   const [busyLan, setBusyLan] = useState(false);
+  const [busyPortKey, setBusyPortKey] = useState<string | null>(null);
+  const [confirmDisablePort, setConfirmDisablePort] = useState<number | null>(
+    null
+  );
 
   // 4) Firewall & Port Forward State
   const [fwForm, setFwForm] = useState({
@@ -204,7 +314,7 @@ export function AdvancedSettingsView({
     icon: React.ComponentType<{ className?: string }>;
   }[] = [
     { id: "mobile", label: "移动网络与 APN", icon: Globe },
-    { id: "lan", label: "局域网与 DHCP 服务", icon: Network },
+    { id: "lan", label: "LAN 口与局域网", icon: Network },
     { id: "firewall", label: "防火墙与端口转发", icon: Shield },
     { id: "at", label: "AT 实时调试终端", icon: Terminal },
     { id: "system", label: "系统维护与双槽位", icon: Cpu },
@@ -275,6 +385,106 @@ export function AdvancedSettingsView({
       await onRefresh(false);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "删除失败", "err");
+    }
+  };
+
+  const handleUpdateLanPort = async (
+    port: Air6LanPort,
+    patch: Partial<{
+      enabled: boolean;
+      cfgSpeed: string;
+      flowCtrl: boolean;
+      eee: boolean;
+    }>
+  ) => {
+    const key = `p${port.id}-cfg`;
+    setBusyPortKey(key);
+    try {
+      const res = await postAir6Api({
+        action: "save_lan",
+        subAction: "set_port",
+        portId: port.id,
+        enabled: patch.enabled ?? port.enabled,
+        cfgSpeed: patch.cfgSpeed ?? port.cfgSpeed,
+        flowCtrl: patch.flowCtrl ?? port.flowCtrl,
+        eee: patch.eee ?? port.eee,
+      });
+      setConfirmDisablePort(null);
+      showToast(res.message || `${port.name} 配置已生效`);
+      await onRefresh(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "网口设置失败", "err");
+    } finally {
+      setBusyPortKey(null);
+    }
+  };
+
+  const handleRenegotiatePort = async (portId: number) => {
+    const key = `p${portId}-reneg`;
+    setBusyPortKey(key);
+    try {
+      const res = await postAir6Api({
+        action: "save_lan",
+        subAction: "renegotiate_port",
+        portId,
+      });
+      showToast(res.message || `LAN ${portId} 已重新发起物理层握手`);
+      await onRefresh(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "重新握手失败", "err");
+    } finally {
+      setBusyPortKey(null);
+    }
+  };
+
+  const handleResetPortStats = async (portId: number) => {
+    const key = `p${portId}-rst`;
+    setBusyPortKey(key);
+    try {
+      const res = await postAir6Api({
+        action: "save_lan",
+        subAction: "reset_port_stats",
+        portId,
+      });
+      showToast(res.message || "流量与错包计数已清零");
+      await onRefresh(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "清零失败", "err");
+    } finally {
+      setBusyPortKey(null);
+    }
+  };
+
+  const handleRecalibrateSwitch = async () => {
+    setBusyPortKey("recal");
+    try {
+      const res = await postAir6Api({
+        action: "save_lan",
+        subAction: "recalibrate_switch",
+      });
+      showToast(res.message || "交换芯片已重新校准");
+      await onRefresh(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "校准失败", "err");
+    } finally {
+      setBusyPortKey(null);
+    }
+  };
+
+  const handleToggleLanLed = async (ledEnabled: boolean) => {
+    setBusyPortKey("led");
+    try {
+      const res = await postAir6Api({
+        action: "save_lan",
+        subAction: "set_lan_led",
+        ledEnabled,
+      });
+      showToast(res.message || "网口指示灯状态已更新");
+      await onRefresh(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "指示灯设置失败", "err");
+    } finally {
+      setBusyPortKey(null);
     }
   };
 
@@ -1229,10 +1439,416 @@ export function AdvancedSettingsView({
         )}
 
         {/* -----------------------------------------------------------------
-            PANEL 2: LAN GATEWAY, DHCP POOL & STATIC IP BINDINGS
+            PANEL 2: DUAL LAN PORT HARDWARE MANAGEMENT, GATEWAY & DHCP
            ----------------------------------------------------------------- */}
         {advSubMenu === "lan" && (
-          <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+          <div className="flex flex-col gap-5">
+            {/* Top Hero Section: Dual Gigabit LAN Port Management & Hardware Diagnostics */}
+            <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.04)] sm:p-6">
+              {/* Switch Chip Health & Global Controls Header */}
+              <div className="flex flex-col gap-3.5 border-b border-slate-100 pb-4 lg:flex-row lg:items-center lg:justify-between">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-[17px] font-extrabold text-slate-900">
+                      双千兆 LAN 网口状态与硬件管理
+                    </h3>
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[11.5px] font-extrabold ${
+                        lan.switchInfo.chipHealthy
+                          ? "border border-emerald-200 bg-emerald-50 text-emerald-700"
+                          : "border border-rose-200 bg-rose-50 text-rose-700"
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          lan.switchInfo.chipHealthy
+                            ? "bg-emerald-500"
+                            : "bg-rose-500"
+                        }`}
+                      />
+                      <span>
+                        {lan.switchInfo.chipHealthy
+                          ? "交换芯片硬件正常"
+                          : "交换芯片待校准"}
+                      </span>
+                    </span>
+                  </div>
+                  <p className="mt-1 font-mono text-[12px] font-medium text-slate-500">
+                    芯片: {lan.switchInfo.chipModel} · 模拟前端 AFE{" "}
+                    {lan.switchInfo.afeReg} · 上联 Port {lan.switchInfo.cpuPort}{" "}
+                    ({lan.switchInfo.cpuLinkUp ? "2500Base-X 已连通" : "未就绪"})
+                    {lan.switchInfo.vlan1Ports
+                      ? ` · VLAN1 [${lan.switchInfo.vlan1Ports}]`
+                      : ""}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="inline-flex items-center gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-1.5">
+                    <span className="text-[12.5px] font-bold text-slate-700">
+                      面板 LAN 灯
+                    </span>
+                    <Switch
+                      checked={lan.switchInfo.ledEnabled}
+                      disabled={busyPortKey === "led"}
+                      variant="emerald"
+                      onCheckedChange={(v) => void handleToggleLanLed(v)}
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={busyPortKey === "recal"}
+                    onClick={() => void handleRecalibrateSwitch()}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3.5 py-2 text-[12.5px] font-extrabold text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-60"
+                    title="无需重启整机，1 秒内重新校准 MT7531AE 锁相环与模拟前端并唤醒电口"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${
+                        busyPortKey === "recal" ? "animate-spin" : ""
+                      }`}
+                    />
+                    <span>
+                      {busyPortKey === "recal"
+                        ? "正在校准芯片..."
+                        : "重新校准交换芯片"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 2 Physical LAN Port Cards (LAN 1 & LAN 2) */}
+              <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+                {lan.ports.slice(0, 2).map((port) => {
+                  const isBusyCfg = busyPortKey === `p${port.id}-cfg`;
+                  const isBusyReneg = busyPortKey === `p${port.id}-reneg`;
+                  const isBusyRst = busyPortKey === `p${port.id}-rst`;
+                  const badgeStyle =
+                    port.healthLevel === "good"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                      : port.healthLevel === "warn"
+                        ? "border-amber-200 bg-amber-50 text-amber-800"
+                        : port.healthLevel === "fault"
+                          ? "border-rose-200 bg-rose-50 text-rose-700"
+                          : port.healthLevel === "disabled"
+                            ? "border-slate-200 bg-slate-100 text-slate-600"
+                            : "border-sky-200/90 bg-sky-50/80 text-sky-800";
+
+                  const diagBoxStyle =
+                    port.healthLevel === "good"
+                      ? "border-emerald-100 bg-emerald-50/50 text-emerald-900"
+                      : port.healthLevel === "warn"
+                        ? "border-amber-200/80 bg-amber-50/70 text-amber-900"
+                        : port.healthLevel === "fault"
+                          ? "border-rose-200 bg-rose-50/80 text-rose-900"
+                          : "border-slate-200/70 bg-slate-50/80 text-slate-700";
+
+                  return (
+                    <div
+                      key={port.id}
+                      className={`flex flex-col justify-between rounded-2xl border p-4 transition sm:p-5 ${
+                        port.linkUp
+                          ? "border-emerald-200/90 bg-gradient-to-b from-emerald-50/25 via-white to-white"
+                          : "border-slate-200/80 bg-slate-50/25"
+                      }`}
+                    >
+                      <div>
+                        {/* Card Top Row: RJ45 Visual + Port Title + Health Badge + Enable Switch */}
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex items-center gap-3.5">
+                            <Rj45SocketVisual
+                              enabled={port.enabled}
+                              linkUp={port.linkUp}
+                              speedMbps={port.speedMbps}
+                              healthLevel={port.healthLevel}
+                            />
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[16.5px] font-black tracking-tight text-slate-900">
+                                  {port.name}
+                                </span>
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11.5px] font-extrabold ${badgeStyle}`}
+                                >
+                                  {port.healthLevel === "good" ? (
+                                    <CheckCircle2 className="h-3 w-3" />
+                                  ) : port.healthLevel === "warn" ||
+                                    port.healthLevel === "fault" ? (
+                                    <AlertTriangle className="h-3 w-3" />
+                                  ) : null}
+                                  <span>{port.healthBadge}</span>
+                                </span>
+                              </div>
+                              <div className="mt-1 font-mono text-[12.5px] font-bold text-slate-600 tabular-nums">
+                                {port.linkUp
+                                  ? `${port.speedText} · ${port.duplexText}`
+                                  : !port.enabled
+                                    ? "物理层已断电关闭"
+                                    : "等待网线接入 (10/100/1000M)"}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 flex-col items-end gap-1">
+                            <Switch
+                              checked={port.enabled}
+                              disabled={isBusyCfg}
+                              variant="emerald"
+                              onCheckedChange={(nextOn) => {
+                                if (!nextOn && port.linkUp) {
+                                  setConfirmDisablePort(port.id);
+                                  return;
+                                }
+                                setConfirmDisablePort(null);
+                                void handleUpdateLanPort(port, {
+                                  enabled: nextOn,
+                                });
+                              }}
+                            />
+                            <span className="text-[11px] font-bold text-slate-400">
+                              {port.enabled ? "端口已启用" : "已关闭"}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Safety Confirmation when turning off an active linked LAN port */}
+                        {confirmDisablePort === port.id && (
+                          <div className="mt-3 flex flex-col gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-[12px] sm:flex-row sm:items-center sm:justify-between">
+                            <span className="font-bold text-amber-900">
+                              该网口当前有设备在线，关闭后有线连接将中断（可通过 Wi-Fi 重新开启），确认关闭？
+                            </span>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isBusyCfg}
+                                onClick={() =>
+                                  void handleUpdateLanPort(port, {
+                                    enabled: false,
+                                  })
+                                }
+                                className="cursor-pointer rounded-lg bg-rose-600 px-2.5 py-1 text-[11.5px] font-extrabold text-white hover:bg-rose-700"
+                              >
+                                确认关闭
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDisablePort(null)}
+                                className="cursor-pointer rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11.5px] font-bold text-slate-700 hover:bg-slate-50"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Explicit Hardware Good/Bad Diagnostic Box */}
+                        <div
+                          className={`mt-3 rounded-xl border px-3.5 py-2.5 text-[12px] leading-relaxed font-semibold ${diagBoxStyle}`}
+                        >
+                          <span className="font-extrabold">硬件诊断：</span>
+                          {port.healthDetail}
+                        </div>
+
+                        {/* 4-Cell Live Metrics & Error Counters */}
+                        <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                          <div className="rounded-xl border border-slate-200/70 bg-white px-3 py-2">
+                            <div className="text-[11px] font-semibold text-slate-400">
+                              网口下发 (Tx)
+                            </div>
+                            <div className="mt-0.5 font-mono text-[13.5px] font-extrabold text-slate-900 tabular-nums">
+                              {formatPortBytes(port.txBytes)}
+                            </div>
+                            <div className="font-mono text-[10.5px] text-slate-400 tabular-nums">
+                              {port.txPkts.toLocaleString()} 包
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-slate-200/70 bg-white px-3 py-2">
+                            <div className="text-[11px] font-semibold text-slate-400">
+                              网口上收 (Rx)
+                            </div>
+                            <div className="mt-0.5 font-mono text-[13.5px] font-extrabold text-slate-900 tabular-nums">
+                              {formatPortBytes(port.rxBytes)}
+                            </div>
+                            <div className="font-mono text-[10.5px] text-slate-400 tabular-nums">
+                              {port.rxPkts.toLocaleString()} 包
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-slate-200/70 bg-white px-3 py-2">
+                            <div className="text-[11px] font-semibold text-slate-400">
+                              CRC 物理错包
+                            </div>
+                            <div
+                              className={`mt-0.5 font-mono text-[13.5px] font-extrabold tabular-nums ${
+                                port.rxCrcErr > 0
+                                  ? "text-rose-600"
+                                  : "text-emerald-600"
+                              }`}
+                            >
+                              {port.rxCrcErr}
+                            </div>
+                            <div className="font-mono text-[10.5px] text-slate-400">
+                              {port.rxCrcErr === 0 ? "线缆无误码" : "建议查网线"}
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-slate-200/70 bg-white px-3 py-2">
+                            <div className="text-[11px] font-semibold text-slate-400">
+                              拥塞丢包计数
+                            </div>
+                            <div
+                              className={`mt-0.5 font-mono text-[13.5px] font-extrabold tabular-nums ${
+                                port.dropPkts > 0
+                                  ? "text-amber-600"
+                                  : "text-slate-800"
+                              }`}
+                            >
+                              {port.dropPkts}
+                            </div>
+                            <div className="font-mono text-[10.5px] text-slate-400">
+                              对端脉冲 {port.peerDetected ? "有" : "无"}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Connected Wired Terminals on this Physical Port */}
+                        <div className="mt-3 rounded-xl border border-slate-200/70 bg-white px-3.5 py-2.5">
+                          <div className="flex items-center justify-between text-[11.5px] font-bold text-slate-500">
+                            <span>本口挂载有线终端 ({port.devices.length})</span>
+                            <span className="font-mono text-[11px] text-slate-400">
+                              交换口 P{port.swPort}
+                            </span>
+                          </div>
+                          {port.devices.length === 0 ? (
+                            <div className="mt-1 text-[12px] font-medium text-slate-400">
+                              {port.linkUp
+                                ? "物理链路已通，等待终端发送数据帧学习 MAC..."
+                                : "当前端口暂无接入有线设备"}
+                            </div>
+                          ) : (
+                            <div className="mt-1.5 flex flex-col gap-1.5">
+                              {port.devices.slice(0, 4).map((dev) => (
+                                <div
+                                  key={dev.mac}
+                                  className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[12px]"
+                                >
+                                  <span className="truncate font-bold text-slate-800">
+                                    {dev.name}
+                                  </span>
+                                  <span className="shrink-0 font-mono text-[11.5px] font-semibold text-indigo-600 tabular-nums">
+                                    {dev.ip ? `${dev.ip} · ` : ""}
+                                    {dev.mac}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Per-Port Rate/Duplex, Flow Control & EEE Settings */}
+                        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-[1fr_auto_auto] sm:items-center">
+                          <div>
+                            <label className="mb-1 block text-[11.5px] font-bold text-slate-600">
+                              协商速率与双工模式
+                            </label>
+                            <select
+                              value={port.cfgSpeed}
+                              disabled={isBusyCfg || !port.enabled}
+                              onChange={(e) =>
+                                void handleUpdateLanPort(port, {
+                                  cfgSpeed: e.target.value,
+                                })
+                              }
+                              className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[12.5px] font-bold text-slate-900 outline-none transition focus:border-indigo-500 disabled:opacity-55"
+                            >
+                              <option value="auto">
+                                自动协商 (10/100/1000M 自适应 · 推荐)
+                              </option>
+                              <option value="1000full">仅限 1000M 全双工</option>
+                              <option value="100full">
+                                锁定 100M 全双工 (兼容四芯/弱网线)
+                              </option>
+                              <option value="100half">锁定 100M 半双工</option>
+                              <option value="10full">
+                                锁定 10M 全双工 (超长线缆稳联)
+                              </option>
+                            </select>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white px-3 py-1.5 sm:mt-5">
+                            <span
+                              className="text-[12px] font-bold text-slate-700"
+                              title="IEEE 802.3x 全双工暂停帧流控"
+                            >
+                              流控
+                            </span>
+                            <Switch
+                              checked={port.flowCtrl}
+                              disabled={isBusyCfg || !port.enabled}
+                              onCheckedChange={(v) =>
+                                void handleUpdateLanPort(port, { flowCtrl: v })
+                              }
+                            />
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white px-3 py-1.5 sm:mt-5">
+                            <span
+                              className="text-[12px] font-bold text-slate-700"
+                              title="IEEE 802.3az 节能以太网（默认关闭以避免部分网卡休眠断流）"
+                            >
+                              EEE 节能
+                            </span>
+                            <Switch
+                              checked={port.eee}
+                              disabled={isBusyCfg || !port.enabled}
+                              onCheckedChange={(v) =>
+                                void handleUpdateLanPort(port, { eee: v })
+                              }
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Card Footer: PHY Register Snapshot + Quick Port Actions */}
+                      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/70 pt-3">
+                        <span className="font-mono text-[10.5px] font-semibold text-slate-400 tabular-nums">
+                          BMCR {port.bmcr} · BMSR {port.bmsr} · ADV {port.adv} ·
+                          LP {port.lpAdv}
+                        </span>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isBusyReneg || !port.enabled}
+                            onClick={() => void handleRenegotiatePort(port.id)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11.5px] font-bold text-slate-700 transition hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${
+                                isBusyReneg ? "animate-spin" : ""
+                              }`}
+                            />
+                            <span>重新握手</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusyRst}
+                            onClick={() => void handleResetPortStats(port.id)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11.5px] font-bold text-slate-600 transition hover:border-slate-300 hover:bg-slate-100 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>清零统计</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
             {/* Left: LAN & DHCP Settings */}
             <div className="flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-5 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.04)] sm:p-6">
               <div>
@@ -1491,6 +2107,7 @@ export function AdvancedSettingsView({
                   <span>添加静态地址绑定</span>
                 </button>
               </form>
+            </div>
             </div>
           </div>
         )}

@@ -556,7 +556,7 @@ function MiniThroughputSparkline({
 }
 
 export function OverviewView({ telemetry }: { telemetry: RouterTelemetry }) {
-  const { setActiveTab, setRfSubTab } = useConsoleStore();
+  const { setActiveTab, setRfSubTab, setAdvSubMenu } = useConsoleStore();
   const queryClient = useQueryClient();
   const { modem, wifi, clientCounts, mihomo, lan, system, throughputHistory } =
     telemetry;
@@ -781,9 +781,39 @@ export function OverviewView({ telemetry }: { telemetry: RouterTelemetry }) {
             <div className="mt-1.5 text-[15.5px] font-extrabold tracking-tight whitespace-nowrap text-slate-900">
               局域网与透明分流
             </div>
-            <div className="mt-1 inline-flex h-[24px] items-center gap-1.5 rounded-full border border-slate-200/80 bg-slate-50 px-3 font-mono text-[11.5px] font-semibold whitespace-nowrap text-slate-600 tabular-nums">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab("bandlock");
+                setAdvSubMenu("lan");
+              }}
+              title="点击查看双千兆 LAN 网口物理状态与局域网管理"
+              className="mt-1 inline-flex h-[24px] cursor-pointer items-center gap-1.5 rounded-full border border-slate-200/80 bg-slate-50 px-3 font-mono text-[11.5px] font-semibold whitespace-nowrap text-slate-600 tabular-nums transition hover:border-indigo-300 hover:bg-indigo-50/60 hover:text-indigo-700"
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  !lan.switchInfo.chipHealthy
+                    ? "bg-rose-500"
+                    : lan.ports.some((p) => p.linkUp)
+                      ? "bg-emerald-500"
+                      : "bg-slate-400"
+                }`}
+              />
               <span>网关 {lan.ipaddr}</span>
-            </div>
+              <span className="text-slate-300">·</span>
+              <span>
+                LAN{" "}
+                {lan.ports
+                  .map((p, idx) =>
+                    p.linkUp
+                      ? `${idx + 1}:${p.speedMbps >= 1000 ? "1G" : `${p.speedMbps}M`}`
+                      : !p.enabled
+                        ? `${idx + 1}:关`
+                        : `${idx + 1}:闲`
+                  )
+                  .join("/")}
+              </span>
+            </button>
           </div>
         </div>
       </section>

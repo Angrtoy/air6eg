@@ -13,8 +13,9 @@
 
 START=21
 STOP=10
-EXTRA_COMMANDS="check_settled"
-EXTRA_HELP="	check_settled	Verify MT7531 PLL/AFE & VLAN state after cold-boot rail inrush"
+EXTRA_COMMANDS="check_settled reinit"
+EXTRA_HELP="	check_settled	Verify MT7531 PLL/AFE & VLAN state after cold-boot rail inrush
+	reinit		Force in-place MT7531 PLL/AFE recalibration and reapply port policies"
 
 FRONT_PORTS="0 1 2 3 4"
 REPROBE_FLAG="/data/.cold_eth_reprobe"
@@ -282,7 +283,12 @@ mt7531_reinit_after_reset() {
 	regw 0x700c 0x1f
 	regw 0x7008 0x1f
 	for p in $FRONT_PORTS; do
-		phy_cl22_w "$p" 0x0 0x1340
+		case "$p" in 1|0|3) v=$(uci -q get network.lan_mgr.p1_enable 2>/dev/null) ;; *) v=$(uci -q get network.lan_mgr.p2_enable 2>/dev/null) ;; esac
+		if [ "$v" = "0" ]; then
+			phy_cl22_w "$p" 0x0 0x1840
+		else
+			phy_cl22_w "$p" 0x0 0x1340
+		fi
 	done
 
 	mfc=$(regval 0x30e0)
@@ -420,15 +426,66 @@ ensure_uci_and_brlan_ports() {
 	done
 }
 
-wake_front_phys() {
-	local p bmcr
-	for p in $FRONT_PORTS; do
-		bmcr=$(phy_cl22 "$p" 0x0)
-		[ -n "$bmcr" ] || continue
-		if [ $((0x$bmcr & 0x0c00)) -ne 0 ] || [ $((0x$bmcr & 0x1000)) -eq 0 ]; then
-			phy_cl22_w "$p" 0x0 0x1340
-			log "woke front RJ45 port $p PHY from power-down/isolate (BMCR 0x$bmcr -> 0x1340)"
+apply_one_port_phy() {
+	local p="$1" force="${2:-0}" slot en spd fc eee fc_bits adv4 adv9 eee_val bmcr r4 r9 cur_eee dirty=0
+	case "$p" in
+		1|0|3) slot=1 ;;
+		2|4)   slot=2 ;;
+		*)     return 0 ;;
+	esac
+
+	en=$(uci -q get "network.lan_mgr.p${slot}_enable" 2>/dev/null)
+	spd=$(uci -q get "network.lan_mgr.p${slot}_speed" 2>/dev/null)
+	fc=$(uci -q get "network.lan_mgr.p${slot}_flow" 2>/dev/null)
+	eee=$(uci -q get "network.lan_mgr.p${slot}_eee" 2>/dev/null)
+
+	bmcr=$(phy_cl22 "$p" 0x0)
+	[ -n "$bmcr" ] || return 0
+
+	if [ "$en" = "0" ]; then
+		if [ $((0x$bmcr & 0x0800)) -eq 0 ]; then
+			phy_cl22_w "$p" 0x0 0x1840
+			log "port $p (LAN${slot}) powered down per UCI admin setting"
 		fi
+		return 0
+	fi
+
+	[ "$fc" = "0" ] && fc_bits=0x0 || fc_bits=0x0c00
+	case "$spd" in
+		1000full) adv4=$((0x0001 | fc_bits)); adv9=0x0200 ;;
+		100full)  adv4=$((0x0101 | fc_bits)); adv9=0x0000 ;;
+		100half)  adv4=$((0x0081 | fc_bits)); adv9=0x0000 ;;
+		10full)   adv4=$((0x0041 | fc_bits)); adv9=0x0000 ;;
+		*)        adv4=$((0x01e1 | fc_bits)); adv9=0x0200 ;;
+	esac
+	[ "$eee" = "1" ] && eee_val=0x6 || eee_val=0x0
+
+	r4=$(phy_cl22 "$p" 0x4); [ -n "$r4" ] || r4=0
+	r9=$(phy_cl22 "$p" 0x9); [ -n "$r9" ] || r9=0
+	cur_eee=$(phy_cl45 "$p" 0x7 0x3c); [ -n "$cur_eee" ] || cur_eee=0
+
+	if [ "$((0x$cur_eee & 0x6))" -ne "$((eee_val))" ]; then
+		phy_cl45_w "$p" 0x7 0x3c "$(hex16 "$eee_val")"
+		dirty=1
+	fi
+	if [ "$((0x$r4 & 0x0dff))" -ne "$((adv4 & 0x0dff))" ]; then
+		phy_cl22_w "$p" 0x4 "$(hex16 "$adv4")"
+		dirty=1
+	fi
+	if [ "$((0x$r9 & 0x0300))" -ne "$((adv9))" ]; then
+		phy_cl22_w "$p" 0x9 "$(hex16 "(0x$r9 & ~0x0300) | $adv9")"
+		dirty=1
+	fi
+	if [ "$force" = "1" ] || [ "$dirty" -eq 1 ] || [ $((0x$bmcr & 0x0c00)) -ne 0 ] || [ $((0x$bmcr & 0x1000)) -eq 0 ]; then
+		phy_cl22_w "$p" 0x0 0x1340
+		[ "$force" != "1" ] && log "synced port $p (LAN${slot}) PHY policy (BMCR 0x$bmcr -> 0x1340, adv4=$(hex16 "$adv4"), adv9=$(hex16 "$adv9"), eee=$(hex16 "$eee_val"))"
+	fi
+}
+
+wake_front_phys() {
+	local p force="${1:-0}"
+	for p in $FRONT_PORTS; do
+		apply_one_port_phy "$p" "$force"
 	done
 }
 
@@ -458,7 +515,7 @@ sync_uci_switch_vlan() {
 }
 
 run_switch_heal() {
-	local cpu other_cpu other_pcs p cur_mac cur_ports v0_ports recal=0
+	local force_recal="${1:-0}" cpu other_cpu p cur_mac cur_ports v0_ports recal=0
 
 	cold_boot_mdio_guard
 	ensure_uci_and_brlan_ports
@@ -476,7 +533,7 @@ run_switch_heal() {
 	ip link set eth0 up 2>/dev/null || true
 	ip link set eth1 up 2>/dev/null || true
 
-	if ! mt7531_cal_ok; then
+	if [ "$force_recal" = "1" ] || ! mt7531_cal_ok; then
 		mt7531_reinit_after_reset
 		recal=1
 	fi
@@ -524,13 +581,13 @@ run_switch_heal() {
 	regw "0x3${cpu}00" 0xf805633b
 	regw "0x3${other_cpu}00" 0x80000000
 
-	if [ "$recal" -eq 1 ]; then
-		for p in $FRONT_PORTS; do
-			phy_cl22_w "$p" 0x0 0x1340
-		done
-	else
-		wake_front_phys
-	fi
+	wake_front_phys "$recal"
+}
+
+reinit() {
+	acquire_lock || return 0
+	run_switch_heal 1
+	release_lock
 }
 
 check_settled() {

@@ -163,6 +163,62 @@ export interface Air6StaticLease {
   ip: string;
 }
 
+export type Air6LanSpeedMode =
+  | "auto"
+  | "1000full"
+  | "100full"
+  | "100half"
+  | "10full";
+
+export interface Air6LanPortClient {
+  name: string;
+  ip: string;
+  mac: string;
+}
+
+export interface Air6LanPort {
+  id: number;
+  name: string;
+  swPort: number;
+  enabled: boolean;
+  linkUp: boolean;
+  speedMbps: number;
+  speedText: string;
+  duplex: "full" | "half" | "none" | string;
+  duplexText: string;
+  cfgSpeed: Air6LanSpeedMode | string;
+  flowCtrl: boolean;
+  eee: boolean;
+  txBytes: number;
+  rxBytes: number;
+  txPkts: number;
+  rxPkts: number;
+  rxCrcErr: number;
+  dropPkts: number;
+  bmcr: string;
+  bmsr: string;
+  adv: string;
+  lpAdv: string;
+  peerDetected: boolean;
+  healthLevel: "good" | "idle" | "warn" | "disabled" | "fault" | string;
+  healthBadge: string;
+  healthDetail: string;
+  devices: Air6LanPortClient[];
+}
+
+export interface Air6SwitchInfo {
+  present: boolean;
+  chipModel: string;
+  chipHealthy: boolean;
+  afeCalibrated: boolean;
+  afeReg: string;
+  mfcReg: string;
+  cpuPort: number;
+  cpuLinkUp: boolean;
+  vlan1Ports: string;
+  ledEnabled: boolean;
+}
+
 export interface Air6Lan {
   ipaddr: string;
   netmask: string;
@@ -174,6 +230,8 @@ export interface Air6Lan {
   dns1: string;
   dns2: string;
   staticLeases: Air6StaticLease[];
+  switchInfo: Air6SwitchInfo;
+  ports: Air6LanPort[];
 }
 
 export interface Air6PortForward {
@@ -648,6 +706,78 @@ export const INITIAL_TELEMETRY: Air6Telemetry = {
     dns1: "",
     dns2: "",
     staticLeases: [],
+    switchInfo: {
+      present: true,
+      chipModel: "MediaTek MT7531AE (Rev 2)",
+      chipHealthy: true,
+      afeCalibrated: true,
+      afeReg: "0x608",
+      mfcReg: "0x3e2f",
+      cpuPort: 6,
+      cpuLinkUp: true,
+      vlan1Ports: "0 1 2 3 4 6",
+      ledEnabled: true,
+    },
+    ports: [
+      {
+        id: 1,
+        name: "LAN 1",
+        swPort: 1,
+        enabled: true,
+        linkUp: false,
+        speedMbps: 0,
+        speedText: "未连接",
+        duplex: "none",
+        duplexText: "--",
+        cfgSpeed: "auto",
+        flowCtrl: true,
+        eee: false,
+        txBytes: 0,
+        rxBytes: 0,
+        txPkts: 0,
+        rxPkts: 0,
+        rxCrcErr: 0,
+        dropPkts: 0,
+        bmcr: "0x1140",
+        bmsr: "0x7949",
+        adv: "0xde1",
+        lpAdv: "0x0",
+        peerDetected: false,
+        healthLevel: "idle",
+        healthBadge: "芯片正常 · 未插线",
+        healthDetail: "正在同步网口物理层与寄存器状态...",
+        devices: [],
+      },
+      {
+        id: 2,
+        name: "LAN 2",
+        swPort: 2,
+        enabled: true,
+        linkUp: false,
+        speedMbps: 0,
+        speedText: "未连接",
+        duplex: "none",
+        duplexText: "--",
+        cfgSpeed: "auto",
+        flowCtrl: true,
+        eee: false,
+        txBytes: 0,
+        rxBytes: 0,
+        txPkts: 0,
+        rxPkts: 0,
+        rxCrcErr: 0,
+        dropPkts: 0,
+        bmcr: "0x1140",
+        bmsr: "0x7949",
+        adv: "0xde1",
+        lpAdv: "0x0",
+        peerDetected: false,
+        healthLevel: "idle",
+        healthBadge: "芯片正常 · 未插线",
+        healthDetail: "正在同步网口物理层与寄存器状态...",
+        devices: [],
+      },
+    ],
   },
   firewall: {
     synFlood: true,
@@ -762,6 +892,18 @@ export async function fetchAir6Telemetry(forceModem = false): Promise<Air6Teleme
       ...INITIAL_TELEMETRY.lan,
       ...(raw.lan || {}),
       staticLeases: asArray<Air6StaticLease>(raw.lan?.staticLeases),
+      switchInfo: {
+        ...INITIAL_TELEMETRY.lan.switchInfo,
+        ...(raw.lan?.switchInfo || {}),
+      },
+      ports:
+        asArray<Air6LanPort>(raw.lan?.ports).length > 0
+          ? asArray<Air6LanPort>(raw.lan?.ports).map((p, idx) => ({
+              ...(INITIAL_TELEMETRY.lan.ports[idx] || INITIAL_TELEMETRY.lan.ports[0]),
+              ...p,
+              devices: asArray<Air6LanPortClient>(p?.devices),
+            }))
+          : INITIAL_TELEMETRY.lan.ports,
     },
     firewall: {
       ...INITIAL_TELEMETRY.firewall,

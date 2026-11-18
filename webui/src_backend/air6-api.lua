@@ -1654,7 +1654,407 @@ local function get_mihomo_status(u)
 	return res
 end
 
-local function get_lan_and_firewall(u)
+local LAN_PORTS_CACHE_PATH = "/tmp/air6_lan_ports_cache.json"
+local LAN_MIB_BASE_PATH = "/var/run/air6_lan_mib_base.json"
+
+local function hex_has_bit(num, bit_val)
+	if not num or num < 0 then return false end
+	return (math.floor(num / bit_val) % 2) == 1
+end
+
+local function normalize_mac12(s)
+	return tostring(s or ""):gsub("[^%x]", ""):lower()
+end
+
+local function format_mac12(m12)
+	if #m12 ~= 12 then return m12:upper() end
+	return string.format(
+		"%s:%s:%s:%s:%s:%s",
+		m12:sub(1, 2), m12:sub(3, 4), m12:sub(5, 6),
+		m12:sub(7, 8), m12:sub(9, 10), m12:sub(11, 12)
+	):upper()
+end
+
+local function collect_lan_switch_status(u, clients, force_refresh)
+	local now = os.time()
+	if not force_refresh then
+		local st = nixio.fs.stat(LAN_PORTS_CACHE_PATH)
+		if st and st.mtime and (now - st.mtime) < 2 then
+			local raw = read_file_str(LAN_PORTS_CACHE_PATH)
+			local parsed = raw and jsonc.parse(raw)
+			if parsed and type(parsed.switchInfo) == "table" and type(parsed.ports) == "table" then
+				return parsed.switchInfo, parsed.ports
+			end
+		end
+	end
+
+	local raw_out = sys.exec([=[
+		sgmii=$(tr '\n' ' ' </proc/mtketh/sgmii_phy_id 2>/dev/null)
+		echo "SGMII=$sgmii"
+		for d in br-lan eth0 eth1; do
+			[ -f "/sys/class/net/$d/address" ] && echo "SELF_MAC=$(cat /sys/class/net/$d/address 2>/dev/null)"
+		done
+		if swconfig list 2>/dev/null | grep -q switch0; then
+			echo "SW=1"
+			echo "VLAN1=$(swconfig dev switch0 vlan 1 get ports 2>/dev/null | tr -d '\r\n')"
+			echo "MFC=$(switch reg r 0x30e0 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+			echo "P5S=$(switch reg r 0x5000 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+			echo "P6S=$(switch reg r 0x6000 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+			echo "IRQ=$(switch reg r 0x7008 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+			echo "REV=$(switch reg r 0x780c 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+			echo "AFE=$(switch phy cl45 r 0 0x1f 0x104 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+			for p in 0 1 2 3 4; do
+				echo "LINK_${p}=$(swconfig dev switch0 port $p get link 2>/dev/null | tr -d '\r\n')"
+			done
+			sw1=1
+			if ! swconfig dev switch0 port 1 get link 2>/dev/null | grep -q 'link:up'; then
+				for cp in 0 3; do
+					if swconfig dev switch0 port "$cp" get link 2>/dev/null | grep -q 'link:up'; then sw1=$cp; break; fi
+				done
+			fi
+			sw2=2
+			if ! swconfig dev switch0 port 2 get link 2>/dev/null | grep -q 'link:up'; then
+				if swconfig dev switch0 port 4 get link 2>/dev/null | grep -q 'link:up'; then sw2=4; fi
+			fi
+			echo "MAP_1=$sw1"
+			echo "MAP_2=$sw2"
+			for p in "$sw1" "$sw2"; do
+				swconfig dev switch0 port "$p" get mib 2>/dev/null | awk -v p="$p" '/^(TxByte|RxByte|TxUni|TxMulti|TxBroad|RxUni|RxMulti|RxBroad|RxCRC|RxDrop|TxDrop)[ \t]*:/ { gsub(/[ \t]/, "", $0); split($0, a, ":"); print "MIB_" p "_" a[1] "=" a[2] }'
+				for r in 0 1 4 5 9 10; do
+					echo "PHY_${p}_${r}=$(switch phy cl22 r $p $r 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+				done
+				echo "EEE_${p}=$(switch phy cl45 r $p 0x7 0x3c 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+			done
+			switch dump 2>/dev/null | awk '/^[0-9a-fA-F]+:/ { print "FDB=" $2 "|" $6 }'
+		else
+			echo "SW=0"
+			for idx in 1 2; do
+				dev="eth$((idx - 1))"
+				if [ -d "/sys/class/net/$dev" ]; then
+					echo "ETH_${idx}_CARRIER=$(cat /sys/class/net/$dev/carrier 2>/dev/null || echo 0)"
+					echo "ETH_${idx}_SPEED=$(cat /sys/class/net/$dev/speed 2>/dev/null || echo 0)"
+					echo "ETH_${idx}_DUPLEX=$(cat /sys/class/net/$dev/duplex 2>/dev/null || echo unknown)"
+					echo "ETH_${idx}_TXB=$(cat /sys/class/net/$dev/statistics/tx_bytes 2>/dev/null || echo 0)"
+					echo "ETH_${idx}_RXB=$(cat /sys/class/net/$dev/statistics/rx_bytes 2>/dev/null || echo 0)"
+					echo "ETH_${idx}_TXP=$(cat /sys/class/net/$dev/statistics/tx_packets 2>/dev/null || echo 0)"
+					echo "ETH_${idx}_RXP=$(cat /sys/class/net/$dev/statistics/rx_packets 2>/dev/null || echo 0)"
+					echo "ETH_${idx}_CRC=$(cat /sys/class/net/$dev/statistics/rx_crc_errors 2>/dev/null || echo 0)"
+					echo "ETH_${idx}_DRP=$(cat /sys/class/net/$dev/statistics/rx_dropped 2>/dev/null || echo 0)"
+				fi
+			done
+		fi
+	]=]) or ""
+
+	local kv = {}
+	local fdb_list = {}
+	local self_macs = {}
+	for line in raw_out:gmatch("[^\r\n]+") do
+		local k, v = line:match("^([A-Za-z0-9_]+)=(.*)$")
+		if k == "FDB" then
+			local mask, m12 = v:match("^([^|]+)|([%x]+)$")
+			if mask and m12 then
+				fdb_list[#fdb_list + 1] = { mask = mask, mac12 = m12:lower() }
+			end
+		elseif k == "SELF_MAC" then
+			local sm = normalize_mac12(v)
+			if #sm == 12 then self_macs[sm] = true end
+		elseif k then
+			kv[k] = trim(v)
+		end
+	end
+
+	-- Map MAC12 -> known client info (from live clients + dhcp.leases + arp)
+	local known_by_mac = {}
+	if type(clients) == "table" then
+		for _, c in ipairs(clients) do
+			local m12 = normalize_mac12(c.mac)
+			if #m12 == 12 and not c.isWireless then
+				known_by_mac[m12] = {
+					name = (c.name and c.name ~= "") and c.name or "有线终端",
+					ip = c.ip or "",
+					mac = format_mac12(m12),
+				}
+			end
+		end
+	end
+	local leases_raw = read_file_str("/tmp/dhcp.leases") or ""
+	for line in leases_raw:gmatch("[^\r\n]+") do
+		local _, mac_s, ip_s, host_s = line:match("^(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
+		local m12 = normalize_mac12(mac_s)
+		if #m12 == 12 and not known_by_mac[m12] then
+			known_by_mac[m12] = {
+				name = (host_s and host_s ~= "*") and host_s or "有线终端",
+				ip = ip_s or "",
+				mac = format_mac12(m12),
+			}
+		end
+	end
+	local arp_raw = read_file_str("/proc/net/arp") or ""
+	for line in arp_raw:gmatch("[^\r\n]+") do
+		local ip_s, _, flags_s, mac_s, _, dev_s = line:match("^(%d+%.%d+%.%d+%.%d+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
+		local m12 = normalize_mac12(mac_s)
+		if ip_s and dev_s == "br-lan" and flags_s ~= "0x0" and #m12 == 12 and not known_by_mac[m12] then
+			known_by_mac[m12] = {
+				name = "有线终端",
+				ip = ip_s,
+				mac = format_mac12(m12),
+			}
+		end
+	end
+
+	local mib_base_raw = read_file_str(LAN_MIB_BASE_PATH)
+	local mib_base = (mib_base_raw and jsonc.parse(mib_base_raw)) or {}
+	local function sub_base(slot_key, field, val)
+		local n = tonumber(val) or 0
+		local b = type(mib_base[slot_key]) == "table" and (tonumber(mib_base[slot_key][field]) or 0) or 0
+		if b > 0 and n >= b then return n - b end
+		return n
+	end
+
+	local led_en = (u:get("led_status", "config", "lan") ~= "0")
+	local valid_speeds = {
+		auto = true, ["1000full"] = true, ["100full"] = true, ["100half"] = true, ["10full"] = true,
+	}
+
+	local has_sw = (kv.SW == "1")
+	local switch_info
+	local ports = {}
+
+	if has_sw then
+		local mfc_hex = (kv.MFC or ""):gsub("^0x", ""):lower()
+		local afe_hex = (kv.AFE or ""):gsub("^0x", ""):lower()
+		local p5_num = tonumber((kv.P5S or ""):gsub("^0x", ""), 16) or 0
+		local p6_num = tonumber((kv.P6S or ""):gsub("^0x", ""), 16) or 0
+		local rev_num = tonumber((kv.REV or ""):gsub("^0x", ""), 16) or 2
+		local mfc_num = tonumber(mfc_hex, 16) or 0
+		local mfc_ok = ((mfc_num % 8192) == 0x1e2f)
+		local afe_ok = (afe_hex == "608")
+		local p6_up = hex_has_bit(p6_num, 0x40000)
+		local p5_up = hex_has_bit(p5_num, 0x40000)
+		local cpu_port = p6_up and 6 or (p5_up and 5 or 6)
+		local cpu_up = p6_up or p5_up
+		local chip_ok = mfc_ok and afe_ok and cpu_up
+
+		switch_info = {
+			present = true,
+			chipModel = string.format("MediaTek MT7531AE (Rev %d)", rev_num),
+			chipHealthy = chip_ok,
+			afeCalibrated = afe_ok,
+			afeReg = afe_hex ~= "" and ("0x" .. afe_hex) or "--",
+			mfcReg = mfc_hex ~= "" and ("0x" .. mfc_hex) or "--",
+			cpuPort = cpu_port,
+			cpuLinkUp = cpu_up,
+			vlan1Ports = trim(kv.VLAN1 or ""),
+			ledEnabled = led_en,
+		}
+
+		for slot = 1, 2 do
+			local swp = tonumber(kv["MAP_" .. slot]) or slot
+			local cfg_en = (u:get("network", "lan_mgr", "p" .. slot .. "_enable") ~= "0")
+			local cfg_spd = tostring(u:get("network", "lan_mgr", "p" .. slot .. "_speed") or "auto")
+			if not valid_speeds[cfg_spd] then cfg_spd = "auto" end
+			local cfg_fc = (u:get("network", "lan_mgr", "p" .. slot .. "_flow") ~= "0")
+			local cfg_eee = (u:get("network", "lan_mgr", "p" .. slot .. "_eee") == "1")
+
+			local link_str = kv["LINK_" .. swp] or ""
+			local link_up = (link_str:find("link:up", 1, true) ~= nil)
+			local spd_num = tonumber(link_str:match("speed:(%d+)baseT")) or 0
+			local is_full = (link_str:find("full%-duplex") ~= nil)
+
+			local bmcr_s = (kv["PHY_" .. swp .. "_0"] or ""):gsub("^0x", ""):lower()
+			local bmsr_s = (kv["PHY_" .. swp .. "_1"] or ""):gsub("^0x", ""):lower()
+			local adv_s  = (kv["PHY_" .. swp .. "_4"] or ""):gsub("^0x", ""):lower()
+			local lpa_s  = (kv["PHY_" .. swp .. "_5"] or ""):gsub("^0x", ""):lower()
+			local st1k_s = (kv["PHY_" .. swp .. "_10"] or ""):gsub("^0x", ""):lower()
+
+			local bmcr_n = tonumber(bmcr_s, 16) or 0
+			local bmsr_n = tonumber(bmsr_s, 16) or 0
+			local lpa_n  = tonumber(lpa_s, 16) or 0
+			local st1k_n = tonumber(st1k_s, 16) or 0
+			local phy_pdown = hex_has_bit(bmcr_n, 0x0800)
+			local eff_enabled = cfg_en and (not phy_pdown)
+
+			local raw_txb = tonumber(kv["MIB_" .. swp .. "_TxByte"]) or 0
+			local raw_rxb = tonumber(kv["MIB_" .. swp .. "_RxByte"]) or 0
+			local raw_txp = (tonumber(kv["MIB_" .. swp .. "_TxUni"]) or 0)
+				+ (tonumber(kv["MIB_" .. swp .. "_TxMulti"]) or 0)
+				+ (tonumber(kv["MIB_" .. swp .. "_TxBroad"]) or 0)
+			local raw_rxp = (tonumber(kv["MIB_" .. swp .. "_RxUni"]) or 0)
+				+ (tonumber(kv["MIB_" .. swp .. "_RxMulti"]) or 0)
+				+ (tonumber(kv["MIB_" .. swp .. "_RxBroad"]) or 0)
+			local raw_crc = tonumber(kv["MIB_" .. swp .. "_RxCRC"]) or 0
+			local raw_drp = (tonumber(kv["MIB_" .. swp .. "_RxDrop"]) or 0)
+				+ (tonumber(kv["MIB_" .. swp .. "_TxDrop"]) or 0)
+
+			local skey = "p" .. slot
+			local tx_bytes = sub_base(skey, "txBytes", raw_txb)
+			local rx_bytes = sub_base(skey, "rxBytes", raw_rxb)
+			local tx_pkts  = sub_base(skey, "txPkts", raw_txp)
+			local rx_pkts  = sub_base(skey, "rxPkts", raw_rxp)
+			local rx_crc   = sub_base(skey, "rxCrcErr", raw_crc)
+			local drp_pkts = sub_base(skey, "dropPkts", raw_drp)
+
+			-- Collect devices learned on candidate switch ports for this LAN jack
+			local cand_ports = (slot == 1) and { [1] = true, [0] = true, [3] = true } or { [2] = true, [4] = true }
+			local devs = {}
+			local seen_dev = {}
+			for _, f in ipairs(fdb_list) do
+				if not self_macs[f.mac12] and not seen_dev[f.mac12] then
+					for cp, _ in pairs(cand_ports) do
+						local ch = f.mask:sub(cp + 1, cp + 1)
+						if ch == "1" then
+							seen_dev[f.mac12] = true
+							local info = known_by_mac[f.mac12]
+							devs[#devs + 1] = {
+								name = info and info.name or "有线设备",
+								ip = info and info.ip or "",
+								mac = format_mac12(f.mac12),
+							}
+							break
+						end
+					end
+				end
+			end
+
+			local speed_text = (not eff_enabled) and "已关闭"
+				or (link_up and (tostring(spd_num) .. " Mbps") or "未连接")
+			local duplex_code = link_up and (is_full and "full" or "half") or "none"
+			local duplex_text = link_up and (is_full and "全双工" or "半双工") or "--"
+
+			local h_level = "idle"
+			local h_badge = "芯片正常 · 未插线"
+			local h_detail = "本机 PHY 收发器与模拟前端自检完好；当前双绞线未收到对端电脉冲（未插网线、线芯断路或对端网卡已禁用）"
+
+			if not chip_ok then
+				h_level = "fault"
+				h_badge = "交换芯片待校准"
+				h_detail = "检测到交换芯片模拟前端或上联通道未就绪，请点击右上角「重新校准交换芯片」一键自愈"
+			elseif not eff_enabled then
+				h_level = "disabled"
+				h_badge = "端口已关闭"
+				h_detail = "该网口已被手动关闭供电（省电/防私接状态），开启端口开关即可立即恢复"
+			elseif bmsr_s == "" or bmsr_n == 0 or bmsr_n == 0xffff then
+				h_level = "fault"
+				h_badge = "PHY 通信异常"
+				h_detail = "无法读取该端口 PHY 状态寄存器 (MDIO 异常)，请点击「重新校准交换芯片」检测"
+			elseif link_up then
+				if rx_crc > 0 then
+					h_level = "warn"
+					h_badge = "CRC 错包告警"
+					h_detail = string.format("物理层已连通 (%dM %s)，但捕获到 %d 个 CRC 帧校验错包，建议检查水晶头或更换超五类/六类网线", spd_num, duplex_text, rx_crc)
+				elseif spd_num < 1000 and (cfg_spd == "auto" or cfg_spd == "1000full") then
+					local peer_1g = hex_has_bit(st1k_n, 0x0800) or hex_has_bit(st1k_n, 0x0400)
+					if peer_1g then
+						h_level = "warn"
+						h_badge = "线芯降速 (100M)"
+						h_detail = "网口芯片完好；对端支持千兆但智能回退至 100M，通常为网线仅 4 芯导通或水晶头接触不良"
+					else
+						h_level = "good"
+						h_badge = string.format("正常 (%dM 设备)", spd_num)
+						h_detail = string.format("本机网口与物理链路完全正常（对端设备网卡最高支持 %dMbps，已满速握手）", spd_num)
+					end
+				else
+					h_level = "good"
+					h_badge = spd_num >= 1000 and "千兆正常" or string.format("%dM 正常", spd_num)
+					h_detail = spd_num >= 1000
+						and "本机 PHY 收发器、四对差分线序及千兆全双工握手完全正常（0 错包）"
+						or string.format("已按设定稳定握手 %d Mbps %s（0 错包）", spd_num, duplex_text)
+				end
+			elseif lpa_n > 0 then
+				h_level = "warn"
+				h_badge = "检测到对端 · 协商中"
+				h_detail = "网口芯片正常且已收到对端电脉冲，但自协商未完成；若为墙内四芯暗线或超长线缆，建议切换为「锁定 100M 全双工」"
+			end
+
+			ports[#ports + 1] = {
+				id = slot,
+				name = "LAN " .. slot,
+				swPort = swp,
+				enabled = eff_enabled,
+				linkUp = link_up,
+				speedMbps = link_up and spd_num or 0,
+				speedText = speed_text,
+				duplex = duplex_code,
+				duplexText = duplex_text,
+				cfgSpeed = cfg_spd,
+				flowCtrl = cfg_fc,
+				eee = cfg_eee,
+				txBytes = tx_bytes,
+				rxBytes = rx_bytes,
+				txPkts = tx_pkts,
+				rxPkts = rx_pkts,
+				rxCrcErr = rx_crc,
+				dropPkts = drp_pkts,
+				bmcr = bmcr_s ~= "" and ("0x" .. bmcr_s) or "--",
+				bmsr = bmsr_s ~= "" and ("0x" .. bmsr_s) or "--",
+				adv = adv_s ~= "" and ("0x" .. adv_s) or "--",
+				lpAdv = lpa_s ~= "" and ("0x" .. lpa_s) or "--",
+				peerDetected = link_up or (lpa_n > 0),
+				healthLevel = h_level,
+				healthBadge = h_badge,
+				healthDetail = h_detail,
+				devices = devs,
+			}
+		end
+	else
+		local sgmii_ok = (tostring(kv.SGMII or ""):match("0x[1-9a-fA-F]") ~= nil)
+		switch_info = {
+			present = sgmii_ok,
+			chipModel = sgmii_ok and "双独立 SGMII PHY 模式" or "未探测到交换芯片",
+			chipHealthy = sgmii_ok,
+			afeCalibrated = sgmii_ok,
+			afeReg = "--",
+			mfcReg = "--",
+			cpuPort = 0,
+			cpuLinkUp = sgmii_ok,
+			vlan1Ports = "eth0 eth1",
+			ledEnabled = led_en,
+		}
+		for slot = 1, 2 do
+			local up = (kv["ETH_" .. slot .. "_CARRIER"] == "1")
+			local spd = tonumber(kv["ETH_" .. slot .. "_SPEED"]) or 0
+			if spd < 0 then spd = 0 end
+			local dup = (kv["ETH_" .. slot .. "_DUPLEX"] == "half") and "half" or (up and "full" or "none")
+			ports[#ports + 1] = {
+				id = slot,
+				name = "LAN " .. slot,
+				swPort = slot,
+				enabled = true,
+				linkUp = up,
+				speedMbps = up and spd or 0,
+				speedText = up and (tostring(spd) .. " Mbps") or "未连接",
+				duplex = dup,
+				duplexText = up and (dup == "full" and "全双工" or "半双工") or "--",
+				cfgSpeed = "auto",
+				flowCtrl = true,
+				eee = false,
+				txBytes = tonumber(kv["ETH_" .. slot .. "_TXB"]) or 0,
+				rxBytes = tonumber(kv["ETH_" .. slot .. "_RXB"]) or 0,
+				txPkts = tonumber(kv["ETH_" .. slot .. "_TXP"]) or 0,
+				rxPkts = tonumber(kv["ETH_" .. slot .. "_RXP"]) or 0,
+				rxCrcErr = tonumber(kv["ETH_" .. slot .. "_CRC"]) or 0,
+				dropPkts = tonumber(kv["ETH_" .. slot .. "_DRP"]) or 0,
+				bmcr = "--",
+				bmsr = "--",
+				adv = "--",
+				lpAdv = "--",
+				peerDetected = up,
+				healthLevel = sgmii_ok and (up and "good" or "idle") or "fault",
+				healthBadge = sgmii_ok and (up and "连接正常" or "芯片正常 · 未插线") or "硬件未就绪",
+				healthDetail = sgmii_ok and (up and "独立网口链路正常" or "本机网口待机中，未检测到网线接入") or "SGMII 总线未探测到物理层芯片",
+				devices = {},
+			}
+		end
+	end
+
+	write_file_atomic(LAN_PORTS_CACHE_PATH, jsonc.stringify({
+		switchInfo = switch_info,
+		ports = ports,
+	}))
+	return switch_info, ports
+end
+
+local function get_lan_and_firewall(u, clients, force_refresh)
 	local static_leases = {}
 	u:foreach("dhcp", "host", function(s)
 		if s.mac and s.ip then
@@ -1714,6 +2114,8 @@ local function get_lan_and_firewall(u)
 		dns1, dns2 = dns_list:match("^(%S+)%s*(%S*)$")
 	end
 
+	local switch_info, lan_ports = collect_lan_switch_status(u, clients, force_refresh == true)
+
 	return {
 		ipaddr = u:get("network", "lan", "ipaddr") or "192.168.1.100",
 		netmask = u:get("network", "lan", "netmask") or "255.255.255.0",
@@ -1725,6 +2127,8 @@ local function get_lan_and_firewall(u)
 		dns1 = dns1 or "",
 		dns2 = dns2 or "",
 		staticLeases = static_leases,
+		switchInfo = switch_info,
+		ports = lan_ports,
 	}, {
 		synFlood = syn_flood,
 		dropInvalid = drop_invalid,
@@ -3928,7 +4332,7 @@ if method == "GET" then
 		local wifi, assoc_map = get_wifi_and_stations(u)
 		local clients, wifi_cnt, wired_cnt = get_clients(u, assoc_map)
 		local mihomo = get_mihomo_status(u)
-		local lan, firewall = get_lan_and_firewall(u)
+		local lan, firewall = get_lan_and_firewall(u, clients, query.force == "1")
 		local sysinfo = get_system_summary(rt)
 		local tel_summary = get_telephony_summary_fast()
 
@@ -5130,6 +5534,124 @@ elseif action == "save_lan" then
 		else
 			send_json(400, { ok = false, error = "未找到对应的静态绑定条目" })
 		end
+	elseif sub == "set_port" then
+		local pid = tonumber(body.portId)
+		if pid ~= 1 and pid ~= 2 then
+			send_json(400, { ok = false, error = "无效的 LAN 端口编号" })
+			os.exit(0)
+		end
+		local valid_spd = {
+			auto = "自适应 (10/100/1000M)",
+			["1000full"] = "仅限 1000M 全双工",
+			["100full"] = "锁定 100M 全双工",
+			["100half"] = "锁定 100M 半双工",
+			["10full"] = "锁定 10M 全双工",
+		}
+		local spd = tostring(body.cfgSpeed or "auto")
+		if not valid_spd[spd] then spd = "auto" end
+		local en = (body.enabled ~= false)
+		local fc = (body.flowCtrl ~= false)
+		local eee = (body.eee == true)
+
+		if not u:get("network", "lan_mgr") then
+			u:set("network", "lan_mgr", "lan_mgr")
+		end
+		u:set("network", "lan_mgr", "p" .. pid .. "_enable", en and "1" or "0")
+		u:set("network", "lan_mgr", "p" .. pid .. "_speed", spd)
+		u:set("network", "lan_mgr", "p" .. pid .. "_flow", fc and "1" or "0")
+		u:set("network", "lan_mgr", "p" .. pid .. "_eee", eee and "1" or "0")
+		u:commit("network")
+
+		os.execute("[ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init start >/dev/null 2>&1")
+		sleep_ms(450)
+		os.remove(LAN_PORTS_CACHE_PATH)
+		send_json(200, {
+			ok = true,
+			message = en
+				and string.format("LAN %d 配置已应用：%s · 流控%s · EEE%s", pid, valid_spd[spd], fc and "开" or "关", eee and "开" or "关")
+				or string.format("LAN %d 物理端口供电已关闭", pid),
+		})
+	elseif sub == "renegotiate_port" then
+		local pid = tonumber(body.portId)
+		if pid ~= 1 and pid ~= 2 then
+			send_json(400, { ok = false, error = "无效的 LAN 端口编号" })
+			os.exit(0)
+		end
+		if u:get("network", "lan_mgr", "p" .. pid .. "_enable") == "0" then
+			send_json(400, { ok = false, error = string.format("LAN %d 当前已手动关闭，请先开启该端口", pid) })
+			os.exit(0)
+		end
+		local plist = (pid == 1) and "1 0 3" or "2 4"
+		os.execute(string.format(
+			"for p in %s; do switch phy cl22 w $p 0 0x1340 >/dev/null 2>&1 || true; done",
+			plist
+		))
+		sleep_ms(550)
+		os.remove(LAN_PORTS_CACHE_PATH)
+		send_json(200, { ok = true, message = string.format("已向 LAN %d 下发物理层重新自协商握手指令", pid) })
+	elseif sub == "reset_port_stats" then
+		local pid = tonumber(body.portId) or 0
+		local mib_base_raw = read_file_str(LAN_MIB_BASE_PATH)
+		local mib_base = (mib_base_raw and jsonc.parse(mib_base_raw)) or {}
+		local targets = (pid == 1) and { 1 } or ((pid == 2) and { 2 } or { 1, 2 })
+		for _, slot in ipairs(targets) do
+			local swp = slot
+			if slot == 1 then
+				local l1 = exec_trim("swconfig dev switch0 port 1 get link 2>/dev/null")
+				if not l1:find("link:up", 1, true) then
+					for _, cp in ipairs({ 0, 3 }) do
+						if exec_trim("swconfig dev switch0 port " .. cp .. " get link 2>/dev/null"):find("link:up", 1, true) then
+							swp = cp
+							break
+						end
+					end
+				end
+			else
+				local l2 = exec_trim("swconfig dev switch0 port 2 get link 2>/dev/null")
+				if not l2:find("link:up", 1, true) then
+					if exec_trim("swconfig dev switch0 port 4 get link 2>/dev/null"):find("link:up", 1, true) then
+						swp = 4
+					end
+				end
+			end
+			local mraw = sys.exec(string.format("swconfig dev switch0 port %d get mib 2>/dev/null", swp)) or ""
+			local m = {}
+			for k, v in mraw:gmatch("([A-Za-z0-9]+)%s*:%s*(%d+)") do
+				m[k] = tonumber(v) or 0
+			end
+			mib_base["p" .. slot] = {
+				txBytes = m.TxByte or 0,
+				rxBytes = m.RxByte or 0,
+				txPkts = (m.TxUni or 0) + (m.TxMulti or 0) + (m.TxBroad or 0),
+				rxPkts = (m.RxUni or 0) + (m.RxMulti or 0) + (m.RxBroad or 0),
+				rxCrcErr = m.RxCRC or 0,
+				dropPkts = (m.RxDrop or 0) + (m.TxDrop or 0),
+			}
+		end
+		write_file_atomic(LAN_MIB_BASE_PATH, jsonc.stringify(mib_base))
+		os.remove(LAN_PORTS_CACHE_PATH)
+		send_json(200, {
+			ok = true,
+			message = (pid == 1 or pid == 2)
+				and string.format("LAN %d 流量与错包计数已清零", pid)
+				or "全部 LAN 端口流量与错包计数已清零",
+		})
+	elseif sub == "recalibrate_switch" then
+		os.execute("[ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init reinit >/dev/null 2>&1")
+		os.remove(LAN_PORTS_CACHE_PATH)
+		send_json(200, { ok = true, message = "MT7531AE 交换芯片 PLL/AFE 已重新校准并唤醒全部电口" })
+	elseif sub == "set_lan_led" then
+		local led_on = (body.ledEnabled ~= false)
+		if u:get("led_status", "config") then
+			u:set("led_status", "config", "lan", led_on and "1" or "0")
+			u:commit("led_status")
+			os.execute("(/etc/init.d/led_status restart >/dev/null 2>&1 || true) &")
+		end
+		os.remove(LAN_PORTS_CACHE_PATH)
+		send_json(200, {
+			ok = true,
+			message = led_on and "前面板 LAN 网口状态指示灯已开启" or "前面板 LAN 网口状态指示灯已关闭",
+		})
 	else
 		local old_ip = u:get("network", "lan", "ipaddr") or "192.168.1.100"
 		local ip = trim(body.ipaddr or "")
@@ -5535,9 +6057,16 @@ elseif action == "system_action" then
 			u:set("network", s[".name"], "reset", "1")
 			u:set("network", s[".name"], "enable_vlan", "1")
 		end)
+		u:delete("network", "lan_mgr")
 		u:set("network", "lan", "ipaddr", "192.168.1.100")
 		u:set("network", "lan", "netmask", "255.255.255.0")
 		u:delete("network", "lan", "dns")
+		if u:get("led_status", "config") then
+			u:set("led_status", "config", "lan", "1")
+			u:commit("led_status")
+		end
+		os.remove(LAN_MIB_BASE_PATH)
+		os.remove(LAN_PORTS_CACHE_PATH)
 		if u:get("network", "lan_compat") then
 			u:set("network", "lan_compat", "ipaddr", "192.168.3.1")
 			u:set("network", "lan_compat", "netmask", "255.255.255.0")

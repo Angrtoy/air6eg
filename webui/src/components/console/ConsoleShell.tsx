@@ -9,6 +9,7 @@ import {
   KeyRound,
   LogOut,
   Mail,
+  Network,
   PhoneCall,
   RefreshCw,
   Wifi,
@@ -421,6 +422,30 @@ function ConsoleInner() {
                 ) : (
                   <WifiOff className="h-[17px] w-[17px] text-slate-400" />
                 )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("bandlock");
+                  setAdvSubMenu("lan");
+                }}
+                className="hidden cursor-pointer items-center rounded-md p-1 transition hover:bg-slate-100 sm:inline-flex"
+                title={`有线 LAN 口: ${telemetry.lan.ports
+                  .map((p) => `${p.name} ${p.linkUp ? p.speedText : p.enabled ? "未插线" : "已关闭"}`)
+                  .join(" · ")}（点击进入 LAN 口管理）`}
+              >
+                <Network
+                  className={`h-[16.5px] w-[16.5px] ${
+                    !telemetry.lan.switchInfo.chipHealthy
+                      ? "text-rose-500"
+                      : telemetry.lan.ports.some((p) => p.healthLevel === "warn")
+                        ? "text-amber-500"
+                        : telemetry.lan.ports.some((p) => p.linkUp)
+                          ? "text-emerald-600"
+                          : "text-slate-400"
+                  }`}
+                />
               </button>
 
               <button
