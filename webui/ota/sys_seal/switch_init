@@ -179,6 +179,11 @@ mt7531_reinit_after_reset() {
 	regw 0x3600 0x80000000
 	regw 0x7000 0x3
 	sleep 1
+	for p in 1 2 3; do
+		v=$(regval 0x7000); [ -n "$v" ] || v=0
+		[ $((0x$v & 0x3)) -eq 0 ] && break
+		sleep 1
+	done
 
 	v=$(regval 0x7f04); [ -n "$v" ] || v=0
 	regw 0x7f04 "$(hex32 "0x$v | 0x20")"
@@ -312,8 +317,19 @@ mt7531_reinit_after_reset() {
 		phy_cl45_w 0 0x1f 0x403 "$(hex16 "0x$v & ~0x8")"
 	fi
 
-	# 5. Clear pending IRQ status (0x700c), re-enable PHY link-change interrupts (SYS_INT_EN 0x7008=0x1f),
-	#    and wake + restart 1000BASE-T/100BASE-TX auto-negotiation on ALL 5 copper GPHY ports (0..4).
+	# 5. Exact kernel parity (mt7531_sw_post_init -> mt753x_ext_port_en(0) -> (1)):
+	#    Power-down ALL 5 copper GPHYs (BMCR_PDOWN 0x1840) for 1s after programming the 500MHz GPHY PLL
+	#    & AFE/DSP/TR registers so every GPHY's analog state machine cleanly re-locks 1000BASE-T (500MHz
+	#    PAM-5) when woken up; without this PDOWN->UP transition after a full chip reset, GPHYs can stay
+	#    stuck at 100BASE-TX (125MHz) while failing 1000BASE-T link training.
+	for p in $FRONT_PORTS; do
+		phy_cl22_w "$p" 0x0 0x1840
+	done
+	sleep 1
+
+	# Clear pending IRQ status (0x700c), re-enable PHY link-change interrupts (SYS_INT_EN 0x7008=0x1f),
+	# and bring enabled copper GPHYs out of power-down (wake_front_phys will then apply UCI speed/FC/EEE
+	# and trigger a single clean auto-negotiation restart).
 	regw 0x700c 0x1f
 	regw 0x7008 0x1f
 	for p in $FRONT_PORTS; do
@@ -321,7 +337,7 @@ mt7531_reinit_after_reset() {
 		if [ "$v" = "0" ]; then
 			phy_cl22_w "$p" 0x0 0x1840
 		else
-			phy_cl22_w "$p" 0x0 0x1340
+			phy_cl22_w "$p" 0x0 0x1140
 		fi
 	done
 
@@ -556,7 +572,7 @@ sync_uci_switch_vlan() {
 }
 
 run_switch_heal() {
-	local force_recal="${1:-0}" cpu other_cpu p cur_mac other_mac cur_ports v0_ports recal=0
+	local force_recal="${1:-0}" cpu other_cpu p cur_mac other_mac cur_ports v0_ports recal=0 try v1_chk
 
 	cold_boot_mdio_guard
 	ensure_uci_and_brlan_ports
@@ -588,42 +604,53 @@ run_switch_heal() {
 
 	cur_mac=$(regval "0x3${cpu}00")
 	other_mac=$(regval "0x3${other_cpu}00")
-	v0_ports=$(swconfig dev switch0 vlan 0 get ports 2>/dev/null | tr -d ' \t\r\n' || true)
-	cur_ports=$(swconfig dev switch0 vlan 1 get ports 2>/dev/null || true)
-	if [ "$recal" -eq 0 ] \
-	   && [ "$cur_mac" = "f805633b" ] \
-	   && [ -z "$v0_ports" ] \
-	   && port_hw_pvid_ok 0 \
-	   && port_hw_pvid_ok 1 \
-	   && port_hw_pvid_ok 2 \
-	   && port_hw_pvid_ok 3 \
-	   && port_hw_pvid_ok 4 \
-	   && port_hw_pvid_ok "$cpu" \
-	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])0([[:space:]]|$)' \
-	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])1([[:space:]]|$)' \
-	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])2([[:space:]]|$)' \
-	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])3([[:space:]]|$)' \
-	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])4([[:space:]]|$)' \
-	   && printf '%s' "$cur_ports" | grep -Eq "(^|[[:space:]])${cpu}([[:space:]]|$)" \
-	   && ! printf '%s' "$cur_ports" | grep -Eq "(^|[[:space:]])${other_cpu}([[:space:]]|$)"; then
-		if [ "$other_mac" != "80000000" ]; then
-			regw "0x3${other_cpu}00" 0x80000000
-			log "muted inactive CPU port ${other_cpu} (0x3${other_cpu}00 0x${other_mac:-?} -> 0x80000000)"
+	if [ "$recal" -eq 0 ]; then
+		v0_ports=$(swconfig dev switch0 vlan 0 get ports 2>/dev/null | tr -d ' \t\r\n' || true)
+		cur_ports=$(swconfig dev switch0 vlan 1 get ports 2>/dev/null || true)
+		if [ "$cur_mac" = "f805633b" ] \
+		   && [ -z "$v0_ports" ] \
+		   && port_hw_pvid_ok 0 \
+		   && port_hw_pvid_ok 1 \
+		   && port_hw_pvid_ok 2 \
+		   && port_hw_pvid_ok 3 \
+		   && port_hw_pvid_ok 4 \
+		   && port_hw_pvid_ok "$cpu" \
+		   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])0([[:space:]]|$)' \
+		   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])1([[:space:]]|$)' \
+		   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])2([[:space:]]|$)' \
+		   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])3([[:space:]]|$)' \
+		   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])4([[:space:]]|$)' \
+		   && printf '%s' "$cur_ports" | grep -Eq "(^|[[:space:]])${cpu}([[:space:]]|$)" \
+		   && ! printf '%s' "$cur_ports" | grep -Eq "(^|[[:space:]])${other_cpu}([[:space:]]|$)"; then
+			if [ "$other_mac" != "80000000" ]; then
+				regw "0x3${other_cpu}00" 0x80000000
+				log "muted inactive CPU port ${other_cpu} (0x3${other_cpu}00 0x${other_mac:-?} -> 0x80000000)"
+			fi
+			wake_front_phys
+			return 0
 		fi
-		wake_front_phys
-		return 0
 	fi
 
 	log "MT7531 cpu_port=${cpu} (reset + untagged VLAN1 [0..4,${cpu}] + HW PVID=1 + 2500base-X FD + PHY wake)"
 
-	swconfig dev switch0 set reset 1
-	swconfig dev switch0 set enable_vlan 1
-	swconfig dev switch0 vlan 1 set vid 1
-	swconfig dev switch0 vlan 1 set ports "$FRONT_PORTS $cpu" || return 1
-	for p in $FRONT_PORTS "$cpu"; do
-		swconfig dev switch0 port "$p" set pvid 1
+	for try in 1 2 3; do
+		swconfig dev switch0 set reset 1
+		swconfig dev switch0 set enable_vlan 1
+		swconfig dev switch0 vlan 1 set vid 1
+		swconfig dev switch0 vlan 1 set ports "$FRONT_PORTS $cpu" || return 1
+		for p in $FRONT_PORTS "$cpu"; do
+			swconfig dev switch0 port "$p" set pvid 1
+		done
+		swconfig dev switch0 set apply 1
+		v1_chk=$(swconfig dev switch0 vlan 1 get ports 2>/dev/null || true)
+		if printf '%s' "$v1_chk" | grep -Eq '(^|[[:space:]])1([[:space:]]|$)' \
+		   && printf '%s' "$v1_chk" | grep -Eq '(^|[[:space:]])2([[:space:]]|$)' \
+		   && printf '%s' "$v1_chk" | grep -Eq "(^|[[:space:]])${cpu}([[:space:]]|$)"; then
+			break
+		fi
+		log "MT7531 VLAN1 verify retry ${try} (got [${v1_chk:-empty}], possible vtcr timeout)"
+		sleep 1
 	done
-	swconfig dev switch0 set apply 1
 
 	# Force active CPU port MAC link up (2500base-x, full duplex, TX/RX + FC),
 	# and hold inactive CPU port down so br-lan never sees duplicate frames.
@@ -648,6 +675,9 @@ check_settled() {
 
 start() {
 	local up
+	if [ ! -f /tmp/air6_boot_eth_dmesg.log ]; then
+		dmesg 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -i -E "Booting Linux|Machine model|Kernel command|eth_overlay|mt753|mtk_soc_eth|sgmii|phy_power|ql_phy|slot_b|br-lan|Link is|vtcr|mdio" | head -n 80 > /tmp/air6_boot_eth_dmesg.log 2>/dev/null || true
+	fi
 	acquire_lock || return 0
 	run_switch_heal
 	release_lock

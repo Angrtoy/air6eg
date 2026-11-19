@@ -2317,10 +2317,11 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 			echo "MAP_2=$sw2"
 			for p in "$sw1" "$sw2"; do
 				swconfig dev switch0 port "$p" get mib 2>/dev/null | awk -v p="$p" '/^(TxByte|RxByte|TxUni|TxMulti|TxBroad|RxUni|RxMulti|RxBroad|RxCRC|RxDrop|TxDrop)[ \t]*:/ { gsub(/[ \t]/, "", $0); split($0, a, ":"); print "MIB_" p "_" a[1] "=" a[2] }'
-				for r in 0 1 4 5 9 10; do
+				for r in 0 1 4 5 6 9 10; do
 					echo "PHY_${p}_${r}=$(switch phy cl22 r $p $r 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
 				done
 				echo "EEE_${p}=$(switch phy cl45 r $p 0x7 0x3c 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+				echo "DSP_${p}=$(switch phy cl45 r $p 0x1e 0x1c0 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
 			done
 			switch dump 2>/dev/null | awk '/^[0-9a-fA-F]+:/ { print "FDB=" $2 "|" $6 }'
 		else
@@ -2472,14 +2473,21 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 			local bmsr_s = (kv["PHY_" .. swp .. "_1"] or ""):gsub("^0x", ""):lower()
 			local adv_s  = (kv["PHY_" .. swp .. "_4"] or ""):gsub("^0x", ""):lower()
 			local lpa_s  = (kv["PHY_" .. swp .. "_5"] or ""):gsub("^0x", ""):lower()
+			local aner_s = (kv["PHY_" .. swp .. "_6"] or ""):gsub("^0x", ""):lower()
 			local st1k_s = (kv["PHY_" .. swp .. "_10"] or ""):gsub("^0x", ""):lower()
+			local dsp_s  = (kv["DSP_" .. swp] or ""):gsub("^0x", ""):lower()
 
 			local bmcr_n = tonumber(bmcr_s, 16) or 0
 			local bmsr_n = tonumber(bmsr_s, 16) or 0
 			local lpa_n  = tonumber(lpa_s, 16) or 0
+			local aner_n = tonumber(aner_s, 16) or 0
 			local st1k_n = tonumber(st1k_s, 16) or 0
+			local dsp_n  = tonumber(dsp_s, 16) or 0
 			local phy_pdown = hex_has_bit(bmcr_n, 0x0800)
 			local eff_enabled = cfg_en and (not phy_pdown)
+			-- MT7531 latches stale LP (reg 5) after unplug; require live FLP Page-Rx (ANER bit 1, clear-on-read)
+			-- or active GPHY DSP pair status (0x1e:0x1c0 != 0) before reporting a peer while link is down.
+			local live_peer = hex_has_bit(aner_n, 0x0002) or (dsp_n > 0)
 
 			local raw_txb = tonumber(kv["MIB_" .. swp .. "_TxByte"]) or 0
 			local raw_rxb = tonumber(kv["MIB_" .. swp .. "_RxByte"]) or 0
@@ -2576,10 +2584,11 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 					h_detail = string.format("物理层已连通 (%dM %s)，但捕获到 %d 个 CRC 帧校验错包，建议检查水晶头或更换超五类/六类网线", spd_num, duplex_text, rx_crc)
 				elseif spd_num < 1000 and (cfg_spd == "auto" or cfg_spd == "1000full") then
 					local peer_1g = hex_has_bit(st1k_n, 0x0800) or hex_has_bit(st1k_n, 0x0400)
+						or hex_has_bit(lpa_n, 0x8000) or hex_has_bit(lpa_n, 0x1000)
 					if peer_1g then
 						h_level = "warn"
-						h_badge = "线芯降速 (100M)"
-						h_detail = "网口芯片完好；对端支持千兆但智能回退至 100M，通常为网线仅 4 芯导通或水晶头接触不良"
+						h_badge = string.format("疑似降速 (%dM)", spd_num)
+						h_detail = "对端设备支持千兆/扩展协商，但当前链路回退至 100M；请确认使用 8 芯超五类/六类网线、点击右上角「重新校准交换芯片」尝试恢复，或排查水晶头与 12V 电源"
 					else
 						h_level = "good"
 						h_badge = string.format("正常 (%dM 设备)", spd_num)
@@ -2605,7 +2614,7 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 						and string.format("本机 PHY 收发器、四对差分线序及千兆全双工握手完全正常（%s）", err_tag)
 						or string.format("已按设定稳定握手 %d Mbps %s（%s）", spd_num, duplex_text, err_tag)
 				end
-			elseif lpa_n > 0 then
+			elseif live_peer then
 				h_level = "warn"
 				h_badge = "检测到对端 · 协商中"
 				h_detail = "网口芯片正常且已收到对端电脉冲，但自协商未完成；若为墙内四芯暗线或超长线缆，建议切换为「锁定 100M 全双工」"
@@ -2634,7 +2643,8 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 				bmsr = bmsr_s ~= "" and ("0x" .. bmsr_s) or "--",
 				adv = adv_s ~= "" and ("0x" .. adv_s) or "--",
 				lpAdv = lpa_s ~= "" and ("0x" .. lpa_s) or "--",
-				peerDetected = link_up or (lpa_n > 0),
+				st1k = st1k_s ~= "" and ("0x" .. st1k_s) or "--",
+				peerDetected = link_up or live_peer,
 				healthLevel = h_level,
 				healthBadge = h_badge,
 				healthDetail = h_detail,
@@ -2685,6 +2695,7 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 				bmsr = "--",
 				adv = "--",
 				lpAdv = "--",
+				st1k = "--",
 				peerDetected = up,
 				healthLevel = sgmii_ok and (up and "good" or "idle") or "fault",
 				healthBadge = sgmii_ok and (up and "连接正常" or "芯片正常 · 未插线") or "硬件未就绪",
@@ -7057,19 +7068,44 @@ elseif action == "system_action" then
 						printf "Port %s MIB: %s\n" "$p" "$(swconfig dev switch0 port $p get mib 2>/dev/null | grep -E 'TxUni|TxBroad|TxByte|RxUni|RxBroad|RxByte|RxCRC|RxDrop' | tr '\n\t' '  ' | tr -s ' ')"
 					done
 					echo "--- MT7531 key registers ---"
-					for r in 2004 2010 2014 2104 2110 2114 2204 2210 2214 2314 2414 2504 2510 2514 2604 2610 2614 3000 3008 30e0 3100 3108 3200 3208 3300 3308 3400 3408 3500 3508 3600 3608 5000 5020 5028 50e8 5128 6000 6020 6028 60e8 6128 7008 700c 7500 7800 780c 7820 78a8 78b0 78bc 7c0c; do
+					for r in 2004 2010 2014 2104 2110 2114 2204 2210 2214 2314 2414 2504 2510 2514 2604 2610 2614 3000 3008 30e0 3100 3108 3200 3208 3300 3308 3400 3408 3500 3508 3600 3608 5000 5020 5028 50e8 5128 6000 6020 6028 60e8 6128 7000 7008 700c 7500 7800 7808 780c 7810 781c 7820 78a8 78b0 78bc 7bc8 7c0c 7f04; do
 						printf "0x%s: %s\n" "$r" "$(switch reg r 0x$r 2>/dev/null | tr -d '\r\n')"
 					done
-					echo "--- MT7531 GPHY PLL & AFE Cl45 sentinels ---"
-					printf "P0 cl45 0x1f:0x104: %s\n" "$(switch phy cl45 r 0 0x1f 0x104 2>/dev/null | tr -d '\r\n')"
-					printf "P0 cl45 0x1f:0x403: %s\n" "$(switch phy cl45 r 0 0x1f 0x403 2>/dev/null | tr -d '\r\n')"
-					printf "P1 cl45 0x1e:0x189: %s\n" "$(switch phy cl45 r 1 0x1e 0x189 2>/dev/null | tr -d '\r\n')"
-					printf "P1 cl45 0x1f:0x271: %s\n" "$(switch phy cl45 r 1 0x1f 0x271 2>/dev/null | tr -d '\r\n')"
-					echo "--- Front RJ45 PHY Cl22 regs (Port 0..4) ---"
-					for p in 0 1 2 3 4; do
-						for pr in 0 1 4 5 9 10; do
-							printf "P%s reg %s: %s\n" "$p" "$pr" "$(switch phy cl22 r $p $pr 2>/dev/null | tr -d '\r\n')"
+					echo "--- MT7531 GPHY Global PLL & AFE Cl45 (P0 0x1f) ---"
+					for gr in 0x44 0x101 0x104 0x10a 0x10b 0x10c 0x10d 0x403; do
+						printf "P0 1f:%s: %s\n" "$gr" "$(switch phy cl45 r 0 0x1f $gr 2>/dev/null | tr -d '\r\n')"
+					done
+					echo "--- LAN1/LAN2 (Port 1 & 2) Deep GPHY Cl22 / Cl45 / Page1 / TR ---"
+					for p in 1 2; do
+						printf "P%s cl22:" "$p"
+						for pr in 0 1 4 5 6 9 10 16 17 23 24 29; do
+							printf " r%s=%s" "$pr" "$(switch phy cl22 r $p $pr 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
 						done
+						printf " eee=%s\n" "$(switch phy cl45 r $p 0x7 0x3c 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+						printf "P%s 1e:" "$p"
+						for er in 0x13 0x14 0x41 0xa6 0xc2 0xc6 0xd3 0xfe 0x123 0x145 0x172 0x173 0x174 0x175 0x189 0x1c0 0x2d1; do
+							printf " %s=%s" "$er" "$(switch phy cl45 r $p 0x1e $er 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+						done
+						printf "\nP%s 1f:" "$p"
+						for fr in 0x268 0x269 0x271 0x272 0x273; do
+							printf " %s=%s" "$fr" "$(switch phy cl45 r $p 0x1f $fr 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+						done
+						switch phy cl22 w $p 0x1f 0x1 >/dev/null 2>&1
+						p1r14="$(switch phy cl22 r $p 0x14 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+						switch phy cl22 w $p 0x1f 0x0 >/dev/null 2>&1
+						printf " page1:0x14=%s\n" "$p1r14"
+						for trs in "1 0xf 0x17" "2 0xd 0x08" "2 0xd 0x0f" "2 0xd 0x10"; do
+							printf "P%s TR(%s): %s\n" "$p" "$trs" "$(switch trreg r $p $trs 2>/dev/null | tr '\r\n' ' ')"
+						done
+						switch phy cl22 w $p 0x1f 0x0 >/dev/null 2>&1
+					done
+					echo "--- Auxiliary Front PHY Cl22 regs (Port 0, 3, 4) ---"
+					for p in 0 3 4; do
+						printf "P%s cl22:" "$p"
+						for pr in 0 1 4 5 9 10; do
+							printf " r%s=%s" "$pr" "$(switch phy cl22 r $p $pr 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+						done
+						printf "\n"
 					done
 					echo "--- Switch MAC table ---"
 					switch dump 2>/dev/null | head -n 40
@@ -7091,8 +7127,10 @@ elseif action == "system_action" then
 
 				echo ""
 				echo "=== [5] KERNEL DMESG & SYSTEM LOGREAD ==="
-				echo "--- dmesg (eth/switch/phy/gpio/boot) ---"
-				dmesg 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -i -E "Booting Linux|Machine model|Kernel command|eth_overlay|mt753|mtk_soc_eth|sgmii|phy_power|ql_phy|slot_b|br-lan|Link is" | tail -n 120
+				echo "--- boot-time eth/switch dmesg (/tmp/air6_boot_eth_dmesg.log) ---"
+				cat /tmp/air6_boot_eth_dmesg.log 2>/dev/null || echo "(no early boot snapshot)"
+				echo "--- dmesg (eth/switch/phy/gpio/boot: head 60 + tail 100) ---"
+				dmesg 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -i -E "Booting Linux|Machine model|Kernel command|eth_overlay|mt753|mtk_soc_eth|sgmii|phy_power|ql_phy|slot_b|br-lan|Link is|vtcr|mdio" | awk '{a[NR]=$0} END{if(NR<=160){for(i=1;i<=NR;i++)print a[i]}else{for(i=1;i<=60;i++)print a[i]; print "--- (... " (NR-160) " lines omitted ...) ---"; for(i=NR-99;i<=NR;i++)print a[i]}}'
 				echo "--- dmesg (modem/ccci recent) ---"
 				dmesg 2>/dev/null | grep -i "ccci" | grep -v "ccci_fsd:" | grep -v "ttyCMIPC6" | tail -n 60
 				echo "--- logread (switch_init/netifd/wan/air6) ---"
