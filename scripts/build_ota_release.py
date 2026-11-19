@@ -277,7 +277,7 @@ def main() -> None:
             post_sh = (
                 "#!/bin/sh\n"
                 "exec </dev/null >/dev/null 2>&1\n"
-                "rm -rf /var/run/.air6_vlt/.stamp /tmp/air6_modem_cache.json\n"
+                "rm -rf /var/run/.air6_vlt/.stamp /tmp/air6_modem_cache.json /tmp/air6_lan_ports_cache.json\n"
                 "/usr/libexec/air6-ota-core verify-hw || true\n"
                 "if [ -x /etc/init.d/switch_init ]; then\n"
                 "    rm -f /etc/rc.d/S99switch_init || true\n"

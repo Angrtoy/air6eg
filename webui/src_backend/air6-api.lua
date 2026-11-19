@@ -2295,6 +2295,8 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 			echo "MFC=$(switch reg r 0x30e0 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
 			echo "P5S=$(switch reg r 0x5000 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
 			echo "P6S=$(switch reg r 0x6000 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+			echo "P5M=$(switch reg r 0x5020 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
+			echo "P6M=$(switch reg r 0x6020 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
 			echo "IRQ=$(switch reg r 0x7008 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
 			echo "REV=$(switch reg r 0x780c 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
 			echo "AFE=$(switch phy cl45 r 0 0x1f 0x104 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
@@ -2412,6 +2414,7 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 	}
 
 	local has_sw = (kv.SW == "1")
+	local lan_ip_cur = u:get("network", "lan", "ipaddr") or "192.168.1.100"
 	local switch_info
 	local ports = {}
 
@@ -2420,6 +2423,10 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 		local afe_hex = (kv.AFE or ""):gsub("^0x", ""):lower()
 		local p5_num = tonumber((kv.P5S or ""):gsub("^0x", ""), 16) or 0
 		local p6_num = tonumber((kv.P6S or ""):gsub("^0x", ""), 16) or 0
+		local p5m_hex = (kv.P5M or ""):gsub("^0x", ""):lower()
+		local p6m_hex = (kv.P6M or ""):gsub("^0x", ""):lower()
+		local p5m_num = tonumber(p5m_hex, 16) or 0
+		local p6m_num = tonumber(p6m_hex, 16) or 0
 		local rev_num = tonumber((kv.REV or ""):gsub("^0x", ""), 16) or 2
 		local mfc_num = tonumber(mfc_hex, 16) or 0
 		local mfc_ok = ((mfc_num % 8192) == 0x1e2f)
@@ -2428,7 +2435,10 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 		local p5_up = hex_has_bit(p5_num, 0x40000)
 		local cpu_port = p6_up and 6 or (p5_up and 5 or 6)
 		local cpu_up = p6_up or p5_up
-		local chip_ok = mfc_ok and afe_ok and cpu_up
+		local cpu_m_num = (cpu_port == 6) and p6m_num or p5m_num
+		local cpu_m_hex = (cpu_port == 6) and p6m_hex or p5m_hex
+		local sgmii_fd_ok = (cpu_m_hex == "") or ((cpu_m_num % 32) == 9 or (cpu_m_num % 32) == 8)
+		local chip_ok = mfc_ok and afe_ok and cpu_up and sgmii_fd_ok
 
 		switch_info = {
 			present = true,
@@ -2439,6 +2449,8 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 			mfcReg = mfc_hex ~= "" and ("0x" .. mfc_hex) or "--",
 			cpuPort = cpu_port,
 			cpuLinkUp = cpu_up,
+			sgmiiDuplexOk = sgmii_fd_ok,
+			sgmiiReg = cpu_m_hex ~= "" and ("0x" .. cpu_m_hex) or "--",
 			vlan1Ports = trim(kv.VLAN1 or ""),
 			ledEnabled = led_en,
 		}
@@ -2471,10 +2483,12 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 
 			local raw_txb = tonumber(kv["MIB_" .. swp .. "_TxByte"]) or 0
 			local raw_rxb = tonumber(kv["MIB_" .. swp .. "_RxByte"]) or 0
-			local raw_txp = (tonumber(kv["MIB_" .. swp .. "_TxUni"]) or 0)
+			local raw_tx_uni = tonumber(kv["MIB_" .. swp .. "_TxUni"]) or 0
+			local raw_rx_uni = tonumber(kv["MIB_" .. swp .. "_RxUni"]) or 0
+			local raw_txp = raw_tx_uni
 				+ (tonumber(kv["MIB_" .. swp .. "_TxMulti"]) or 0)
 				+ (tonumber(kv["MIB_" .. swp .. "_TxBroad"]) or 0)
-			local raw_rxp = (tonumber(kv["MIB_" .. swp .. "_RxUni"]) or 0)
+			local raw_rxp = raw_rx_uni
 				+ (tonumber(kv["MIB_" .. swp .. "_RxMulti"]) or 0)
 				+ (tonumber(kv["MIB_" .. swp .. "_RxBroad"]) or 0)
 			local raw_crc = tonumber(kv["MIB_" .. swp .. "_RxCRC"]) or 0
@@ -2520,10 +2534,33 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 			local h_badge = "芯片正常 · 未插线"
 			local h_detail = "本机 PHY 收发器与模拟前端自检完好；当前双绞线未收到对端电脉冲（未插网线、线芯断路或对端网卡已禁用）"
 
+			local leased_or_arp_cnt = 0
+			local router_dev = nil
+			for _, d in ipairs(devs) do
+				if d.ip and d.ip ~= "" then
+					leased_or_arp_cnt = leased_or_arp_cnt + 1
+					local ln = tostring(d.name or ""):lower()
+					if not router_dev and (
+						ln:find("immortalwrt", 1, true) or ln:find("openwrt", 1, true)
+						or ln:find("lede", 1, true) or ln:find("padavan", 1, true)
+						or ln:find("merlin", 1, true) or ln:find("asus", 1, true)
+						or ln:find("xiaomi", 1, true) or ln:find("miwifi", 1, true)
+						or ln:find("tp%-link") or ln:find("tplink", 1, true)
+						or ln:find("huawei", 1, true) or ln:find("honor", 1, true)
+						or ln:find("h3c", 1, true) or ln:find("ruijie", 1, true)
+						or ln:find("ikuai", 1, true) or ln:find("router", 1, true)
+					) then
+						router_dev = d
+					end
+				end
+			end
+
 			if not chip_ok then
 				h_level = "fault"
-				h_badge = "交换芯片待校准"
-				h_detail = "检测到交换芯片模拟前端或上联通道未就绪，请点击右上角「重新校准交换芯片」一键自愈"
+				h_badge = not sgmii_fd_ok and "上联双工异常" or "交换芯片待校准"
+				h_detail = not sgmii_fd_ok
+					and "检测到交换芯片 2.5G 上联口处于半双工异常状态，请点击右上角「重新校准交换芯片」一键修复"
+					or "检测到交换芯片模拟前端或上联通道未就绪，请点击右上角「重新校准交换芯片」一键自愈"
 			elseif not eff_enabled then
 				h_level = "disabled"
 				h_badge = "端口已关闭"
@@ -2533,7 +2570,7 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 				h_badge = "PHY 通信异常"
 				h_detail = "无法读取该端口 PHY 状态寄存器 (MDIO 异常)，请点击「重新校准交换芯片」检测"
 			elseif link_up then
-				if rx_crc > 0 then
+				if rx_crc >= 5 then
 					h_level = "warn"
 					h_badge = "CRC 错包告警"
 					h_detail = string.format("物理层已连通 (%dM %s)，但捕获到 %d 个 CRC 帧校验错包，建议检查水晶头或更换超五类/六类网线", spd_num, duplex_text, rx_crc)
@@ -2548,12 +2585,25 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 						h_badge = string.format("正常 (%dM 设备)", spd_num)
 						h_detail = string.format("本机网口与物理链路完全正常（对端设备网卡最高支持 %dMbps，已满速握手）", spd_num)
 					end
+				elseif #devs >= 2 and leased_or_arp_cnt == 0 then
+					h_level = "warn"
+					h_badge = "疑似误插路由器 LAN 口"
+					h_detail = string.format("本机网口物理连通正常 (%dM %s)，但捕获到 %d 个未从本机获取 IP 的 MAC（常见于网线误插二级路由器 LAN 口，或对端路由器开启了独立 DHCP）。接二级路由器请务必插其 WAN 口！", spd_num, duplex_text, #devs)
+				elseif #devs >= 1 and leased_or_arp_cnt == 0 and raw_rxp > 3 then
+					h_level = "warn"
+					h_badge = "已连通 · 未获取 IP"
+					h_detail = string.format("本机网口物理层完全正常 (%dM %s)，已收到对端数据帧，但对端尚未向本机请求 DHCP（请确认已插入二级路由器 WAN 口、终端已开启自动获取 IP，且未发生网段冲突）", spd_num, duplex_text)
+				elseif router_dev and lan_ip_cur:match("^192%.168%.1%.") and (raw_tx_uni + raw_rx_uni) < 80 then
+					h_level = "warn"
+					h_badge = "疑似二级路由网段冲突"
+					h_detail = string.format("已向 %s (%s) 下发 DHCP，但几乎无上网流量。OpenWrt / ImmortalWrt / TP-Link 等二级路由器默认 LAN 多为 192.168.1.1，与本机 %s 同网段冲突会导致断网；请将下方本机 IP 或二级路由器 LAN 改为 192.168.8.1 / 192.168.10.1", router_dev.name, router_dev.ip, lan_ip_cur)
 				else
+					local err_tag = (rx_crc == 0) and "0 错包" or string.format("插拔瞬态 %d 错包 · 运行稳定", rx_crc)
 					h_level = "good"
 					h_badge = spd_num >= 1000 and "千兆正常" or string.format("%dM 正常", spd_num)
 					h_detail = spd_num >= 1000
-						and "本机 PHY 收发器、四对差分线序及千兆全双工握手完全正常（0 错包）"
-						or string.format("已按设定稳定握手 %d Mbps %s（0 错包）", spd_num, duplex_text)
+						and string.format("本机 PHY 收发器、四对差分线序及千兆全双工握手完全正常（%s）", err_tag)
+						or string.format("已按设定稳定握手 %d Mbps %s（%s）", spd_num, duplex_text, err_tag)
 				end
 			elseif lpa_n > 0 then
 				h_level = "warn"
@@ -2602,6 +2652,8 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 			mfcReg = "--",
 			cpuPort = 0,
 			cpuLinkUp = sgmii_ok,
+			sgmiiDuplexOk = sgmii_ok,
+			sgmiiReg = "--",
 			vlan1Ports = "eth0 eth1",
 			ledEnabled = led_en,
 		}
@@ -6355,12 +6407,12 @@ elseif action == "save_lan" then
 		end
 		local plist = (pid == 1) and "1 0 3" or "2 4"
 		os.execute(string.format(
-			"for p in %s; do switch phy cl22 w $p 0 0x1340 >/dev/null 2>&1 || true; done",
+			"switch clear >/dev/null 2>&1 || true; for p in %s; do switch phy cl22 w $p 0 0x1340 >/dev/null 2>&1 || true; done",
 			plist
 		))
 		sleep_ms(550)
 		os.remove(LAN_PORTS_CACHE_PATH)
-		send_json(200, { ok = true, message = string.format("已向 LAN %d 下发物理层重新自协商握手指令", pid) })
+		send_json(200, { ok = true, message = string.format("已清空交换机 MAC 缓存并向 LAN %d 重新发起物理层自协商握手", pid) })
 	elseif sub == "reset_port_stats" then
 		local pid = tonumber(body.portId) or 0
 		local mib_base_raw = read_file_str(LAN_MIB_BASE_PATH)
@@ -6459,7 +6511,7 @@ elseif action == "save_lan" then
 		local rc = os.execute("/etc/init.d/dnsmasq reload >/dev/null 2>&1; /etc/init.d/odhcpd reload >/dev/null 2>&1")
 		if ip ~= "" and ip ~= old_ip then
 			send_json(200, { ok = true, message = "网关地址修改成功，请使用新地址 http://" .. ip .. " 访问控制台" })
-			os.execute("(sleep 1; ifup lan) >/dev/null 2>&1 &")
+			os.execute("(sleep 1; ifup lan; sleep 2; [ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init start; /etc/init.d/dnsmasq restart) >/dev/null 2>&1 &")
 		elseif rc == 0 or rc == true then
 			send_json(200, { ok = true, message = "局域网与 DHCP 地址池配置保存生效成功" })
 		else
@@ -6980,8 +7032,14 @@ elseif action == "system_action" then
 				cat /proc/mtketh/sgmii_phy_id 2>/dev/null
 				echo "--- /proc/mtketh/phy_info ---"
 				cat /proc/mtketh/phy_info 2>/dev/null
-				echo "--- br-lan enslaved ports ---"
+				echo "--- /proc/mtketh/sgmii (SGMII0/1 key regs) ---"
+				grep -E "1130[45]0(00|20|e0)|1130[45]128" /proc/mtketh/sgmii 2>/dev/null
+				echo "--- /proc/net/dev (eth/br-lan/wifi/wan) ---"
+				grep -E "Inter|face|eth0|eth1|br-lan|rai0|ra0|rax0|ccmni1" /proc/net/dev 2>/dev/null
+				echo "--- br-lan enslaved ports & FDB & ARP ---"
 				ls -1 /sys/class/net/br-lan/brif 2>/dev/null
+				brctl showmacs br-lan 2>/dev/null | head -n 40
+				ip neigh show dev br-lan 2>/dev/null | head -n 40
 				echo "--- ip link & addr & route ---"
 				ip -d link show br-lan eth0 eth1 ra0 rai0 rax0 rndis0 2>/dev/null
 				ip addr show 2>/dev/null
@@ -6999,7 +7057,7 @@ elseif action == "system_action" then
 						printf "Port %s MIB: %s\n" "$p" "$(swconfig dev switch0 port $p get mib 2>/dev/null | grep -E 'TxUni|TxBroad|TxByte|RxUni|RxBroad|RxByte|RxCRC|RxDrop' | tr '\n\t' '  ' | tr -s ' ')"
 					done
 					echo "--- MT7531 key registers ---"
-					for r in 2004 2010 2014 2104 2110 2114 2204 2210 2214 2314 2414 2504 2510 2514 2604 2610 2614 3000 3008 30e0 3100 3108 3200 3208 3300 3308 3400 3408 3500 3508 3600 3608 5000 5128 6000 6128 7008 700c 7500 7800 780c 7820 78a8 78b0 78bc 7c0c; do
+					for r in 2004 2010 2014 2104 2110 2114 2204 2210 2214 2314 2414 2504 2510 2514 2604 2610 2614 3000 3008 30e0 3100 3108 3200 3208 3300 3308 3400 3408 3500 3508 3600 3608 5000 5020 5028 50e8 5128 6000 6020 6028 60e8 6128 7008 700c 7500 7800 780c 7820 78a8 78b0 78bc 7c0c; do
 						printf "0x%s: %s\n" "$r" "$(switch reg r 0x$r 2>/dev/null | tr -d '\r\n')"
 					done
 					echo "--- MT7531 GPHY PLL & AFE Cl45 sentinels ---"

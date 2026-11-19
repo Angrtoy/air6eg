@@ -106,6 +106,12 @@ mt7531_cal_ok() {
 	return 0
 }
 
+# Exact kernel mt7531_mac_port_setup (2500base-x full-duplex force sync):
+#  - 0x${base}128: ANA_RGC3 speed=2.5G ((val & ~0xc) | 0x4 -> 0x14817)
+#  - 0x${base}000: SGMII_PCS_CONTROL_1 disable AN (val & ~0x1000)
+#  - 0x${base}020: SGMII_MODE FULL-DUPLEX force sync ((val & ~0x1e) | 0x08 -> 0x31120009;
+#                  bit 4 0x10 is SGMII_DUPLEX_HALF and MUST stay 0 to match SoC 0x11304020/5020!)
+#  - 0x${base}0e8: QPHY_PWR_STATE_CTRL power on (val & ~0x10)
 mt7531_setup_hsgmii_port() {
 	local base="$1" v
 	v=$(regval "0x${base}128"); [ -n "$v" ] || v=0
@@ -113,9 +119,33 @@ mt7531_setup_hsgmii_port() {
 	v=$(regval "0x${base}000"); [ -n "$v" ] || v=0
 	regw "0x${base}000" "$(hex32 "0x$v & ~0x1000")"
 	v=$(regval "0x${base}020"); [ -n "$v" ] || v=0
-	regw "0x${base}020" "$(hex32 "(0x$v & ~0xe) | 0x18")"
+	regw "0x${base}020" "$(hex32 "(0x$v & ~0x1e) | 0x08")"
 	v=$(regval "0x${base}0e8"); [ -n "$v" ] || v=0
 	regw "0x${base}0e8" "$(hex32 "0x$v & ~0x10")"
+}
+
+# Non-disruptive in-place repair for MT7531 Port 6 / Port 5 HSGMII full-duplex mode (0x6020/0x5020)
+# and always-on Port 6 (eth1 / mac@0 / SGMII 0 0x11304000) PCS link without resetting VLANs or PHYs.
+mt7531_ensure_hsgmii_duplex() {
+	local base v fixed p6s i
+	for base in 6 5; do
+		v=$(regval "0x${base}020")
+		if [ -n "$v" ] && [ $((0x$v & 0x1e)) -ne $((0x08)) ]; then
+			fixed=$(hex32 "(0x$v & ~0x1e) | 0x08")
+			regw "0x${base}020" "$fixed"
+			log "repaired MT7531 Port ${base} HSGMII duplex reg 0x${base}020 (0x$v -> $fixed full-duplex)"
+		fi
+	done
+	p6s=$(regval 0x6000)
+	if [ -z "$p6s" ] || [ $((0x$p6s & 0x40000)) -eq 0 ]; then
+		log "Port 6 (eth1 / always-on SGMII 0) PCS link down (0x6000=0x${p6s:-?}), re-applying 2500base-x full-duplex"
+		mt7531_setup_hsgmii_port 6
+		for i in 1 2 3; do
+			sleep 1
+			p6s=$(regval 0x6000)
+			[ -n "$p6s" ] && [ $((0x$p6s & 0x40000)) -ne 0 ] && break
+		done
+	fi
 }
 
 # Replays exact kernel mt7531_sw_init + mt7531_mac_port_setup + mt7531_sw_post_init + mt753x_irq_enable
@@ -189,14 +219,18 @@ mt7531_reinit_after_reset() {
 		regw 0x7820 "$(hex32 "0x$v | 0x4")"
 	fi
 
-	# 3. Restore Port 5 clock gating (0x7500) + 2.5G HSGMII on Port 5 (and Port 6 if needed)
+	# 3. Restore Port 5 clock gating (0x7500) + 2.5G HSGMII FULL-DUPLEX (0x31120009) on BOTH Port 6 and Port 5.
+	#    Port 6 connects to SoC SGMII 0 (eth1 / mac@0, permanently powered on), while Port 5 connects to
+	#    SoC SGMII 1 (eth0 / mac@1, dynamically power-cycled by mtk_mt7531_polling when all RJ45 ports unplug).
 	v=$(regval 0x7500); [ -n "$v" ] || v=0
 	regw 0x7500 "$(hex32 "(0x$v & ~0x3c6) | 0x31")"
+	mt7531_setup_hsgmii_port 6
 	mt7531_setup_hsgmii_port 5
-	p6s=$(regval 0x6000); [ -n "$p6s" ] || p6s=0
-	if [ $((0x$p6s & 0x40000)) -eq 0 ]; then
-		mt7531_setup_hsgmii_port 6
-	fi
+	for p in 1 2; do
+		p6s=$(regval 0x6000); [ -n "$p6s" ] || p6s=0
+		[ $((0x$p6s & 0x40000)) -ne 0 ] && break
+		sleep 1
+	done
 
 	# 4. Internal GPHY PLL & Copper AFE/DSP Calibration (mt7531_sw_post_init)
 	phy_cl45_w 0 0x1f 0x104 0x608
@@ -296,11 +330,12 @@ mt7531_reinit_after_reset() {
 	afe=$(phy_cl45 0 0x1f 0x104)
 	p5s=$(regval 0x5000)
 	p6s=$(regval 0x6000)
-	log "MT7531AE re-calibration complete (0x30e0=0x${mfc:-?} 0x78bc=0x${plln:-?} cl45_104=0x${afe:-?} p5=0x${p5s:-?} p6=0x${p6s:-?})"
+	v=$(regval 0x6020)
+	log "MT7531AE re-calibration complete (0x30e0=0x${mfc:-?} 0x78bc=0x${plln:-?} cl45_104=0x${afe:-?} p5=0x${p5s:-?} p6=0x${p6s:-?} 0x6020=0x${v:-?})"
 	[ -d /data ] && {
-		printf '[%s] MT7531_RECAL_DONE mfc=0x%s plln=0x%s afe=0x%s p5=0x%s p6=0x%s\n' \
+		printf '[%s] MT7531_RECAL_DONE mfc=0x%s plln=0x%s afe=0x%s p5=0x%s p6=0x%s p6m20=0x%s\n' \
 			"$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
-			"${mfc:-?}" "${plln:-?}" "${afe:-?}" "${p5s:-?}" "${p6s:-?}" \
+			"${mfc:-?}" "${plln:-?}" "${afe:-?}" "${p5s:-?}" "${p6s:-?}" "${v:-?}" \
 			>> /data/air6_boot_history.log
 	} 2>/dev/null || true
 }
@@ -361,19 +396,23 @@ wait_switch() {
 
 detect_cpu_port() {
 	local p5 p6 i
-	# Prefer Port 6 (eth0 / SGMII 0) first because SGMII 0 stays permanently powered up,
-	# whereas Quectel's mtk_mt7531_polling dynamically powers down SGMII 1 (Port 5) when
-	# all RJ45 ports are unplugged (which otherwise causes cpu_port 6 <-> 5 flip-flops).
-	for i in $(seq 1 10); do
+	# Hardware map verified from kernel mtk_probe + /sys/class/net/*/of_node + live SGMII counters:
+	#   - Port 6 <-> SoC SGMII 0 (0x11304000) <-> mac@0 (eth1): ALWAYS ON! Never powered down on unplug.
+	#   - Port 5 <-> SoC SGMII 1 (0x11305000) <-> mac@1 (eth0): dynamically powered down by Quectel
+	#     mtk_mt7531_polling -> mtk_eth_sgmii_runtime_set(id=1, 0) whenever all RJ45 cables unplug.
+	# Therefore always pin Port 6 as primary CPU port; give Port 6 priority retries before ever falling back.
+	for i in 1 2 3 4 5 6 7 8 9 10; do
 		p6=$(regval 0x6000)
-		p5=$(regval 0x5000)
 		if [ -n "$p6" ] && [ $((0x$p6 & 0x40000)) -ne 0 ]; then
 			echo 6
 			return
 		fi
-		if [ -n "$p5" ] && [ $((0x$p5 & 0x40000)) -ne 0 ]; then
-			echo 5
-			return
+		if [ "$i" -ge 4 ]; then
+			p5=$(regval 0x5000)
+			if [ -n "$p5" ] && [ $((0x$p5 & 0x40000)) -ne 0 ]; then
+				echo 5
+				return
+			fi
 		fi
 		sleep 1
 	done
@@ -427,10 +466,12 @@ ensure_uci_and_brlan_ports() {
 }
 
 apply_one_port_phy() {
-	local p="$1" force="${2:-0}" slot en spd fc eee fc_bits adv4 adv9 eee_val bmcr r4 r9 cur_eee dirty=0
+	local p="$1" force="${2:-0}" slot plabel en spd fc eee fc_bits adv4 adv9 eee_val bmcr r4 r9 cur_eee dirty=0
 	case "$p" in
-		1|0|3) slot=1 ;;
-		2|4)   slot=2 ;;
+		1)     slot=1; plabel="LAN1" ;;
+		2)     slot=2; plabel="LAN2" ;;
+		0|3)   slot=1; plabel="P${p}" ;;
+		4)     slot=2; plabel="P${p}" ;;
 		*)     return 0 ;;
 	esac
 
@@ -445,7 +486,7 @@ apply_one_port_phy() {
 	if [ "$en" = "0" ]; then
 		if [ $((0x$bmcr & 0x0800)) -eq 0 ]; then
 			phy_cl22_w "$p" 0x0 0x1840
-			log "port $p (LAN${slot}) powered down per UCI admin setting"
+			log "port $p (${plabel}) powered down per UCI admin setting"
 		fi
 		return 0
 	fi
@@ -478,7 +519,7 @@ apply_one_port_phy() {
 	fi
 	if [ "$force" = "1" ] || [ "$dirty" -eq 1 ] || [ $((0x$bmcr & 0x0c00)) -ne 0 ] || [ $((0x$bmcr & 0x1000)) -eq 0 ]; then
 		phy_cl22_w "$p" 0x0 0x1340
-		[ "$force" != "1" ] && log "synced port $p (LAN${slot}) PHY policy (BMCR 0x$bmcr -> 0x1340, adv4=$(hex16 "$adv4"), adv9=$(hex16 "$adv9"), eee=$(hex16 "$eee_val"))"
+		[ "$force" != "1" ] && log "synced port $p (${plabel}) PHY policy (BMCR 0x$bmcr -> 0x1340, adv4=$(hex16 "$adv4"), adv9=$(hex16 "$adv9"), eee=$(hex16 "$eee_val"))"
 	fi
 }
 
@@ -515,7 +556,7 @@ sync_uci_switch_vlan() {
 }
 
 run_switch_heal() {
-	local force_recal="${1:-0}" cpu other_cpu p cur_mac cur_ports v0_ports recal=0
+	local force_recal="${1:-0}" cpu other_cpu p cur_mac other_mac cur_ports v0_ports recal=0
 
 	cold_boot_mdio_guard
 	ensure_uci_and_brlan_ports
@@ -538,11 +579,15 @@ run_switch_heal() {
 		recal=1
 	fi
 
+	# Always enforce full-duplex HSGMII (0x31120009) & healthy Port 6 link without disturbing VLANs
+	mt7531_ensure_hsgmii_duplex
+
 	cpu=$(detect_cpu_port)
 	[ "$cpu" = "5" ] && other_cpu="6" || other_cpu="5"
 	sync_uci_switch_vlan "$cpu"
 
 	cur_mac=$(regval "0x3${cpu}00")
+	other_mac=$(regval "0x3${other_cpu}00")
 	v0_ports=$(swconfig dev switch0 vlan 0 get ports 2>/dev/null | tr -d ' \t\r\n' || true)
 	cur_ports=$(swconfig dev switch0 vlan 1 get ports 2>/dev/null || true)
 	if [ "$recal" -eq 0 ] \
@@ -561,11 +606,15 @@ run_switch_heal() {
 	   && printf '%s' "$cur_ports" | grep -Eq '(^|[[:space:]])4([[:space:]]|$)' \
 	   && printf '%s' "$cur_ports" | grep -Eq "(^|[[:space:]])${cpu}([[:space:]]|$)" \
 	   && ! printf '%s' "$cur_ports" | grep -Eq "(^|[[:space:]])${other_cpu}([[:space:]]|$)"; then
+		if [ "$other_mac" != "80000000" ]; then
+			regw "0x3${other_cpu}00" 0x80000000
+			log "muted inactive CPU port ${other_cpu} (0x3${other_cpu}00 0x${other_mac:-?} -> 0x80000000)"
+		fi
 		wake_front_phys
 		return 0
 	fi
 
-	log "MT7531 cpu_port=${cpu} (reset + untagged VLAN1 [0..4,${cpu}] + HW PVID=1 + 2500base-X + PHY wake)"
+	log "MT7531 cpu_port=${cpu} (reset + untagged VLAN1 [0..4,${cpu}] + HW PVID=1 + 2500base-X FD + PHY wake)"
 
 	swconfig dev switch0 set reset 1
 	swconfig dev switch0 set enable_vlan 1
@@ -580,6 +629,7 @@ run_switch_heal() {
 	# and hold inactive CPU port down so br-lan never sees duplicate frames.
 	regw "0x3${cpu}00" 0xf805633b
 	regw "0x3${other_cpu}00" 0x80000000
+	switch clear >/dev/null 2>&1 || true
 
 	wake_front_phys "$recal"
 }

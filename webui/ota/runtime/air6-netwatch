@@ -243,7 +243,7 @@ record_boot_snapshot() {
                 "$(swconfig dev switch0 port 5 get link 2>/dev/null | tr -d '\r\n')" \
                 "$(swconfig dev switch0 port 6 get link 2>/dev/null | tr -d '\r\n')"
             printf "mt7531 regs:"
-            for r in 0x2014 0x2114 0x2214 0x2314 0x2414 0x2514 0x2614 0x30e0 0x3500 0x3600 0x5000 0x6000 0x7008 0x7500 0x78bc; do
+            for r in 0x2014 0x2114 0x2214 0x2314 0x2414 0x2514 0x2614 0x30e0 0x3500 0x3600 0x5000 0x5020 0x6000 0x6020 0x7008 0x7500 0x78bc; do
                 printf " %s=%s" "$r" "$(switch reg r "$r" 2>/dev/null | sed -n 's/.*value=//p' | tr -d ' \r\n')"
             done
             printf " afe104=%s phy1_bmcr=%s phy2_bmcr=%s\n" \

@@ -1476,7 +1476,18 @@ export function AdvancedSettingsView({
                   <p className="mt-1 font-mono text-[12px] font-medium text-slate-500">
                     芯片: {lan.switchInfo.chipModel} · 模拟前端 AFE{" "}
                     {lan.switchInfo.afeReg} · 上联 Port {lan.switchInfo.cpuPort}{" "}
-                    ({lan.switchInfo.cpuLinkUp ? "2500Base-X 已连通" : "未就绪"})
+                    (
+                    {lan.switchInfo.cpuLinkUp
+                      ? lan.switchInfo.sgmiiDuplexOk !== false
+                        ? `2500Base-X 全双工${
+                            lan.switchInfo.sgmiiReg &&
+                            lan.switchInfo.sgmiiReg !== "--"
+                              ? ` ${lan.switchInfo.sgmiiReg}`
+                              : ""
+                          }`
+                        : `2500Base-X 双工异常 ${lan.switchInfo.sgmiiReg || ""}`
+                      : "未就绪"}
+                    )
                     {lan.switchInfo.vlan1Ports
                       ? ` · VLAN1 [${lan.switchInfo.vlan1Ports}]`
                       : ""}
@@ -1737,7 +1748,13 @@ export function AdvancedSettingsView({
                                     {dev.name}
                                   </span>
                                   <span className="shrink-0 font-mono text-[11.5px] font-semibold text-indigo-600 tabular-nums">
-                                    {dev.ip ? `${dev.ip} · ` : ""}
+                                    {dev.ip ? (
+                                      `${dev.ip} · `
+                                    ) : (
+                                      <span className="mr-1.5 rounded bg-amber-100 px-1.5 py-0.5 font-sans text-[10.5px] font-bold text-amber-800">
+                                        未获取 IP
+                                      </span>
+                                    )}
                                     {dev.mac}
                                   </span>
                                 </div>
@@ -1889,6 +1906,33 @@ export function AdvancedSettingsView({
                     />
                   </div>
                 </div>
+
+                {lanForm.ipaddr.trim().startsWith("192.168.1.") && (
+                  <div className="mt-3 rounded-xl border border-amber-200/80 bg-amber-50/70 px-3 py-2.5 text-[11.5px] leading-relaxed text-amber-900">
+                    <div className="font-extrabold">
+                      接二级路由器防冲突提示 (OpenWrt / ImmortalWrt / TP-Link / 华硕)
+                    </div>
+                    <p className="mt-0.5 font-medium text-amber-800/95">
+                      多数路由器默认 LAN 为 <code className="font-mono font-bold">192.168.1.1</code>，与本机同网段会导致连上无法上网。请务必插二级路由器的{" "}
+                      <span className="font-extrabold">WAN 口</span>，并可将本机切换至防冲突网段后点击下方保存：
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {["192.168.8.1", "192.168.10.1"].map((presetIp) => (
+                        <button
+                          key={presetIp}
+                          type="button"
+                          onClick={() => {
+                            setLanDirty(true);
+                            setLanForm((s) => ({ ...s, ipaddr: presetIp }));
+                          }}
+                          className="cursor-pointer rounded-lg border border-amber-300 bg-white px-2.5 py-1 font-mono text-[11px] font-extrabold text-amber-900 transition hover:bg-amber-100"
+                        >
+                          填入 {presetIp}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div className="mt-3 grid grid-cols-3 gap-2.5">
                   <div>

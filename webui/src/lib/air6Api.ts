@@ -215,6 +215,8 @@ export interface Air6SwitchInfo {
   mfcReg: string;
   cpuPort: number;
   cpuLinkUp: boolean;
+  sgmiiDuplexOk: boolean;
+  sgmiiReg: string;
   vlan1Ports: string;
   ledEnabled: boolean;
 }
@@ -821,6 +823,8 @@ export const INITIAL_TELEMETRY: Air6Telemetry = {
       mfcReg: "0x3e2f",
       cpuPort: 6,
       cpuLinkUp: true,
+      sgmiiDuplexOk: true,
+      sgmiiReg: "0x31120009",
       vlan1Ports: "0 1 2 3 4 6",
       ledEnabled: true,
     },
