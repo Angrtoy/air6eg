@@ -504,6 +504,51 @@ function RF_LOCK.clear_cell_uci()
 	RF_LOCK.save_cell_uci("", false, 11, 0, nil, 2)
 end
 
+-- Fallback serving-cell parser from AT+ECELL when MD800 is in RRC_IDLE (AT+EDMFAPP=6,4 returns empty)
+function RF_LOCK.parse_ecell_serving(ecell_raw)
+	for line in tostring(ecell_raw or ""):gmatch("[^\r\n]+") do
+		local payload = line:match("%+ECELL:%s*(.+)$")
+		if payload then
+			local toks = {}
+			for part in (payload .. ","):gmatch("([^,]*),") do
+				toks[#toks + 1] = trim(part:gsub('^"(.*)"$', "%1"))
+			end
+			if #toks >= 16 then
+				local act = tonumber(toks[2]) or 11
+				local pci = tonumber(toks[7]) or -1
+				local sig1 = tonumber(toks[8]) or 255
+				local sig3 = tonumber(toks[13]) or 255
+				local band_opt = tonumber(toks[15]) or 0
+				local arfcn = tonumber(toks[16]) or 0
+				if act == 11 and arfcn > 0 and pci >= 0 and pci <= 1007 then
+					local bn = band_opt
+					if bn <= 0 then
+						if arfcn >= 499200 and arfcn <= 538000 then bn = 41
+						elseif arfcn >= 151600 and arfcn <= 160600 then bn = 28
+						elseif arfcn >= 620000 and arfcn <= 653333 then bn = 78
+						elseif arfcn >= 653334 and arfcn <= 680000 then bn = 77
+						elseif arfcn >= 693334 and arfcn <= 733333 then bn = 79
+						elseif arfcn >= 361000 and arfcn <= 376000 then bn = 3
+						end
+					end
+					if bn > 0 then
+						return {
+							bandNum = bn,
+							band = "n" .. tostring(bn),
+							pci = pci,
+							arfcn = arfcn,
+							bwMhz = infer_nr_bw_mhz(bn, arfcn, -1),
+							rsrp = (sig1 >= 0 and sig1 < 255) and (sig1 - 156) or nil,
+							sinr = (sig3 >= 0 and sig3 < 255) and (math.floor(((sig3 - 46) * 0.5) * 10 + 0.5) / 10) or nil,
+						}
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
 -- ============================================================================
 -- Cached Modem & RF Telemetry (Stale-While-Revalidate: <10ms instant return +
 -- background refresh every 15s to protect MD800 AT bus & keep CPU load low)
@@ -804,6 +849,30 @@ local function collect_modem_cached(force)
 					active = true,
 				}
 			end
+		end
+	end
+
+	-- RRC_IDLE fallback: AT+EDMFAPP=6,4 returns empty right after attach or when idle, while AT+ECELL always has camped PCC
+	if #carriers == 0 and registered then
+		local epcc = RF_LOCK.parse_ecell_serving(at_cmd("AT+ECELL"))
+		if epcc and epcc.bandNum > 0 and epcc.arfcn > 0 then
+			total_bw = total_bw + epcc.bwMhz
+			carriers[#carriers + 1] = {
+				role = "PCC",
+				roleLabel = "[PCC 主载波]",
+				band = epcc.band,
+				bandNum = epcc.bandNum,
+				freqDesc = string.format("%s · %dM", nr_band_freq_label(epcc.bandNum, epcc.arfcn), epcc.bwMhz),
+				bwMhz = epcc.bwMhz,
+				arfcn = epcc.arfcn,
+				pci = epcc.pci,
+				mimo = "4x4 就绪 (空闲待命)",
+				rsrp = epcc.rsrp or rsrp,
+				sinr = (epcc.sinr ~= nil) and epcc.sinr or sinr,
+				sccState = 2,
+				status = "主载波驻留",
+				active = true,
+			}
 		end
 	end
 
@@ -4997,7 +5066,7 @@ function RF_LOCK.read_live_pcc_fast()
 			end
 		end
 	end
-	return nil
+	return RF_LOCK.parse_ecell_serving(at_cmd("AT+ECELL"))
 end
 
 -- Exact, conflict-free 5G SA band lock helper (shared by set_bandlock & enable_combo):
@@ -5066,13 +5135,13 @@ function RF_LOCK.apply_band_restriction(req_codes, cur_m)
 		if not changed and not cleared_lock and band_ready_now() then
 			ok_band = true
 		else
-			sleep_ms(1400)
-			for i = 1, 6 do
+			sleep_ms(2200)
+			for i = 1, 8 do
 				if band_ready_now() then
 					ok_band = true
 					break
 				end
-				if i < 6 then sleep_ms(650) end
+				if i < 8 then sleep_ms(650) end
 			end
 			-- If still parked on an excluded band or searching, perform one clean CFUN=4/1 reselection
 			if not ok_band then
@@ -5104,10 +5173,15 @@ function RF_LOCK.apply_band_restriction(req_codes, cur_m)
 				table.concat(m_rb.nrBandsLocked or {}, "/")
 			), m_rb
 		end
-		ensure_registration_and_wan(true, true, 4, 16)
+		ensure_registration_and_wan(true, true, 6, 16)
 	end
 
 	local m = collect_modem_cached(true)
+	if cur_m.simReady and cur_m.radioOn and (tonumber(m.arfcn) or 0) <= 0 then
+		sleep_ms(1400)
+		ensure_registration_and_wan(true, true, 6, 10)
+		m = collect_modem_cached(true)
+	end
 	return true, false, cleared_lock and "cleared_conflict_lock" or "", m
 end
 
@@ -5197,6 +5271,186 @@ function RF_LOCK.switch_to_preferred_target(arfcn_num, pci_num, cur_modem, clear
 	at_cmd("AT+CFUN=1")
 	ensure_registration_and_wan(true, true, 12, 16)
 	return false, true, RF_LOCK.read_live_pcc_fast()
+end
+
+-- Unified atomic RF profile applicator: sets exact 5G SA band mask + optional frequency/cell lock
+-- in a single RF reselection cycle with full atomic rollback if unreachable.
+function RF_LOCK.apply_profile(body, cur_m)
+	local mccmnc = cur_m and cur_m.mccmnc or ""
+	local default_nr = default_nr_sa_epbseh_for_sim(mccmnc)
+	local scope = trim(tostring(body.scope or "none")):lower()
+	if scope ~= "none" and scope ~= "freq" and scope ~= "cell" then
+		return 400, { ok = false, error = "无效的锁定范围模式" }
+	end
+
+	local raw_bands = type(body.bands) == "table" and body.bands or {}
+	local req_set = {}
+	local req_list = {}
+	for _, b in ipairs(raw_bands) do
+		local c = tostring(b):upper()
+		if c ~= "" and not req_set[c] then
+			req_set[c] = true
+			req_list[#req_list + 1] = c
+		end
+	end
+	if #req_list == 0 then
+		return 400, { ok = false, error = "请至少选择 1 个 5G 频段" }
+	end
+
+	if scope == "none" then
+		local had_lock = cur_m and cur_m.cellLocked
+		at_cmd("AT+EMMCHLCK=0")
+		RF_LOCK.clear_cell_uci()
+		local ok_b, rolled_b, note_or_err, m = RF_LOCK.apply_band_restriction(req_list, cur_m)
+		if not ok_b then
+			return rolled_b and 400 or 500, { ok = false, error = note_or_err or "自定义频段应用失败" }
+		end
+		local locked_str = table.concat((m and m.nrBandsLocked) or req_list, " + ")
+		local a_live = tonumber(m and m.arfcn) or 0
+		local camp_tail = (a_live > 0)
+			and string.format("当前驻留 %s 频点 %d / PCI %d (%d MHz)", tostring(m.band or "5G"), a_live, tonumber(m.pci) or 0, tonumber(m.bwMhz) or 0)
+			or "基带已开始自动优选最强基站"
+		return 200, {
+			ok = true,
+			message = string.format(
+				"自定义方案已生效：启用频段 %s（自由选站%s），%s",
+				locked_str,
+				had_lock and " · 已自动解除原小区锁" or "",
+				camp_tail
+			),
+		}
+	end
+
+	-- scope == "freq" or scope == "cell"
+	local act = (tonumber(body.act) == 7) and 7 or 11
+	local arfcn = tonumber(body.arfcn) or 0
+	local pci = (scope == "cell" and body.pci ~= nil and tostring(body.pci) ~= "") and tonumber(body.pci) or nil
+	local ltype = (tonumber(body.lockType) == 0) and 0 or 2
+	local persist = (body.persist == true or body.persist == "1" or body.persist == 1)
+
+	if arfcn <= 0 then
+		return 400, { ok = false, error = "请先点选现场频点/小区，或输入有效的下行中心频点 (NR-ARFCN)" }
+	end
+	if scope == "cell" and (not pci or pci < 0 or pci > 1007) then
+		return 400, { ok = false, error = "精准锁小区模式需要有效的物理小区号 PCI (0 ~ 1007)" }
+	end
+
+	-- Auto-ensure target cell's NR band is included in band mask (prevent self-contradictory config)
+	local auto_added_band = nil
+	if act == 11 then
+		local sp = resolve_cell_spectrum(11, 0, arfcn, -1)
+		if sp.bandNum and sp.bandNum > 0 then
+			local tb = "N" .. tostring(sp.bandNum)
+			if not req_set[tb] then
+				req_set[tb] = true
+				req_list[#req_list + 1] = tb
+				auto_added_band = tb
+			end
+		end
+		if is_mainland_cn_plmn(mccmnc) and req_set["N78"] and req_set["N77"] then
+			req_set["N77"] = nil
+			local clean = {}
+			for _, x in ipairs(req_list) do
+				if x ~= "N77" then clean[#clean + 1] = x end
+			end
+			req_list = clean
+		end
+	end
+
+	local target_nr_hex = encode_nr_sa_epbseh(req_list)
+	local ok_ep, changed_ep, prev_nr = apply_epbseh_idempotent(target_nr_hex, cur_m.simReady, cur_m.radioOn, true)
+	if not ok_ep then
+		return 500, { ok = false, error = "频段掩码写入失败：基带拒绝更新" }
+	end
+
+	local lock_cmd = (scope == "cell" and pci ~= nil)
+		and string.format("AT+EMMCHLCK=1,%d,0,%d,%d,%d", act, arfcn, pci, ltype)
+		or string.format("AT+EMMCHLCK=1,%d,0,%d,,%d", act, arfcn, ltype)
+
+	local cur_a = tonumber(cur_m and cur_m.arfcn) or 0
+	local cur_p = tonumber(cur_m and cur_m.pci) or -1
+	local fast_hit = (cur_m and cur_m.registered) and (not changed_ep) and (cur_a == arfcn) and (scope == "freq" or cur_p == pci)
+
+	local r_lck = at_cmd(lock_cmd)
+	if r_lck:find("ERROR", 1, true) then
+		at_cmd("AT+EMMCHLCK=0")
+		if changed_ep then
+			local rb = (prev_nr and #prev_nr >= 24) and prev_nr or default_nr
+			at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', rb))
+		end
+		return 500, { ok = false, error = "小区锁定失败：基带不支持该频点或参数无效" }
+	end
+
+	local reg_ok = false
+	if fast_hit and check_nr_sa_reg_once() then
+		reg_ok = true
+	else
+		at_cmd("AT+CFUN=4")
+		sleep_ms(800)
+		at_cmd("AT+CFUN=1")
+		reg_ok = (act == 11) and wait_for_nr_sa_only(14, 650) or wait_for_5g_reg(14, 650)
+	end
+
+	if reg_ok then
+		RF_LOCK.save_cell_uci(cur_m.imsi, persist, act, arfcn, pci, ltype)
+		ensure_registration_and_wan(true, true, 4, 16)
+		local pcc_live = RF_LOCK.read_live_pcc_fast()
+		local m = collect_modem_cached(true)
+		local locked_bands_str = table.concat((m and m.nrBandsLocked) or req_list, " + ")
+		local mode_label = (ltype == 0) and "绝对强锁" or "保留聚合"
+		local persist_label = persist and " · 重启保持" or ""
+		local real_a = (pcc_live and pcc_live.arfcn) or tonumber(m.arfcn) or 0
+		local real_p = (pcc_live and pcc_live.pci) or tonumber(m.pci) or 0
+		local real_b = (pcc_live and pcc_live.band) or tostring(m.band or "5G")
+		local real_bw = (pcc_live and pcc_live.bwMhz) or tonumber(m.bwMhz) or 60
+		local drifted = (real_a > 0 and real_a ~= arfcn) or (scope == "cell" and pci ~= nil and real_p >= 0 and real_p ~= pci)
+		local extra_auto = auto_added_band and ("，已自动补开 " .. auto_added_band) or ""
+		if drifted then
+			return 200, {
+				ok = true,
+				message = string.format(
+					"方案已下发（频段 %s%s · %s%s）：当前基站调度至 %s 频点 %d / PCI %d (%d MHz)；如需禁止基站切走请切换「绝对强锁单扇区」",
+					locked_bands_str, extra_auto, mode_label, persist_label, real_b, real_a, real_p, real_bw
+				),
+			}
+		end
+		return 200, {
+			ok = true,
+			message = string.format(
+				"自定义方案已生效：频段 %s%s + %s (%s%s)，已驻留 %s 频点 %d / PCI %d (%d MHz)",
+				locked_bands_str,
+				extra_auto,
+				(scope == "cell" and pci ~= nil) and ("锁小区 " .. arfcn .. "/PCI " .. pci) or ("仅锁频点 " .. arfcn),
+				mode_label,
+				persist_label,
+				real_b, real_a, real_p, real_bw
+			),
+		}
+	end
+
+	-- Atomic rollback of BOTH cell lock and band mask
+	at_cmd("AT+EMMCHLCK=0")
+	RF_LOCK.clear_cell_uci()
+	if changed_ep then
+		local rb = (prev_nr and #prev_nr >= 24 and prev_nr:lower() ~= target_nr_hex:lower()) and prev_nr or default_nr
+		at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', rb))
+	end
+	at_cmd("AT+CFUN=4")
+	sleep_ms(600)
+	at_cmd("AT+CFUN=1")
+	wait_for_nr_sa_only(12, 650)
+	ensure_registration_and_wan(true, true, 12, 16)
+	local m_rb = collect_modem_cached(true)
+	return 400, {
+		ok = false,
+		error = string.format(
+			"目标配置（频段 %s / 频点 %d%s）周边无可用信号或拒绝接入，已自动回退至可用基站 (%s %d/PCI %d) 防止断网",
+			table.concat(req_list, "+"),
+			arfcn,
+			(scope == "cell" and pci ~= nil) and (" / PCI " .. tostring(pci)) or "",
+			tostring(m_rb.band or "5G"), tonumber(m_rb.arfcn) or 0, tonumber(m_rb.pci) or 0
+		),
+	}
 end
 
 local function perform_traffic_action(body, u)
@@ -6405,6 +6659,11 @@ elseif action == "set_celllock" then
 			send_json(500, { ok = false, error = "小区锁定失败：基带不支持该频点或参数无效" })
 		end
 	end
+
+elseif action == "apply_rf_profile" then
+	local cur_m = collect_modem_cached(false)
+	local code, payload = RF_LOCK.apply_profile(body, cur_m)
+	send_json(code, payload)
 
 elseif action == "set_mihomo" then
 	invalidate_mihomo_cache()
