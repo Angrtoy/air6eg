@@ -220,6 +220,11 @@ if [ -n "$imsi" ] && [ "$imsi" != "$last" ]; then
     sim_changed=1
     log "SIM change detected: ${last:-none} -> $imsi ($carrier, plmn=$plmn)"
     echo "$imsi" >"$state/last_imsi"
+    # Clear previous SIM's persistent custom cell lock so swapped SIM starts cleanly
+    if uci -q get network.rf_lock >/dev/null 2>&1; then
+        uci -q delete network.rf_lock
+        uci -q commit network
+    fi
 fi
 log "SIM ready plmn=${plmn:-unknown} carrier=$carrier target_sbp=$sbp target_apn=${apn:-<auto>}"
 
@@ -339,18 +344,57 @@ else
     "$n41_bin" release-lifetime "$run/native" >/dev/null 2>&1 || true
 fi
 
-# 3. Free automatic registration (no lock), re-ensure IA APN after any COPS=2, then bring data up
-at "AT+EMMCHLCK=0" 5 >/dev/null
+# 3. Restore user's persistent cell lock (if enabled for this exact SIM, with 20s unreachable auto-failsafe),
+#    otherwise use free automatic registration, re-ensure IA APN after any COPS=2, then bring data up.
+rf_persist=$(uci -q get network.rf_lock.cell_lock_persist || true)
+rf_imsi=$(uci -q get network.rf_lock.imsi || true)
+rf_arfcn=$(uci -q get network.rf_lock.cell_arfcn || true)
+rf_pci=$(uci -q get network.rf_lock.cell_pci || true)
+rf_ltype=$(uci -q get network.rf_lock.cell_lock_type || true)
+rf_act=$(uci -q get network.rf_lock.cell_act || true)
+[ "$rf_ltype" = "0" ] || rf_ltype="2"
+[ "$rf_act" = "7" ] || rf_act="11"
+applied_persist_lock=0
+if [ "$rf_persist" = "1" ] && [ -n "$rf_arfcn" ] && [ "$rf_arfcn" -gt 0 ] 2>/dev/null \
+   && { [ -z "$rf_imsi" ] || [ "$rf_imsi" = "$imsi" ]; }; then
+    if [ -n "$rf_pci" ] && [ "$rf_pci" -ge 0 ] 2>/dev/null && [ "$rf_pci" -le 1007 ] 2>/dev/null; then
+        lock_cmd="AT+EMMCHLCK=1,${rf_act},0,${rf_arfcn},${rf_pci},${rf_ltype}"
+    else
+        lock_cmd="AT+EMMCHLCK=1,${rf_act},0,${rf_arfcn},,${rf_ltype}"
+    fi
+    if at "$lock_cmd" 5 | grep -q "OK"; then
+        applied_persist_lock=1
+        log "restored persistent cell lock: $lock_cmd"
+    else
+        at "AT+EMMCHLCK=0" 5 >/dev/null
+    fi
+else
+    at "AT+EMMCHLCK=0" 5 >/dev/null
+fi
 [ -n "$apn" ] && mipc_wan_cli --apn_ia_set "$apn" >/dev/null 2>&1 || true
 at "AT+COPS=0" 20 >/dev/null
 reg=0
-for i in $(seq 1 30); do
+max_wait=30
+[ "$applied_persist_lock" = "1" ] && max_wait=10
+for i in $(seq 1 "$max_wait"); do
     if at "AT+C5GREG?" 5 | grep -Eq '^\+C5GREG: *[0-9]+,(1|5)(,|$)' ||
        at "AT+CEREG?" 5 | grep -Eq '^\+CEREG: *[0-9]+,(1|5)(,|$)'; then
         reg=1; break
     fi
     sleep 2
 done
+if [ "$reg" = "0" ] && [ "$applied_persist_lock" = "1" ]; then
+    log "persistent cell lock ($rf_arfcn/${rf_pci:-any}) unreachable at boot -> auto-unlocking failsafe"
+    at "AT+EMMCHLCK=0" 5 >/dev/null
+    at "AT+COPS=0" 20 >/dev/null
+    for i in $(seq 1 20); do
+        if at "AT+C5GREG?" 5 | grep -Eq '^\+C5GREG: *[0-9]+,(1|5)(,|$)' ||
+           at "AT+CEREG?" 5 | grep -Eq '^\+CEREG: *[0-9]+,(1|5)(,|$)'; then
+            reg=1; break
+        fi
+        sleep 2
+    done
+fi
 log "registration=$reg"
 at 'AT+CPMS="MT","MT","MT"' 5 >/dev/null
 at 'AT+CMGF=0' 5 >/dev/null

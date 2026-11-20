@@ -357,9 +357,14 @@ local NR_BAND_DEFS = {
 }
 
 local function decode_nr_sa_epbseh(hex24)
-	local s = trim(hex24 or "")
+	local s = trim(hex24 or ""):lower():gsub("^0x", "")
+	if #s == 0 or not s:match("^[0-9a-f]+$") then
+		return { "N3", "N28", "N41", "N78", "N79" }
+	end
+	-- MD800 omits trailing all-zero 32-bit words in AT+EPBSEH? (e.g. N41-only returns 16 chars "0000000000000100",
+	-- N28-only returns 8 chars "08000000"). Right-pad with zeros to 24 hex chars (Word 0..2).
 	if #s < 24 then
-		return { "N3", "N28", "N41", "N77", "N78", "N79" }
+		s = s .. string.rep("0", 24 - #s)
 	end
 	local w = {
 		tonumber(s:sub(1, 8), 16) or 0,
@@ -410,6 +415,93 @@ end
 
 local function default_nr_sa_epbseh_for_sim(mccmnc)
 	return encode_nr_sa_epbseh(default_nr_bands_for_sim(mccmnc))
+end
+
+local RF_LOCK = {}
+
+function RF_LOCK.parse_emmchlck(raw)
+	local s = tostring(raw or "")
+	local line = s:match("%+EMMCHLCK:%s*([^\r\n]+)")
+	if not line then
+		return { locked = false, act = 11, bandNum = 0, arfcn = 0, pci = nil, lockType = 2 }
+	end
+	local f = {}
+	local start_i = 1
+	while true do
+		local c_pos = line:find(",", start_i, true)
+		if not c_pos then
+			f[#f + 1] = line:sub(start_i)
+			break
+		end
+		f[#f + 1] = line:sub(start_i, c_pos - 1)
+		start_i = c_pos + 1
+	end
+	local mode = tonumber(trim(f[1] or "0")) or 0
+	if mode ~= 1 then
+		return { locked = false, act = 11, bandNum = 0, arfcn = 0, pci = nil, lockType = 2 }
+	end
+	local act = tonumber(trim(f[2] or "11")) or 11
+	local bnum = tonumber(trim(f[3] or "0")) or 0
+	local arfcn = tonumber(trim(f[4] or "0")) or 0
+	local pci_s = trim(f[5] or "")
+	local pci = (pci_s ~= "" and tonumber(pci_s)) or nil
+	if pci and (pci < 0 or pci > 1007) then
+		pci = nil
+	end
+	local ltype = tonumber(trim(f[6] or "2"))
+	if ltype ~= 0 and ltype ~= 1 and ltype ~= 2 then
+		ltype = 2
+	end
+	return {
+		locked = (arfcn > 0),
+		act = act,
+		bandNum = bnum,
+		arfcn = arfcn,
+		pci = pci,
+		lockType = ltype,
+	}
+end
+
+function RF_LOCK.read_uci()
+	local u_rf = uci_mod.cursor()
+	return {
+		imsi = trim(u_rf:get("network", "rf_lock", "imsi") or ""),
+		cellPersist = (trim(u_rf:get("network", "rf_lock", "cell_lock_persist") or "0") == "1"),
+		cellArfcn = tonumber(u_rf:get("network", "rf_lock", "cell_arfcn") or "0") or 0,
+		cellPci = trim(u_rf:get("network", "rf_lock", "cell_pci") or ""),
+		cellLockType = tonumber(u_rf:get("network", "rf_lock", "cell_lock_type") or "2") or 2,
+		cellAct = tonumber(u_rf:get("network", "rf_lock", "cell_act") or "11") or 11,
+	}
+end
+
+function RF_LOCK.save_cell_uci(imsi, persist, act, arfcn, pci, lock_type)
+	local u_rf = uci_mod.cursor()
+	if persist and (tonumber(arfcn) or 0) > 0 then
+		u_rf:set("network", "rf_lock", "rf_lock")
+		u_rf:set("network", "rf_lock", "imsi", trim(imsi or ""))
+		u_rf:set("network", "rf_lock", "cell_lock_persist", "1")
+		u_rf:set("network", "rf_lock", "cell_act", tostring(tonumber(act) or 11))
+		u_rf:set("network", "rf_lock", "cell_arfcn", tostring(math.floor(tonumber(arfcn))))
+		if pci ~= nil and tonumber(pci) ~= nil then
+			u_rf:set("network", "rf_lock", "cell_pci", tostring(math.floor(tonumber(pci))))
+		else
+			u_rf:delete("network", "rf_lock", "cell_pci")
+		end
+		local lt = (tonumber(lock_type) == 0) and "0" or "2"
+		u_rf:set("network", "rf_lock", "cell_lock_type", lt)
+		u_rf:commit("network")
+	else
+		if u_rf:get("network", "rf_lock") then
+			u_rf:set("network", "rf_lock", "cell_lock_persist", "0")
+			u_rf:delete("network", "rf_lock", "cell_arfcn")
+			u_rf:delete("network", "rf_lock", "cell_pci")
+			u_rf:commit("network")
+		end
+	end
+end
+
+function RF_LOCK.clear_cell_uci()
+	RF_LOCK.save_cell_uci("", false, 11, 0, nil, 2)
 end
 
 -- ============================================================================
@@ -778,10 +870,12 @@ local function collect_modem_cached(force)
 	local lte1, lte2, nr_nsa, nr_sa = epbseh_raw:match('%+EPBSEH:%s*"([^"]*)","([^"]*)","([^"]*)","([^"]*)"')
 	local nr_bands = decode_nr_sa_epbseh(nr_sa)
 
-	-- Cell lock status check (handles both explicit PCI and empty PCI `,,` frequency lock)
+	-- Cell lock status check (supports PCI 0..1007, empty PCI frequency-only lock, and lockType 0/1/2)
 	local emmch_raw = at_cmd("AT+EMMCHLCK?")
-	local lock_mode, lock_arfcn, lock_pci = emmch_raw:match("%+EMMCHLCK:%s*(%d+),%d+,%d+,(%d+),([%d]*)")
-	local is_cell_locked = (lock_mode == "1")
+	local lock_info = RF_LOCK.parse_emmchlck(emmch_raw)
+	local is_cell_locked = lock_info.locked
+	local rf_uci = RF_LOCK.read_uci()
+	local cell_lock_persist = rf_uci.cellPersist and (rf_uci.imsi == "" or rf_uci.imsi == imsi)
 
 	local pcc = carriers[1] or {
 		band = "--",
@@ -865,8 +959,12 @@ local function collect_modem_cached(force)
 		nrBandsLocked = nr_bands,
 		epbsehRaw = string.format('"%s","%s","%s","%s"', lte1 or "", lte2 or "", nr_nsa or "", nr_sa or ""),
 		cellLocked = is_cell_locked,
-		cellLockArfcn = (is_cell_locked and lock_arfcn and lock_arfcn ~= "") and lock_arfcn or tostring(pcc.arfcn or ""),
-		cellLockPci = is_cell_locked and (lock_pci or "") or tostring(pcc.pci or ""),
+		cellLockArfcn = is_cell_locked and tostring(lock_info.arfcn) or tostring(pcc.arfcn or ""),
+		cellLockPci = is_cell_locked and (lock_info.pci ~= nil and tostring(lock_info.pci) or "") or tostring(pcc.pci or ""),
+		cellLockFreqOnly = is_cell_locked and (lock_info.pci == nil),
+		cellLockType = is_cell_locked and lock_info.lockType or rf_uci.cellLockType,
+		cellLockBandNum = is_cell_locked and lock_info.bandNum or 0,
+		cellLockPersist = cell_lock_persist,
 	}
 
 	write_file_atomic(MODEM_CACHE_PATH, jsonc.stringify(data))
@@ -4232,8 +4330,13 @@ end
 local function build_carrier_ca_matrix(modem)
 	local sim_key = mccmnc_to_carrier_key(modem.mccmnc)
 	local locked_set = {}
+	local locked_cnt = 0
 	for _, code in ipairs(modem.nrBandsLocked or {}) do
-		locked_set[tostring(code):upper()] = true
+		local c = tostring(code):upper()
+		if not locked_set[c] then
+			locked_set[c] = true
+			locked_cnt = locked_cnt + 1
+		end
 	end
 	local function check_bands_ready(req)
 		for _, b in ipairs(req) do
@@ -4243,65 +4346,96 @@ local function build_carrier_ca_matrix(modem)
 		end
 		return true
 	end
+	local function check_exact_active(req)
+		if #req ~= locked_cnt then
+			return false
+		end
+		return check_bands_ready(req)
+	end
 
 	return {
 		{
 			id = "CMCC",
 			name = "中国移动 (含广电共建共享)",
 			shortName = "中国移动 / 广电",
-			badge = "2.6GHz 160MHz + 700MHz 黄金低频",
+			badge = "2.6GHz 160MHz + 700MHz 黄金低频 + 4.9GHz",
 			isCurrentSim = (sim_key == "CMCC" or sim_key == "CBN"),
 			combos = {
 				{
 					id = "cmcc_n41_2cc",
-					title = "n41 + n41 双载波满血聚合",
-					subtitle = "100MHz 主载波 + 60MHz 扩容载波",
-					ccLabel = "2CC 同频段聚合",
+					title = "仅限 n41 (n41 + n41 双载波)",
+					subtitle = "屏蔽 n28 防掉低频 · 100M + 60M 真 2CC CA",
+					ccLabel = "硬件真 2CC 聚合",
+					caSupportType = "hw_ca",
 					totalBwMhz = 160,
 					peakGbps = "2.32 Gbps",
 					preferredArfcn = 504990,
 					requiredBands = { "N41" },
 					bandsReady = check_bands_ready({ "N41" }),
+					exactActive = check_exact_active({ "N41" }),
 					recommended = true,
 					segments = {
 						{ band = "n41 百兆主载波", detail = "2524.95 MHz · 频点 504990", bwMhz = 100, tone = "indigo" },
 						{ band = "n41 扩容辅载波", detail = "2665.35 MHz · 频点 533070", bwMhz = 60, tone = "emerald" },
 					},
-					desc = "移动 5G-A 王牌组合：优先驻留 504990 (100MHz) 主载波，下载大文件或测速时基站自动叠加 533070 (60MHz) 组合成 160MHz 超宽通道。",
+					desc = "精准锁死仅允许 n41，杜绝掉回 30MHz n28；本机硬件已编译 n41C 与 n41A-n41A 非连续双载波，并发下载自动叠加 100M+60M=160MHz。",
 				},
 				{
-					id = "cmcc_n41_n28",
-					title = "n41 + n28 高低频跨频聚合",
-					subtitle = "2.6GHz 百兆高速 + 700MHz 深度穿墙",
-					ccLabel = "2CC 跨频段聚合",
+					id = "cmcc_n28_n41",
+					title = "n28 + n41 (高低频双频协同)",
+					subtitle = "仅限 700MHz + 2.6GHz · 强信号高速 / 弱信号穿墙",
+					ccLabel = "高低频双频协同",
+					caSupportType = "dual_band",
 					totalBwMhz = 130,
 					peakGbps = "1.88 Gbps",
 					preferredArfcn = 504990,
-					requiredBands = { "N41", "N28" },
-					bandsReady = check_bands_ready({ "N41", "N28" }),
+					requiredBands = { "N28", "N41" },
+					bandsReady = check_bands_ready({ "N28", "N41" }),
+					exactActive = check_exact_active({ "N28", "N41" }),
 					recommended = false,
 					segments = {
-						{ band = "n41 高速层", detail = "2.6GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n41 高速层", detail = "2.6GHz TDD · 100MHz / 60MHz", bwMhz = 100, tone = "indigo" },
 						{ band = "n28 穿墙层", detail = "700MHz FDD · 30MHz", bwMhz = 30, tone = "amber" },
 					},
-					desc = "适合室内距离基站较远或隔墙较多场景：利用 700MHz 黄金低频保障上行发送不丢包，同时叠加 2.6GHz 下行高速带宽。",
+					desc = "精准限定仅使用 n28 与 n41（屏蔽 n79/n3/n78），强信号区跑 n41（含 n41+n41），隔墙弱信号平滑切 n28 保底（注：Set 8 射频硬件下 n28+n41 为双频互补协同，真跨频 2CC 请选 n41+n79 或 n28+n79）。",
 				},
 				{
 					id = "cmcc_n41_n79",
-					title = "n41 + n79 双百兆超密聚合",
+					title = "n41 + n79 (双百兆真 2CC)",
 					subtitle = "2.6GHz 广域百兆 + 4.9GHz 热点百兆",
-					ccLabel = "2CC 双百兆聚合",
+					ccLabel = "硬件真 2CC 聚合",
+					caSupportType = "hw_ca",
 					totalBwMhz = 200,
 					peakGbps = "2.90 Gbps",
 					preferredArfcn = 504990,
 					requiredBands = { "N41", "N79" },
 					bandsReady = check_bands_ready({ "N41", "N79" }),
+					exactActive = check_exact_active({ "N41", "N79" }),
 					recommended = false,
 					segments = {
 						{ band = "n41 主载波", detail = "2.6GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
 						{ band = "n79 热点层", detail = "4.9GHz TDD · 100MHz", bwMhz = 100, tone = "sky" },
 					},
-					desc = "面向核心商圈、高校、交通枢纽与场馆区域开放的双百兆超大容量方案。",
+					desc = "精准锁定 n41 + n79，硬件原生支持 CA_n41A-n79A 双百兆 200MHz 跨频并发聚合（亦保留 n41+n41），适合商圈、高校与核心城区。",
+				},
+				{
+					id = "cmcc_n28_n79",
+					title = "n28 + n79 (700M + 4.9G 真 2CC)",
+					subtitle = "700MHz 黄金上行 + 4.9GHz 百兆下行",
+					ccLabel = "硬件真 2CC 聚合",
+					caSupportType = "hw_ca",
+					totalBwMhz = 130,
+					peakGbps = "1.88 Gbps",
+					preferredArfcn = 721824,
+					requiredBands = { "N28", "N79" },
+					bandsReady = check_bands_ready({ "N28", "N79" }),
+					exactActive = check_exact_active({ "N28", "N79" }),
+					recommended = false,
+					segments = {
+						{ band = "n79 百兆下行", detail = "4.9GHz TDD · 100MHz", bwMhz = 100, tone = "sky" },
+						{ band = "n28 低频上行", detail = "700MHz FDD · 30MHz", bwMhz = 30, tone = "amber" },
+					},
+					desc = "精准锁定 n28 + n79，硬件原生支持 CA_n28A-n79A 跨频真 2CC 聚合，避开拥堵的 2.6GHz 频段，适合周边有 n79 室分/微站覆盖场景。",
 				},
 			},
 		},
@@ -4314,55 +4448,60 @@ local function build_carrier_ca_matrix(modem)
 			combos = {
 				{
 					id = "cu_n78_2cc",
-					title = "n78 + n78 双百兆连续聚合",
-					subtitle = "3.5GHz 主百兆 + 3.4GHz 共享百兆",
-					ccLabel = "2CC 双百兆聚合",
+					title = "仅限 n78 (n78 + n78 双百兆)",
+					subtitle = "屏蔽低频防掉速 · 3.5G + 3.4G 200MHz 真聚合",
+					ccLabel = "硬件真 2CC/3CC",
+					caSupportType = "hw_ca",
 					totalBwMhz = 200,
 					peakGbps = "2.90 Gbps",
 					preferredArfcn = 633984,
 					requiredBands = { "N78" },
 					bandsReady = check_bands_ready({ "N78" }),
+					exactActive = check_exact_active({ "N78" }),
 					recommended = true,
 					segments = {
 						{ band = "n78 联通主载波", detail = "3509.76 MHz · 频点 633984", bwMhz = 100, tone = "indigo" },
 						{ band = "n78 共享辅载波", detail = "3408.96 MHz · 频点 627264", bwMhz = 100, tone = "emerald" },
 					},
-					desc = "电联共建共享旗舰方案：单站即可叠加两段连续 100MHz C-Band 频谱达 200MHz 满血带宽，下行峰值接近 3Gbps。",
+					desc = "电联共建共享旗舰方案：精准锁定仅允许 n78，单站叠加两段连续 100MHz 频谱达 200MHz（3CC 区可达 300MHz）。",
 				},
 				{
 					id = "cu_n78_n3",
-					title = "n78 + n3 高低频协同聚合",
-					subtitle = "3.5GHz 百兆主载波 + 1.8GHz FDD",
-					ccLabel = "2CC 跨频段聚合",
+					title = "n78 + n3 (3.5G + 1.8G 跨频)",
+					subtitle = "3.5GHz 百兆主载波 + 1.8GHz FDD 协同",
+					ccLabel = "跨频段协同",
+					caSupportType = "hw_ca",
 					totalBwMhz = 140,
 					peakGbps = "2.03 Gbps",
 					preferredArfcn = 633984,
 					requiredBands = { "N78", "N3" },
 					bandsReady = check_bands_ready({ "N78", "N3" }),
+					exactActive = check_exact_active({ "N78", "N3" }),
 					recommended = false,
 					segments = {
 						{ band = "n78 百兆层", detail = "3.5GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
 						{ band = "n3 覆盖层", detail = "1.8GHz FDD · 40MHz", bwMhz = 40, tone = "amber" },
 					},
-					desc = "兼顾 3.5GHz 极速下行与 1.8GHz FDD 低时延上行覆盖，适合城区住宅室内环境。",
+					desc = "精准锁定 n78 + n3，兼顾 3.5GHz 极速下行与 1.8GHz FDD 低时延上行覆盖，适合城区住宅室内环境。",
 				},
 				{
-					id = "cu_3cc",
-					title = "n78 + n78 + n3 三载波聚合",
-					subtitle = "双百兆 TDD + 1.8GHz FDD 三路并发",
-					ccLabel = "3CC 三载波聚合",
-					totalBwMhz = 240,
-					peakGbps = "3.48 Gbps",
+					id = "cu_n78_n28",
+					title = "n78 + n28 (高频百兆 + 低频穿墙)",
+					subtitle = "3.5GHz 高速层 + 700MHz 广域打底",
+					ccLabel = "高低频协同",
+					caSupportType = "hw_ca",
+					totalBwMhz = 130,
+					peakGbps = "1.88 Gbps",
 					preferredArfcn = 633984,
-					requiredBands = { "N78", "N3" },
-					bandsReady = check_bands_ready({ "N78", "N3" }),
+					requiredBands = { "N78", "N28" },
+					bandsReady = check_bands_ready({ "N78", "N28" }),
+					exactActive = check_exact_active({ "N78", "N28" }),
 					recommended = false,
 					segments = {
-						{ band = "n78 C2", detail = "100MHz", bwMhz = 100, tone = "indigo" },
-						{ band = "n78 C1", detail = "100MHz", bwMhz = 100, tone = "emerald" },
-						{ band = "n3 FDD", detail = "40MHz", bwMhz = 40, tone = "sky" },
+						{ band = "n78 高速层", detail = "3.5GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n28 穿墙层", detail = "700MHz FDD · 30MHz", bwMhz = 30, tone = "sky" },
 					},
-					desc = "本机基带已完整解锁 3CC/4CC 硬件能力，在开通 5G-A 三载波的城市核心区可自动触发。",
+					desc = "精准锁定 n78 + n28，兼顾 3.5GHz 满血百兆与低频远距穿墙覆盖。",
 				},
 			},
 		},
@@ -4375,54 +4514,60 @@ local function build_carrier_ca_matrix(modem)
 			combos = {
 				{
 					id = "ct_n78_2cc",
-					title = "n78 + n78 双百兆满血聚合",
-					subtitle = "3.4GHz 主百兆 + 3.5GHz 共享百兆",
-					ccLabel = "2CC 双百兆聚合",
+					title = "仅限 n78 (n78 + n78 双百兆)",
+					subtitle = "屏蔽低频防掉速 · 3.4G + 3.5G 200MHz 真聚合",
+					ccLabel = "硬件真 2CC/3CC",
+					caSupportType = "hw_ca",
 					totalBwMhz = 200,
 					peakGbps = "2.90 Gbps",
 					preferredArfcn = 627264,
 					requiredBands = { "N78" },
 					bandsReady = check_bands_ready({ "N78" }),
+					exactActive = check_exact_active({ "N78" }),
 					recommended = true,
 					segments = {
 						{ band = "n78 电信主载波", detail = "3408.96 MHz · 频点 627264", bwMhz = 100, tone = "indigo" },
 						{ band = "n78 共享辅载波", detail = "3509.76 MHz · 频点 633984", bwMhz = 100, tone = "emerald" },
 					},
-					desc = "电信 5G SA 主力高速组合：默认锚定 627264 (100MHz) 并按需聚合 633984 (100MHz)，实测吞吐表现极佳。",
+					desc = "电信 5G SA 主力高速方案：精准锁定仅允许 n78，默认锚定 627264 (100MHz) 并按需聚合 633984 (100MHz) 达 200MHz。",
 				},
 				{
 					id = "ct_n78_n3",
-					title = "n78 + n3 跨频稳连聚合",
-					subtitle = "3.4GHz 百兆下行 + 1.8GHz FDD 辅助",
-					ccLabel = "2CC 跨频段聚合",
+					title = "n78 + n3 (3.4G + 1.8G 跨频)",
+					subtitle = "3.4GHz 百兆下行 + 1.8GHz FDD 协同",
+					ccLabel = "跨频段协同",
+					caSupportType = "hw_ca",
 					totalBwMhz = 140,
 					peakGbps = "2.03 Gbps",
 					preferredArfcn = 627264,
 					requiredBands = { "N78", "N3" },
 					bandsReady = check_bands_ready({ "N78", "N3" }),
+					exactActive = check_exact_active({ "N78", "N3" }),
 					recommended = false,
 					segments = {
 						{ band = "n78 主载波", detail = "3.4GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
 						{ band = "n3 辅载波", detail = "1.8GHz FDD · 40MHz", bwMhz = 40, tone = "amber" },
 					},
-					desc = "室内中弱信号下由 FDD 1.8GHz 稳固连接与上行速率，避免单高频载波边缘波动。",
+					desc = "精准锁定 n78 + n3，室内中弱信号下由 FDD 1.8GHz 稳固连接与上行速率。",
 				},
 				{
-					id = "ct_n78_low",
-					title = "n78 + n28 / n3 广域增强组合",
-					subtitle = "高频百兆 + 低频远距打底",
-					ccLabel = "2CC 广覆盖组合",
-					totalBwMhz = 120,
-					peakGbps = "1.74 Gbps",
+					id = "ct_n78_n28",
+					title = "n78 + n28 (高频百兆 + 低频穿墙)",
+					subtitle = "3.4GHz 高速层 + 700MHz 广域打底",
+					ccLabel = "高低频协同",
+					caSupportType = "hw_ca",
+					totalBwMhz = 130,
+					peakGbps = "1.88 Gbps",
 					preferredArfcn = 627264,
-					requiredBands = { "N78", "N3", "N28" },
-					bandsReady = check_bands_ready({ "N78", "N3", "N28" }),
+					requiredBands = { "N78", "N28" },
+					bandsReady = check_bands_ready({ "N78", "N28" }),
+					exactActive = check_exact_active({ "N78", "N28" }),
 					recommended = false,
 					segments = {
-						{ band = "n78 高速层", detail = "3.4GHz · 100MHz", bwMhz = 100, tone = "indigo" },
-						{ band = "FDD 广覆盖", detail = "1.8GHz / 700MHz · 20MHz", bwMhz = 20, tone = "sky" },
+						{ band = "n78 高速层", detail = "3.4GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n28 穿墙层", detail = "700MHz FDD · 30MHz", bwMhz = 30, tone = "sky" },
 					},
-					desc = "郊区、乡镇或高层窗边远距离接收时，自动兼顾百兆速率与底线连通性。",
+					desc = "精准锁定 n78 + n28，兼顾 3.4GHz 满血百兆与低频远距穿墙覆盖。",
 				},
 			},
 		},
@@ -4532,24 +4677,31 @@ end
 -- and waits for full RRC + WAN recovery whenever the mask actually changes.
 local function apply_epbseh_idempotent(target_nr_hex, sim_ready, radio_on, skip_wan_wait)
 	local want_nr = trim(target_nr_hex or ""):lower()
+	if #want_nr > 0 and #want_nr < 24 then
+		want_nr = want_nr .. string.rep("0", 24 - #want_nr)
+	end
 	local epbseh_raw = at_cmd("AT+EPBSEH?")
 	local lte1, lte2, nr_nsa, nr_sa = epbseh_raw:match('%+EPBSEH:%s*"([^"]*)","([^"]*)","([^"]*)","([^"]*)"')
+	local nr_sa_norm = trim(nr_sa or ""):lower()
+	if #nr_sa_norm > 0 and #nr_sa_norm < 24 then
+		nr_sa_norm = nr_sa_norm .. string.rep("0", 24 - #nr_sa_norm)
+	end
 	if lte1 and lte1:lower() == "00000002"
 		and lte2 and lte2:lower() == "00000080"
 		and nr_nsa and nr_nsa:lower() == "0000008100000300"
-		and nr_sa and nr_sa:lower() == want_nr
+		and nr_sa_norm == want_nr
 	then
-		return true, false, nr_sa
+		return true, false, nr_sa_norm
 	end
 	local resp = at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', want_nr))
 	if resp:find("ERROR", 1, true) then
-		return false, false, nr_sa
+		return false, false, nr_sa_norm
 	end
 	if sim_ready and radio_on and not skip_wan_wait then
 		sleep_ms(1800)
 		ensure_registration_and_wan(sim_ready, radio_on, 12, 16)
 	end
-	return true, true, nr_sa
+	return true, true, nr_sa_norm
 end
 
 local function perform_cell_scan(scan_mode)
@@ -4686,10 +4838,12 @@ local function perform_cell_scan(scan_mode)
 	local perf_map = read_measured_perf_map()
 
 	local emmch_now = at_cmd("AT+EMMCHLCK?")
-	local lm, _, _, la, lp = emmch_now:match("%+EMMCHLCK:%s*(%d+),(%d+),(%d+),(%d+),([%d]*)")
-	local lock_active = (lm == "1")
-	local lock_arfcn_n = tonumber(la or "0") or 0
-	local lock_pci_n = (lp and lp ~= "") and tonumber(lp) or -1
+	local lock_info = RF_LOCK.parse_emmchlck(emmch_now)
+	local lock_active = lock_info.locked
+	local lock_arfcn_n = lock_info.arfcn
+	local lock_pci_n = (lock_info.pci ~= nil) and lock_info.pci or -1
+	local rf_uci = RF_LOCK.read_uci()
+	local lock_persist = rf_uci.cellPersist and (rf_uci.imsi == "" or rf_uci.imsi == (modem.imsi or ""))
 
 	-- Propagate decoded gNB ID across co-sector PCIs & detect co-site CA pairs
 	local pci_gnb = {}
@@ -4826,8 +4980,11 @@ local function perform_cell_scan(scan_mode)
 		interCount = inter_cnt,
 		lockActive = lock_active,
 		lockArfcn = lock_arfcn_n,
-		lockPci = (lock_pci_n >= 0) and lock_pci_n or 0,
+		lockPci = (lock_pci_n >= 0) and lock_pci_n or -1,
 		lockFreqOnly = (lock_active and lock_pci_n < 0),
+		lockType = lock_active and lock_info.lockType or rf_uci.cellLockType,
+		lockBandNum = lock_active and lock_info.bandNum or 0,
+		lockPersist = lock_persist,
 		diagnosis = diagnosis,
 		antennas = antennas,
 		antennaSpreadDb = ant_spread,
@@ -4837,44 +4994,185 @@ local function perform_cell_scan(scan_mode)
 	}
 end
 
+-- Fast real-time 5G NR PCC reader (used after band/cell switch to verify actual camped band/ARFCN/PCI)
+function RF_LOCK.read_live_pcc_fast()
+	local raw = at_cmd("AT+EDMFAPP=6,4")
+	for line in raw:gmatch("[^\r\n]+") do
+		local rest = line:match('%+EDMFAPP:%s*6,4,"NR PCC",(.+)$')
+		if rest then
+			local f = split_csv_preserve_empty(rest)
+			local bn = tonumber(f[1]) or 0
+			local pn = tonumber(f[2]) or -1
+			local an = tonumber(f[3]) or 0
+			local bwc = tonumber(f[4]) or -1
+			if bn > 0 and an > 0 then
+				return {
+					bandNum = bn,
+					band = "n" .. tostring(bn),
+					pci = pn,
+					arfcn = an,
+					bwMhz = infer_nr_bw_mhz(bn, an, bwc),
+				}
+			end
+		end
+	end
+	return nil
+end
+
+-- Exact, conflict-free 5G SA band lock helper (shared by set_bandlock & enable_combo):
+--  1. Automatically clears any stale EMMCHLCK whose band is excluded by the new band mask.
+--  2. Writes EPBSEH idempotently, verifies the modem actually camps on a band inside req_set
+--     (issuing a single clean CFUN=4/1 reselection if still parked on an excluded band),
+--     and automatically rolls back to prev_nr if the requested band(s) have no 5G SA coverage.
+function RF_LOCK.apply_band_restriction(req_codes, cur_m)
+	local mccmnc = cur_m and cur_m.mccmnc or ""
+	local default_nr = default_nr_sa_epbseh_for_sim(mccmnc)
+	local req_set = {}
+	local req_list = {}
+	local has_n78 = false
+	for _, b in ipairs(req_codes or {}) do
+		if tostring(b):upper() == "N78" then has_n78 = true end
+	end
+	for _, b in ipairs(req_codes or {}) do
+		local code = tostring(b):upper()
+		if not (is_mainland_cn_plmn(mccmnc) and code == "N77" and has_n78) then
+			if not req_set[code] then
+				req_set[code] = true
+				req_list[#req_list + 1] = code
+			end
+		end
+	end
+	if #req_list == 0 then
+		return false, false, "请至少选择 1 个 5G 频段", nil
+	end
+
+	-- Clear active cell lock if it targets a band excluded from req_set
+	local cleared_lock = false
+	local cur_lck = RF_LOCK.parse_emmchlck(at_cmd("AT+EMMCHLCK?"))
+	if cur_lck.locked then
+		local lck_bn = cur_lck.bandNum
+		if lck_bn <= 0 and cur_lck.arfcn > 0 then
+			local sp = resolve_cell_spectrum(cur_lck.act, 0, cur_lck.arfcn, -1)
+			lck_bn = sp.bandNum or 0
+		end
+		if lck_bn > 0 and not req_set["N" .. tostring(lck_bn)] then
+			at_cmd("AT+EMMCHLCK=0")
+			RF_LOCK.clear_cell_uci()
+			cleared_lock = true
+		end
+	end
+
+	local nr_hex = encode_nr_sa_epbseh(req_list)
+	local ok_ep, changed, prev_nr = apply_epbseh_idempotent(nr_hex, cur_m.simReady, cur_m.radioOn, true)
+	if not ok_ep then
+		return false, false, "频段锁定失败：基带拒绝写入掩码", nil
+	end
+
+	if cur_m.simReady and cur_m.radioOn then
+		local is_4g_only = (tonumber(cur_m.ratCode) == 3)
+		local function band_ready_now()
+			if is_4g_only then
+				return check_5g_or_4g_reg_once()
+			end
+			if not check_nr_sa_reg_once() then
+				return false
+			end
+			local pcc = RF_LOCK.read_live_pcc_fast()
+			return (pcc ~= nil and req_set["N" .. tostring(pcc.bandNum)] == true)
+		end
+
+		local ok_band = false
+		if not changed and not cleared_lock and band_ready_now() then
+			ok_band = true
+		else
+			sleep_ms(1400)
+			for i = 1, 6 do
+				if band_ready_now() then
+					ok_band = true
+					break
+				end
+				if i < 6 then sleep_ms(650) end
+			end
+			-- If still parked on an excluded band or searching, perform one clean CFUN=4/1 reselection
+			if not ok_band then
+				at_cmd("AT+CFUN=4")
+				sleep_ms(700)
+				at_cmd("AT+CFUN=1")
+				for i = 1, 15 do
+					if band_ready_now() then
+						ok_band = true
+						break
+					end
+					if i < 15 then sleep_ms(650) end
+				end
+			end
+		end
+
+		if not ok_band then
+			local rb_nr = (prev_nr and #prev_nr >= 24 and prev_nr:lower() ~= nr_hex:lower()) and prev_nr or default_nr
+			at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', rb_nr))
+			at_cmd("AT+CFUN=4")
+			sleep_ms(600)
+			at_cmd("AT+CFUN=1")
+			wait_for_nr_sa_only(12, 650)
+			ensure_registration_and_wan(true, true, 12, 16)
+			local m_rb = collect_modem_cached(true)
+			return false, true, string.format(
+				"当前运营商周边无所选 5G 频段 (%s) 可用信号，已自动回退至可用频段 (%s) 防止断网",
+				table.concat(req_list, "/"),
+				table.concat(m_rb.nrBandsLocked or {}, "/")
+			), m_rb
+		end
+		ensure_registration_and_wan(true, true, 4, 16)
+	end
+
+	local m = collect_modem_cached(true)
+	return true, false, cleared_lock and "cleared_conflict_lock" or "", m
+end
+
 -- Safe target cell/frequency switch:
 --  1. Never executes AT+COPS=2 (which wipes CGDCONT on mipc); uses clean CFUN=4 -> CFUN=1 RF reselection.
 --  2. Automatically ensures target NR band is enabled in EPBSEH and masks N77 on Mainland China (460xx) SIMs
 --     when targeting 3.3-3.8 GHz n78 ARFCNs so MD800 resolves Band 78 instead of Band 77.
---  3. Uses native ql_ril_service syntax (`AT+EMMCHLCK=1,11,0,<arfcn>,<pci>,2` or `1,11,0,<arfcn>,,2`).
---  4. Automatically rolls back to unlocked free search and restores WAN if target cell is unreachable.
-local function switch_to_preferred_target(arfcn_num, pci_num, cur_modem, clear_after_camp)
+--  3. Supports lock_type=2 (CA-friendly preferred lock, keeps 2CC/3CC CA active) and lock_type=0 (strict hard lock),
+--     plus both exact PCI (0..1007) and frequency-only (empty PCI `,,`) locking.
+--  4. Verifies real camped cell via EDMFAPP=6,4 and auto-rolls back if unreachable so internet never drops.
+function RF_LOCK.switch_to_preferred_target(arfcn_num, pci_num, cur_modem, clear_after_camp, lock_type, act_num)
 	local a = tonumber(arfcn_num) or 0
 	if a <= 0 then
-		return false, false
+		return false, false, nil
 	end
-	local p = tonumber(pci_num)
+	local act = (tonumber(act_num) == 7) and 7 or 11
+	local ltype = (tonumber(lock_type) == 0) and 0 or 2
+	local p = (pci_num ~= nil and tostring(pci_num) ~= "") and tonumber(pci_num) or nil
 	local has_pci = (p ~= nil and p >= 0 and p <= 1007)
 	local cur_a = tonumber(cur_modem and cur_modem.arfcn) or 0
 	local cur_p = tonumber(cur_modem and cur_modem.pci) or -1
 	local mccmnc = cur_modem and cur_modem.mccmnc or ""
 
 	-- Ensure target NR band is enabled in EPBSEH (and N77 is off on 460xx C-band n78)
-	local spec = resolve_cell_spectrum(11, 0, a, -1)
-	local target_bcode = (spec.bandNum and spec.bandNum > 0) and ("N" .. tostring(spec.bandNum)) or nil
-	local band_set = {}
-	for _, b in ipairs((cur_modem and cur_modem.nrBandsLocked) or default_nr_bands_for_sim(mccmnc)) do
-		band_set[tostring(b):upper()] = true
+	if act == 11 then
+		local spec = resolve_cell_spectrum(11, 0, a, -1)
+		local target_bcode = (spec.bandNum and spec.bandNum > 0) and ("N" .. tostring(spec.bandNum)) or nil
+		local band_set = {}
+		for _, b in ipairs((cur_modem and cur_modem.nrBandsLocked) or default_nr_bands_for_sim(mccmnc)) do
+			band_set[tostring(b):upper()] = true
+		end
+		if target_bcode then
+			band_set[target_bcode] = true
+		end
+		if is_mainland_cn_plmn(mccmnc) and a >= 620000 and a <= 653333 then
+			band_set["N78"] = true
+			band_set["N77"] = nil
+		end
+		local band_list = {}
+		for k in pairs(band_set) do band_list[#band_list + 1] = k end
+		apply_epbseh_idempotent(encode_nr_sa_epbseh(band_list), true, true, true)
 	end
-	if target_bcode then
-		band_set[target_bcode] = true
-	end
-	if is_mainland_cn_plmn(mccmnc) and a >= 620000 and a <= 653333 then
-		band_set["N78"] = true
-		band_set["N77"] = nil
-	end
-	local band_list = {}
-	for k in pairs(band_set) do band_list[#band_list + 1] = k end
-	apply_epbseh_idempotent(encode_nr_sa_epbseh(band_list), true, true, true)
 
 	local lock_cmd = has_pci
-		and string.format("AT+EMMCHLCK=1,11,0,%d,%d,2", a, p)
-		or string.format("AT+EMMCHLCK=1,11,0,%d,,2", a)
+		and string.format("AT+EMMCHLCK=1,%d,0,%d,%d,%d", act, a, p, ltype)
+		or string.format("AT+EMMCHLCK=1,%d,0,%d,,%d", act, a, ltype)
 
 	-- Zero-interruption fast path if already registered & camped on the exact target!
 	if (cur_modem and cur_modem.registered) and cur_a == a and (not has_pci or cur_p == p) then
@@ -4883,17 +5181,17 @@ local function switch_to_preferred_target(arfcn_num, pci_num, cur_modem, clear_a
 		else
 			local r = at_cmd(lock_cmd)
 			if r:find("ERROR", 1, true) then
-				return false, false
+				return false, false, nil
 			end
 		end
 		ensure_registration_and_wan(true, true, 4, 4)
-		return true, false
+		return true, false, RF_LOCK.read_live_pcc_fast()
 	end
 
 	local resp = at_cmd(lock_cmd)
 	if resp:find("ERROR", 1, true) then
 		at_cmd("AT+EMMCHLCK=0")
-		return false, false
+		return false, false, nil
 	end
 
 	-- Clean RF reselection via CFUN=4 -> CFUN=1 (preserves NAS registration policy & triggers automatic ql_datacall redial)
@@ -4901,22 +5199,23 @@ local function switch_to_preferred_target(arfcn_num, pci_num, cur_modem, clear_a
 	sleep_ms(800)
 	at_cmd("AT+CFUN=1")
 
-	local reg_ok = wait_for_5g_reg(12, 650)
+	local reg_ok = (act == 11) and wait_for_nr_sa_only(14, 650) or wait_for_5g_reg(14, 650)
 	if reg_ok then
 		if clear_after_camp then
 			at_cmd("AT+EMMCHLCK=0")
 		end
 		ensure_registration_and_wan(true, true, 4, 16)
-		return true, false
+		return true, false, RF_LOCK.read_live_pcc_fast()
 	end
 
 	-- Target cell/frequency unreachable: auto-rollback immediately so internet never drops!
 	at_cmd("AT+EMMCHLCK=0")
+	RF_LOCK.clear_cell_uci()
 	at_cmd("AT+CFUN=4")
 	sleep_ms(600)
 	at_cmd("AT+CFUN=1")
 	ensure_registration_and_wan(true, true, 12, 16)
-	return false, true
+	return false, true, RF_LOCK.read_live_pcc_fast()
 end
 
 local function perform_traffic_action(body, u)
@@ -6028,6 +6327,7 @@ elseif action == "set_bandlock" then
 	local default_nr = default_nr_sa_epbseh_for_sim(cur_m.mccmnc)
 	if body.reset then
 		at_cmd("AT+EMMCHLCK=0")
+		RF_LOCK.clear_cell_uci()
 		local ok_ep, _ = apply_epbseh_idempotent(default_nr, cur_m.simReady, cur_m.radioOn)
 		if not ok_ep then
 			send_json(500, { ok = false, error = "恢复默认频段失败：基带拒绝写入掩码" })
@@ -6038,55 +6338,22 @@ elseif action == "set_bandlock" then
 		local locked_str = table.concat(m.nrBandsLocked or {}, "/")
 		send_json(200, {
 			ok = true,
-			message = "默认全频段恢复成功：基带当前启用 " .. locked_str,
+			message = "已恢复默认全频段并解除小区锁定：当前启用 " .. locked_str,
 		})
 	else
-		local req_list = {}
-		for _, b in ipairs(body.bands or {}) do
-			local code = tostring(b):upper()
-			-- On Mainland China (460xx) SIMs, keep N77 out when N78 is also requested so C-band never mis-maps to n77
-			if not (is_mainland_cn_plmn(cur_m.mccmnc) and code == "N77" and # (body.bands or {}) > 1) then
-				req_list[#req_list + 1] = code
-			end
-		end
-		local nr_hex = encode_nr_sa_epbseh(req_list)
-		local ok_ep, changed, prev_nr = apply_epbseh_idempotent(nr_hex, cur_m.simReady, cur_m.radioOn, true)
-		if not ok_ep then
-			send_json(500, { ok = false, error = "频段锁定失败：基带拒绝写入掩码" })
+		local ok_b, rolled_b, note_or_err, m = RF_LOCK.apply_band_restriction(body.bands or {}, cur_m)
+		if not ok_b then
+			send_json(rolled_b and 400 or 500, { ok = false, error = note_or_err or "频段锁定失败" })
 			os.exit(0)
 		end
-		if cur_m.simReady and cur_m.radioOn then
-			if changed then
-				sleep_ms(1800)
-			end
-			local reg_ok = (tonumber(cur_m.ratCode) == 3)
-				and wait_for_5g_reg(10, 650)
-				or wait_for_nr_sa_only(10, 650)
-			if not reg_ok then
-				-- Selected 5G band(s) have no 5G SA coverage for this SIM: auto-rollback to prevent outage or 4G-only drop!
-				local rb_nr = (prev_nr and #prev_nr >= 24 and prev_nr:lower() ~= nr_hex:lower()) and prev_nr or default_nr
-				at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', rb_nr))
-				sleep_ms(1800)
-				wait_for_nr_sa_only(10, 650)
-				ensure_registration_and_wan(true, true, 12, 16)
-				local m_rb = collect_modem_cached(true)
-				send_json(400, {
-					ok = false,
-					error = string.format(
-						"当前运营商周边无所选 5G 频段 (%s) 可用信号，已自动回退至可用频段 (%s) 防止断网",
-						table.concat(req_list, "/"),
-						table.concat(m_rb.nrBandsLocked or {}, "/")
-					),
-				})
-				os.exit(0)
-			end
-			ensure_registration_and_wan(true, true, 4, 16)
-		end
-		local m = collect_modem_cached(true)
-		local locked_str = table.concat(m.nrBandsLocked or {}, "/")
+		local locked_str = table.concat((m and m.nrBandsLocked) or {}, "/")
+		local extra = (note_or_err == "cleared_conflict_lock") and "（已自动解除原跨频段小区锁）" or ""
 		send_json(200, {
 			ok = true,
-			message = "5G 频段锁定成功：基带当前生效频段 " .. locked_str,
+			message = string.format(
+				"5G 频段锁定成功：当前仅启用 %s，已驻留 %s 频点 %d / PCI %d (%d MHz)%s",
+				locked_str, tostring(m.band or "5G"), tonumber(m.arfcn) or 0, tonumber(m.pci) or 0, tonumber(m.bwMhz) or 0, extra
+			),
 		})
 	end
 
@@ -6094,10 +6361,11 @@ elseif action == "set_celllock" then
 	local cur_m = collect_modem_cached(false)
 	if body.unlock then
 		local resp = at_cmd("AT+EMMCHLCK=0")
+		RF_LOCK.clear_cell_uci()
 		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
 		local m = collect_modem_cached(true)
 		if not m.cellLocked and not resp:find("ERROR", 1, true) then
-			send_json(200, { ok = true, message = "解除小区锁定成功：基带已恢复全自动寻优与正常联网" })
+			send_json(200, { ok = true, message = "解除小区锁定成功：基带已恢复自由搜网与正常联网" })
 		else
 			send_json(500, { ok = false, error = "解除小区锁定失败，基带返回异常" })
 		end
@@ -6105,31 +6373,51 @@ elseif action == "set_celllock" then
 		local arfcn = tonumber(body.arfcn)
 		local has_raw_pci = (body.pci ~= nil and tostring(body.pci) ~= "")
 		local pci = has_raw_pci and tonumber(body.pci) or nil
+		local lock_type = (tonumber(body.lockType) == 0) and 0 or 2
+		local persist = (body.persist == true or body.persist == "1" or body.persist == 1)
+		local act = (tonumber(body.act) == 7) and 7 or 11
 		if not arfcn or arfcn <= 0 or (has_raw_pci and (not pci or pci < 0 or pci > 1007)) then
 			send_json(400, { ok = false, error = "请输入有效的 NR-ARFCN 频点，以及可选的 PCI 小区号 (0~1007)" })
 			os.exit(0)
 		end
-		local ok_sw, rolled_back = switch_to_preferred_target(arfcn, pci, cur_m, false)
+		local ok_sw, rolled_back, pcc_live = RF_LOCK.switch_to_preferred_target(arfcn, pci, cur_m, false, lock_type, act)
+		if ok_sw then
+			RF_LOCK.save_cell_uci(cur_m.imsi, persist, act, arfcn, pci, lock_type)
+		end
 		local m = collect_modem_cached(true)
 		if ok_sw then
-			send_json(200, {
-				ok = true,
-				message = pci
-					and string.format(
-						"小区优选生效：已驻留 %s 频点 %d / PCI %d (%d MHz)",
-						tostring(m.band or "5G"), arfcn, pci, tonumber(m.bwMhz) or 60
-					)
-					or string.format(
-						"频点优选生效：已驻留 %s 频点 %d / PCI %d (%d MHz)",
-						tostring(m.band or "5G"), arfcn, tonumber(m.pci) or 0, tonumber(m.bwMhz) or 60
-					),
-			})
+			local mode_label = (lock_type == 0) and "严格强锁" or "聚合兼容"
+			local persist_label = persist and " · 重启保持" or ""
+			local real_a = (pcc_live and pcc_live.arfcn) or tonumber(m.arfcn) or 0
+			local real_p = (pcc_live and pcc_live.pci) or tonumber(m.pci) or 0
+			local real_b = (pcc_live and pcc_live.band) or tostring(m.band or "5G")
+			local real_bw = (pcc_live and pcc_live.bwMhz) or tonumber(m.bwMhz) or 60
+			local drifted = (real_a > 0 and real_a ~= arfcn) or (pci ~= nil and real_p >= 0 and real_p ~= pci)
+			local msg
+			if drifted then
+				msg = string.format(
+					"已下发%s锁 (%d%s%s)，当前基站调度至 %s 频点 %d / PCI %d (%d MHz)；如需禁止切走请改用「严格强锁模式」",
+					mode_label, arfcn, pci and ("/PCI " .. pci) or "", persist_label, real_b, real_a, real_p, real_bw
+				)
+			elseif pci ~= nil then
+				msg = string.format(
+					"自定义锁小区生效 (%s%s)：已驻留 %s 频点 %d / PCI %d (%d MHz)",
+					mode_label, persist_label, real_b, real_a, real_p, real_bw
+				)
+			else
+				msg = string.format(
+					"仅锁频点生效 (%s%s)：已驻留 %s 频点 %d，自动选优 PCI %d (%d MHz)",
+					mode_label, persist_label, real_b, real_a, real_p, real_bw
+				)
+			end
+			send_json(200, { ok = true, message = msg })
 		elseif rolled_back then
 			send_json(400, {
 				ok = false,
 				error = string.format(
-					"目标小区 (%d%s) 无可用信号或拒绝接入，已自动回退至正常驻留防止断网",
-					arfcn, pci and (" / PCI " .. tostring(pci)) or ""
+					"目标小区 (%d%s) 无可用信号或拒绝接入，已自动回退至可用基站 (%s %d/PCI %d) 防止断网",
+					arfcn, pci and (" / PCI " .. tostring(pci)) or "",
+					tostring(m.band or "5G"), tonumber(m.arfcn) or 0, tonumber(m.pci) or 0
 				),
 			})
 		else
@@ -6963,6 +7251,7 @@ elseif action == "system_action" then
 
 		-- 5. Clear cellular cell/RAT locks (IMEI intentionally untouched to prevent carrier SIM lock!)
 		at_cmd("AT+EMMCHLCK=0")
+		RF_LOCK.clear_cell_uci()
 		at_cmd("AT+ECASW=1")
 		at_cmd("AT+ERAT=21,128")
 		os.remove("/data/air6-nr/last_imsi")
@@ -7732,6 +8021,7 @@ elseif action == "optimize_cellular" then
 
 	if preset == "auto_max_ca" then
 		at_cmd("AT+EMMCHLCK=0")
+		RF_LOCK.clear_cell_uci()
 		at_cmd("AT+ECASW=1")
 		apply_epbseh_idempotent(full_nr, cur_m.simReady, cur_m.radioOn)
 		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
@@ -7763,6 +8053,7 @@ elseif action == "optimize_cellular" then
 		-- keep EMMCHLCK=0 so mobility & network-controlled 2CC/3CC CA work freely with 0 ms downtime!
 		if cur_m.registered and (tonumber(cur_m.bwMhz) or 0) >= 100 and (req_arfcn <= 0 or req_arfcn == tonumber(cur_m.arfcn)) then
 			at_cmd("AT+EMMCHLCK=0")
+			RF_LOCK.clear_cell_uci()
 			local scan_res = perform_cell_scan("fast")
 			send_json(200, {
 				ok = true,
@@ -7811,7 +8102,8 @@ elseif action == "optimize_cellular" then
 		end
 
 		-- Move to the 100 MHz target carrier, then clear EMMCHLCK=0 immediately so CA & mobility remain unimpeded
-		local ok_sw, rolled_back = switch_to_preferred_target(target_arfcn, nil, cur_m, true)
+		local ok_sw, rolled_back = RF_LOCK.switch_to_preferred_target(target_arfcn, nil, cur_m, true)
+		if ok_sw then RF_LOCK.clear_cell_uci() end
 		collect_modem_cached(true)
 		local scan_res = perform_cell_scan("fast")
 		if ok_sw then
@@ -7844,57 +8136,80 @@ elseif action == "optimize_cellular" then
 
 	elseif preset == "enable_combo" then
 		local req_bands = type(body.requiredBands) == "table" and body.requiredBands or {}
-		local merged_set = {}
-		for _, b in ipairs(cur_m.nrBandsLocked or default_nr_bands_for_sim(cur_m.mccmnc)) do
-			merged_set[tostring(b):upper()] = true
-		end
-		for _, b in ipairs(req_bands) do
-			merged_set[tostring(b):upper()] = true
-		end
-		if is_mainland_cn_plmn(cur_m.mccmnc) then
-			merged_set["N77"] = nil
-		end
-		local merged_list = {}
-		for k in pairs(merged_set) do merged_list[#merged_list + 1] = k end
-		local nr_hex = encode_nr_sa_epbseh(merged_list)
+		local restrict_mode = (body.restrictBands ~= false)
 		at_cmd("AT+ECASW=1")
-		local _, ep_changed = apply_epbseh_idempotent(nr_hex, cur_m.simReady, cur_m.radioOn)
-		if ep_changed or (cur_m.simReady and cur_m.radioOn and not cur_m.registered) then
-			ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
-			cur_m = collect_modem_cached(true)
-		end
 
-		local pref_a = tonumber(body.preferredArfcn) or 0
-		local switched_msg = "对应聚合频段组合已在基带激活"
-		if body.switchPrimary and pref_a > 0 and cur_m.simReady and cur_m.radioOn then
-			if cur_m.registered and ((tonumber(cur_m.arfcn) or 0) == pref_a or (tonumber(cur_m.bwMhz) or 0) >= 100) then
-				at_cmd("AT+EMMCHLCK=0")
-				switched_msg = string.format(
-					"聚合方案已就绪：当前已驻留 %s 频点 %d (%d MHz)，多载波协同在线",
-					tostring(cur_m.band or "5G"),
-					tonumber(cur_m.arfcn) or pref_a,
-					tonumber(cur_m.bwMhz) or 100
-				)
-			else
-				local ok_sw, rolled_back = switch_to_preferred_target(pref_a, nil, cur_m, true)
-				if ok_sw then
-					switched_msg = string.format("已激活聚合频段并优选驻留主频点 %d", pref_a)
-				elseif rolled_back then
-					switched_msg = string.format("聚合频段已激活（主频点 %d 信号弱，已自动保持最优可用基站）", pref_a)
+		if restrict_mode then
+			-- Exact band lock to the user's chosen combo (e.g. ONLY N41 for n41+n41, or ONLY N28+N41)
+			local ok_b, rolled_b, note_or_err, m_after = RF_LOCK.apply_band_restriction(req_bands, cur_m)
+			if not ok_b then
+				local scan_err = perform_cell_scan("fast")
+				send_json(200, {
+					ok = true,
+					fallback = true,
+					message = note_or_err or "所选频段组合周边无信号，已自动回退原频段",
+					scan = scan_err,
+				})
+				os.exit(0)
+			end
+			cur_m = m_after or collect_modem_cached(true)
+			local locked_str = table.concat(cur_m.nrBandsLocked or req_bands, " + ")
+			local switched_msg = string.format(
+				"频段组合已精准生效：当前仅启用 %s，已驻留 %s 频点 %d / PCI %d (%d MHz)",
+				locked_str, tostring(cur_m.band or "5G"), tonumber(cur_m.arfcn) or 0, tonumber(cur_m.pci) or 0, tonumber(cur_m.bwMhz) or 0
+			)
+			local pref_a = tonumber(body.preferredArfcn) or 0
+			if body.switchPrimary and pref_a > 0 and cur_m.simReady and cur_m.radioOn then
+				if (tonumber(cur_m.arfcn) or 0) ~= pref_a and (tonumber(cur_m.bwMhz) or 0) < 100 then
+					local ok_sw, rolled_back, pcc_live = RF_LOCK.switch_to_preferred_target(pref_a, nil, cur_m, true, 2, 11)
+					if ok_sw then
+						local ra = (pcc_live and pcc_live.arfcn) or pref_a
+						local rp = (pcc_live and pcc_live.pci) or 0
+						local rbw = (pcc_live and pcc_live.bwMhz) or 100
+						switched_msg = string.format("已精准锁定 %s 并优选驻留主频点 %d / PCI %d (%d MHz)", locked_str, ra, rp, rbw)
+					elseif rolled_back then
+						switched_msg = string.format("已精准锁定 %s（周边未搜到主频点 %d，自动保持当前最优载波）", locked_str, pref_a)
+					end
 				end
 			end
+			collect_modem_cached(true)
+			local scan_res = perform_cell_scan("fast")
+			send_json(200, {
+				ok = true,
+				message = switched_msg,
+				scan = scan_res,
+			})
+		else
+			-- Non-restrictive pre-enable (e.g. when previewing another carrier's tab)
+			local merged_set = {}
+			for _, b in ipairs(cur_m.nrBandsLocked or default_nr_bands_for_sim(cur_m.mccmnc)) do
+				merged_set[tostring(b):upper()] = true
+			end
+			for _, b in ipairs(req_bands) do
+				merged_set[tostring(b):upper()] = true
+			end
+			if is_mainland_cn_plmn(cur_m.mccmnc) then
+				merged_set["N77"] = nil
+			end
+			local merged_list = {}
+			for k in pairs(merged_set) do merged_list[#merged_list + 1] = k end
+			local nr_hex = encode_nr_sa_epbseh(merged_list)
+			local _, ep_changed = apply_epbseh_idempotent(nr_hex, cur_m.simReady, cur_m.radioOn)
+			if ep_changed or (cur_m.simReady and cur_m.radioOn and not cur_m.registered) then
+				ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
+			end
+			collect_modem_cached(true)
+			local scan_res = perform_cell_scan("fast")
+			send_json(200, {
+				ok = true,
+				message = "对应聚合频段已在基带预开启",
+				scan = scan_res,
+			})
 		end
-
-		collect_modem_cached(true)
-		local scan_res = perform_cell_scan("fast")
-		send_json(200, {
-			ok = true,
-			message = switched_msg,
-			scan = scan_res,
-		})
 
 	elseif preset == "indoor_coverage" then
 		at_cmd("AT+EMMCHLCK=0")
+		RF_LOCK.clear_cell_uci()
 		at_cmd("AT+ECASW=1")
 		apply_epbseh_idempotent(full_nr, cur_m.simReady, cur_m.radioOn)
 		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
@@ -7912,22 +8227,47 @@ elseif action == "optimize_cellular" then
 			os.exit(0)
 		end
 		local arfcn = tonumber(body.arfcn)
-		local pci = (body.pci ~= nil and tostring(body.pci) ~= "") and tonumber(body.pci) or nil
-		if not arfcn or arfcn <= 0 then
-			send_json(400, { ok = false, error = "未指定有效的目标小区频点" })
+		local has_raw_pci = (body.pci ~= nil and tostring(body.pci) ~= "")
+		local pci = has_raw_pci and tonumber(body.pci) or nil
+		local lock_type = (tonumber(body.lockType) == 0) and 0 or 2
+		local persist = (body.persist == true or body.persist == "1" or body.persist == 1)
+		local act = (tonumber(body.act) == 7) and 7 or 11
+		if not arfcn or arfcn <= 0 or (has_raw_pci and (not pci or pci < 0 or pci > 1007)) then
+			send_json(400, { ok = false, error = "未指定有效的目标小区频点或 PCI (0~1007)" })
 			os.exit(0)
 		end
-		local ok_sw, rolled_back = switch_to_preferred_target(arfcn, pci, cur_m, false)
+		local ok_sw, rolled_back, pcc_live = RF_LOCK.switch_to_preferred_target(arfcn, pci, cur_m, false, lock_type, act)
+		if ok_sw then
+			RF_LOCK.save_cell_uci(cur_m.imsi, persist, act, arfcn, pci, lock_type)
+		end
 		collect_modem_cached(true)
 		local scan_res = perform_cell_scan("fast")
 		if ok_sw then
-			send_json(200, {
-				ok = true,
-				message = pci
-					and string.format("已优选接入物理小区 PCI %d (频点 %d · %d MHz)", pci, arfcn, tonumber(scan_res.modem.bwMhz) or 60)
-					or string.format("已优选接入中心频点 %d (%d MHz)", arfcn, tonumber(scan_res.modem.bwMhz) or 60),
-				scan = scan_res,
-			})
+			local mode_label = (lock_type == 0) and "严格强锁" or "聚合兼容"
+			local persist_label = persist and " · 重启保持" or ""
+			local real_a = (pcc_live and pcc_live.arfcn) or tonumber(scan_res.modem.arfcn) or 0
+			local real_p = (pcc_live and pcc_live.pci) or tonumber(scan_res.modem.pci) or 0
+			local real_b = (pcc_live and pcc_live.band) or tostring(scan_res.modem.band or "5G")
+			local real_bw = (pcc_live and pcc_live.bwMhz) or tonumber(scan_res.modem.bwMhz) or 60
+			local drifted = (real_a > 0 and real_a ~= arfcn) or (pci ~= nil and real_p >= 0 and real_p ~= pci)
+			local msg
+			if drifted then
+				msg = string.format(
+					"已下发%s锁 (%d%s%s)，当前实测驻留 %s 频点 %d / PCI %d (%d MHz)；如需禁止基站切走请切换为「严格强锁模式」",
+					mode_label, arfcn, pci and ("/PCI " .. pci) or "", persist_label, real_b, real_a, real_p, real_bw
+				)
+			elseif pci ~= nil then
+				msg = string.format(
+					"已锁定物理小区 (%s%s)：%s 频点 %d / PCI %d (%d MHz)",
+					mode_label, persist_label, real_b, real_a, real_p, real_bw
+				)
+			else
+				msg = string.format(
+					"已仅锁频点 (%s%s)：%s 频点 %d · 自动驻留 PCI %d (%d MHz)",
+					mode_label, persist_label, real_b, real_a, real_p, real_bw
+				)
+			end
+			send_json(200, { ok = true, message = msg, scan = scan_res })
 		elseif rolled_back then
 			send_json(400, {
 				ok = false,
@@ -7935,11 +8275,12 @@ elseif action == "optimize_cellular" then
 				scan = scan_res,
 			})
 		else
-			send_json(500, { ok = false, error = "目标小区优选失败", scan = scan_res })
+			send_json(500, { ok = false, error = "目标小区锁定失败", scan = scan_res })
 		end
 
 	elseif preset == "unlock_all" then
 		at_cmd("AT+EMMCHLCK=0")
+		RF_LOCK.clear_cell_uci()
 		at_cmd("AT+ECASW=1")
 		apply_epbseh_idempotent(full_nr, cur_m.simReady, cur_m.radioOn)
 		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 12, 8)
@@ -7947,7 +8288,7 @@ elseif action == "optimize_cellular" then
 		local scan_res = perform_cell_scan("fast")
 		send_json(200, {
 			ok = true,
-			message = "已解除全部频段与小区限制，恢复基带全自动搜网与多载波寻优",
+			message = "已解除全部频段与小区锁定，恢复基带全频段自由搜网与多载波聚合",
 			scan = scan_res,
 		})
 
