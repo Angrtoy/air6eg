@@ -5144,16 +5144,17 @@ function RF_LOCK.apply_band_restriction(req_codes, cur_m)
 				if i < 8 then sleep_ms(650) end
 			end
 			-- If still parked on an excluded band or searching, perform one clean CFUN=4/1 reselection
+			-- Give cold full-band indoor search up to ~15.6s (24 * 650ms) with instant exit on first hit
 			if not ok_band then
 				at_cmd("AT+CFUN=4")
 				sleep_ms(700)
 				at_cmd("AT+CFUN=1")
-				for i = 1, 15 do
+				for i = 1, 24 do
 					if band_ready_now() then
 						ok_band = true
 						break
 					end
-					if i < 15 then sleep_ms(650) end
+					if i < 24 then sleep_ms(650) end
 				end
 			end
 		end
@@ -5254,7 +5255,7 @@ function RF_LOCK.switch_to_preferred_target(arfcn_num, pci_num, cur_modem, clear
 	sleep_ms(800)
 	at_cmd("AT+CFUN=1")
 
-	local reg_ok = (act == 11) and wait_for_nr_sa_only(14, 650) or wait_for_5g_reg(14, 650)
+	local reg_ok = (act == 11) and wait_for_nr_sa_only(20, 650) or wait_for_5g_reg(20, 650)
 	if reg_ok then
 		if clear_after_camp then
 			at_cmd("AT+EMMCHLCK=0")
@@ -5388,7 +5389,7 @@ function RF_LOCK.apply_profile(body, cur_m)
 		at_cmd("AT+CFUN=4")
 		sleep_ms(800)
 		at_cmd("AT+CFUN=1")
-		reg_ok = (act == 11) and wait_for_nr_sa_only(14, 650) or wait_for_5g_reg(14, 650)
+		reg_ok = (act == 11) and wait_for_nr_sa_only(20, 650) or wait_for_5g_reg(20, 650)
 	end
 
 	if reg_ok then
@@ -7538,7 +7539,7 @@ elseif action == "system_action" then
 		local ts_human = os.date("%Y-%m-%d %H:%M:%S")
 		local fname = string.format("air6-diag-%s-%s.air6diag", imei_tail, ts_file)
 
-		-- Read key cellular & 3GPP reject cause diagnostics safely
+		-- Read key cellular, 5G NR RF/CA & 3GPP reject cause diagnostics safely (read-only)
 		local at_qslot = trim(at_cmd("AT+QUIMSLOT?"))
 		local at_cpin = trim(at_cmd("AT+CPIN?"))
 		local at_cops = trim(at_cmd("AT+COPS?"))
@@ -7551,6 +7552,16 @@ elseif action == "system_action" then
 		local at_cesq = trim(at_cmd("AT+CESQ"))
 		local at_emmch = trim(at_cmd("AT+EMMCHLCK?"))
 		local at_edsbp = trim(at_cmd("AT+EDSBP?"))
+		local at_rf = {
+			cgmr = trim(at_cmd("AT+CGMR")),
+			epbseh = trim(at_cmd("AT+EPBSEH?")),
+			erat = trim(at_cmd("AT+ERAT?")),
+			ecasw = trim(at_cmd("AT+ECASW?")),
+			edmf64 = trim(at_cmd("AT+EDMFAPP=6,4")),
+			edmf69 = trim(at_cmd("AT+EDMFAPP=6,9")),
+			edmf610 = trim(at_cmd("AT+EDMFAPP=6,10")),
+			ecell = trim(at_cmd("AT+ECELL")),
+		}
 
 		local td = string.format("/tmp/.air6_diag_%d_%d", nixio.getpid(), math.random(10000, 99999))
 		nixio.fs.mkdir(td)
@@ -7643,6 +7654,41 @@ elseif action == "system_action" then
 				grep -E "phy_power|mt753|lan1|lan2|reset" /sys/kernel/debug/gpio 2>/dev/null
 
 				echo ""
+				echo "=== [3b] 5G NR RF / CA / N41 RUNTIME DIAGNOSTICS ==="
+				echo "--- /tmp/air6_n41_status ---"
+				cat /tmp/air6_n41_status 2>/dev/null || echo "(no /tmp/air6_n41_status)"
+				echo "--- /data/air6-nr/current & md_profile ---"
+				echo "current_symlink: $(readlink /data/air6-nr/current 2>/dev/null || echo none)"
+				ls -la /data/air6-nr/current/ 2>/dev/null
+				echo "md_profile: $(cat /data/air6-nr/current/md_profile 2>/dev/null || echo none)"
+				if [ -f /data/air6-nr/current/failure_code.bin ]; then
+					echo "failure_code.bin:"
+					hexdump -C /data/air6-nr/current/failure_code.bin 2>/dev/null
+				fi
+				echo "--- n41_native_runner verify-normal (read-only RAM check) ---"
+				if [ -x /usr/lib/air6-nr/n41_native_runner ] && [ -L /data/air6-nr/current ]; then
+					vn_out=$(/usr/lib/air6-nr/n41_native_runner verify-normal /data/air6-nr/current 2>&1)
+					vn_rc=$?
+					printf '%s\n' "$vn_out" | grep -v '^\[ccci_lib\]' | tail -n 15
+					echo "verify_normal_rc=$vn_rc"
+				else
+					echo "verify_normal: skipped (runner or current symlink absent)"
+				fi
+				echo "--- RF NVRAM & N41 asset checksums ---"
+				md5sum /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NL06_001 /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001 /data/NLCA_001_2cc /usr/lib/air6-nr/n41_derived_rx.profile /var/run/.air6_vlt/n41_native_runner 2>/dev/null
+				ls -la /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001 2>/dev/null || echo "NR11_001: absent (good)"
+				ls -la /data/air6-nr/.modem_nv_provisioned* /data/air6-nr/boot_* 2>/dev/null | head -n 30
+				echo "--- uci network.rf_lock ---"
+				uci -q show network.rf_lock 2>/dev/null || echo "(no network.rf_lock)"
+				echo "--- cell scan cache (head 2400B) ---"
+				if [ -f /tmp/air6_cell_scan_cache.json ]; then
+					head -c 2400 /tmp/air6_cell_scan_cache.json 2>/dev/null
+					echo ""
+				else
+					echo "(no cell scan cache)"
+				fi
+
+				echo ""
 				echo "=== [4] UCI NETWORK / WIRELESS / DHCP / FIREWALL (REDACTED) ==="
 				uci -q show network 2>/dev/null | sed -E "s/\.(password|key)='[^']*'/.\\1='[REDACTED]'/g"
 				echo "--- wireless ---"
@@ -7691,8 +7737,12 @@ elseif action == "system_action" then
 				"=== [3] CELLULAR MODEM / SIM / APN / 3GPP REJECT CAUSE ===",
 				mipc_dump,
 				"AT+QUIMSLOT? : " .. at_qslot:gsub("[\r\n]+", " "),
+				"AT+CGMR      : " .. at_rf.cgmr:gsub("[\r\n]+", " "),
 				"AT+CPIN?     : " .. at_cpin:gsub("[\r\n]+", " "),
 				"AT+EDSBP?    : " .. at_edsbp:gsub("[\r\n]+", " "),
+				"AT+ERAT?     : " .. at_rf.erat:gsub("[\r\n]+", " "),
+				"AT+EPBSEH?   : " .. at_rf.epbseh:gsub("[\r\n]+", " "),
+				"AT+ECASW?    : " .. at_rf.ecasw:gsub("[\r\n]+", " "),
 				"AT+COPS?     : " .. at_cops:gsub("[\r\n]+", " "),
 				"AT+CREG?     : " .. at_creg:gsub("[\r\n]+", " "),
 				"AT+CEREG?    : " .. at_cereg:gsub("[\r\n]+", " "),
@@ -7700,6 +7750,10 @@ elseif action == "system_action" then
 				"AT+CESQ      : " .. at_cesq:gsub("[\r\n]+", " "),
 				"AT+EMMCHLCK? : " .. at_emmch:gsub("[\r\n]+", " "),
 				"AT+CEER      : " .. at_ceer:gsub("[\r\n]+", " | "),
+				"AT+EDMFAPP=6,4 :\n" .. at_rf.edmf64,
+				"AT+EDMFAPP=6,9 :\n" .. at_rf.edmf69,
+				"AT+EDMFAPP=6,10 :\n" .. at_rf.edmf610,
+				"AT+ECELL :\n" .. at_rf.ecell,
 				"AT+CGDCONT?  :\n" .. at_cgd,
 				"AT+CGCONTRDP :\n" .. at_cgcontrdp,
 				"",

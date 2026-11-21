@@ -309,8 +309,10 @@ saved_erat=$(at "AT+ERAT?" 5 | awk -F, '/^\+ERAT:/ {gsub(/ /,"",$3);gsub(/ /,"",
 printf '%s\n' "$saved_erat" | grep -Eq '^[0-9]+,[0-9]+$' || saved_erat="21,128"
 
 # 2. Write modem RAM tables (n41 2496-2690 MHz + calibration + CA-81) if not yet active in modem RAM
+n41_status_file="/tmp/air6_n41_status"
 if [ -L "$state/current" ] && "$n41_bin" verify-normal "$state/current" >/dev/null 2>&1; then
     log "modem RAM tables already verified active"
+    printf 'boot=%s state=already_active verify_rc=0 carrier=%s ts=%s\n' "$boot" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
     if [ "$sbp_changed" = "1" ] || [ "$sim_changed" = "1" ]; then
         at "AT+COPS=2" 20 >/dev/null
         at "AT+ERAT=3,0" 10 >/dev/null
@@ -324,7 +326,30 @@ else
     ln -sfn "$run/native" "$state/current"
     at "AT+COPS=2" 20 >/dev/null
     at "AT+CFUN=0" 30 >/dev/null
-    if ! "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >/dev/null 2>&1; then
+    cfun_settled=0
+    for _cf in 1 2 3 4 5 6; do
+        if at "AT+CFUN?" 5 | grep -Eq '^\+CFUN: *0([^0-9]|$)'; then
+            cfun_settled=1
+            break
+        fi
+        [ "$_cf" = "3" ] && at "AT+CFUN=0" 20 >/dev/null
+        sleep 1
+    done
+    apply_rc=1
+    for _try in 1 2; do
+        if "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >/dev/null 2>&1; then
+            apply_rc=0
+            break
+        fi
+        apply_rc=$?
+        log "apply-rf-off attempt $_try failed (rc=$apply_rc cfun_settled=$cfun_settled)"
+        if [ "$_try" = "1" ]; then
+            at "AT+CFUN=0" 20 >/dev/null
+            sleep 2
+        fi
+    done
+    if [ "$apply_rc" != "0" ]; then
+        printf 'boot=%s state=apply_fail apply_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$apply_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
         log "apply-rf-off warning; restoring stock radio"
         at "AT+EMETACFG=0" 10 >/dev/null
         at "AT+CFUN=1" 30 >/dev/null
@@ -340,8 +365,10 @@ else
     "$n41_bin" refresh-ca "$run/native" >/dev/null 2>&1 || log "refresh-ca warning"
     at "AT+ERAT=$saved_erat" 10 >/dev/null
     at "AT+ESBP=1,1533,1,1" 10 >/dev/null
-    "$n41_bin" verify-normal "$run/native" >/dev/null 2>&1 || log "verify-normal warning"
+    verify_rc=0
+    "$n41_bin" verify-normal "$run/native" >/dev/null 2>&1 || { verify_rc=$?; log "verify-normal warning (rc=$verify_rc)"; }
     "$n41_bin" release-lifetime "$run/native" >/dev/null 2>&1 || true
+    printf 'boot=%s state=applied verify_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$verify_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
 fi
 
 # 3. Restore user's persistent cell lock (if enabled for this exact SIM, with 20s unreachable auto-failsafe),
