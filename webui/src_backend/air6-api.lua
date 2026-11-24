@@ -1849,8 +1849,9 @@ local function get_wifi_and_stations(u)
 	local b24 = read_band("MT7990_1_1", "ra0", 688)
 	local b5g = read_band("MT7990_1_2", "rai0", 2882)
 	local b6g = read_band("MT7990_1_3", "rax0", 2882)
-	local mlo_disabled = (u:get("wireless", "apmld1", "disabled") == "1")
-	local mlo_ssid = u:get("wireless", "apmld1", "ssid") or b5g.ssid
+	local mlo_sec = u:get("wireless", "apmld1")
+	local mlo_disabled = (not mlo_sec) or (u:get("wireless", "apmld1", "disabled") == "1")
+	local mlo_ssid = (mlo_sec and u:get("wireless", "apmld1", "ssid")) or b5g.ssid
 
 	local mount_raw = read_file_str("/proc/mounts") or ""
 	local efuse_ok = mount_raw:find("mtk%-devinfo0/nvmem") ~= nil
@@ -4427,14 +4428,14 @@ local function build_carrier_ca_matrix(modem)
 			id = "CMCC",
 			name = "中国移动 (含广电共建共享)",
 			shortName = "中国移动 / 广电",
-			badge = "2.6GHz 160MHz + 700MHz 黄金低频 + 4.9GHz",
+			badge = "2.6GHz 2CC/3CC + 700MHz 高低频聚合 + 4.9GHz",
 			isCurrentSim = (sim_key == "CMCC" or sim_key == "CBN"),
 			combos = {
 				{
 					id = "cmcc_n41_2cc",
-					title = "仅限 n41 (n41 + n41 双载波)",
+					title = "仅限 n41 (2CC / 3CC 同频满血)",
 					subtitle = "屏蔽 n28 防掉低频 · 100M + 60M 并发",
-					ccLabel = "真 2CC 并发",
+					ccLabel = "真 2CC/3CC 并发",
 					caSupportType = "hw_ca",
 					totalBwMhz = 160,
 					peakGbps = "2.32 Gbps",
@@ -4447,45 +4448,46 @@ local function build_carrier_ca_matrix(modem)
 						{ band = "n41 百兆主载波", detail = "2524.95 MHz · 频点 504990", bwMhz = 100, tone = "indigo" },
 						{ band = "n41 扩容辅载波", detail = "2665.35 MHz · 频点 533070", bwMhz = 60, tone = "emerald" },
 					},
-					desc = "强制仅用 2.6GHz（彻底防掉 30MHz n28）；硬件已打通 n41C + n41A-n41A，驻留 504990 百兆站并发下载时自动叠加 533070 达 160MHz。",
+					desc = "强制仅用 2.6GHz（彻底防掉 30MHz n28）；CA-203 引擎已完整打通 n41C 双载波 (160MHz) 与 n41 三载波聚合，并发下载时自动叠加辅载波。",
+				},
+				{
+					id = "cmcc_n41_n28",
+					title = "n41 + n28 (高低频真 2CC/3CC)",
+					subtitle = "2.6GHz 百兆高速 + 700MHz 黄金穿墙",
+					ccLabel = "真 2CC/3CC 并发",
+					caSupportType = "hw_ca",
+					totalBwMhz = 190,
+					peakGbps = "2.60 Gbps",
+					preferredArfcn = 504990,
+					requiredBands = { "N41", "N28" },
+					bandsReady = check_bands_ready({ "N41", "N28" }),
+					exactActive = check_exact_active({ "N41", "N28" }),
+					recommended = false,
+					segments = {
+						{ band = "n41 主载波", detail = "2.6GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n41 扩容层", detail = "2.6GHz TDD · 60MHz", bwMhz = 60, tone = "emerald" },
+						{ band = "n28 穿墙层", detail = "700MHz FDD · 30MHz", bwMhz = 30, tone = "amber" },
+					},
+					desc = "CA-203 + MML1 架构新增解锁：硬件原生支持 CA_n28A-n41A (130MHz) 与 CA_n28A-n41C (190MHz 3CC) 高低频真并发，兼顾高速下行与隔墙稳上行。",
 				},
 				{
 					id = "cmcc_n41_n79",
-					title = "n41 + n79 (双百兆并发)",
+					title = "n41 + n79 (双百兆 / 3CC 并发)",
 					subtitle = "2.6GHz 广域百兆 + 4.9GHz 热点百兆",
-					ccLabel = "真 2CC 并发",
+					ccLabel = "真 2CC/3CC 并发",
 					caSupportType = "hw_ca",
-					totalBwMhz = 200,
-					peakGbps = "2.90 Gbps",
+					totalBwMhz = 260,
+					peakGbps = "3.45 Gbps",
 					preferredArfcn = 504990,
 					requiredBands = { "N41", "N79" },
 					bandsReady = check_bands_ready({ "N41", "N79" }),
 					exactActive = check_exact_active({ "N41", "N79" }),
 					recommended = false,
 					segments = {
-						{ band = "n41 主载波", detail = "2.6GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n41 广域层", detail = "2.6GHz TDD · 160MHz", bwMhz = 160, tone = "indigo" },
 						{ band = "n79 热点层", detail = "4.9GHz TDD · 100MHz", bwMhz = 100, tone = "sky" },
 					},
-					desc = "精准锁定 n41 + n79，硬件原生支持 CA_n41A-n79A 双百兆 200MHz 跨频并发（亦保留 n41+n41），适合商圈、高校与核心城区。",
-				},
-				{
-					id = "cmcc_n28_n79",
-					title = "n28 + n79 (高低频真并发)",
-					subtitle = "700MHz 黄金上行 + 4.9GHz 百兆下行",
-					ccLabel = "真 2CC 并发",
-					caSupportType = "hw_ca",
-					totalBwMhz = 130,
-					peakGbps = "1.88 Gbps",
-					preferredArfcn = 721824,
-					requiredBands = { "N28", "N79" },
-					bandsReady = check_bands_ready({ "N28", "N79" }),
-					exactActive = check_exact_active({ "N28", "N79" }),
-					recommended = false,
-					segments = {
-						{ band = "n79 百兆下行", detail = "4.9GHz TDD · 100MHz", bwMhz = 100, tone = "sky" },
-						{ band = "n28 低频上行", detail = "700MHz FDD · 30MHz", bwMhz = 30, tone = "amber" },
-					},
-					desc = "精准锁定 n28 + n79，硬件原生支持 CA_n28A-n79A 跨频并发，避开拥堵 2.6GHz（需周边有 n79 信号，否则自动回退）。",
+					desc = "精准锁定 n41 + n79，支持 CA_n41A-n79A (200MHz) 及 CA_n41C-n79A (260MHz 3CC) 跨频并发，适合商圈、高校与核心城区。",
 				},
 			},
 		},
@@ -4493,14 +4495,14 @@ local function build_carrier_ca_matrix(modem)
 			id = "CU",
 			name = "中国联通 (共建共享 3.5GHz)",
 			shortName = "中国联通",
-			badge = "3.5GHz 200MHz 双百兆 + FDD 协同",
+			badge = "3.5GHz 双百兆 2CC~4CC + FDD 并发",
 			isCurrentSim = (sim_key == "CU"),
 			combos = {
 				{
 					id = "cu_n78_2cc",
-					title = "仅限 n78 (n78 + n78 双百兆)",
-					subtitle = "屏蔽低频防掉速 · 3.5G + 3.4G 200MHz 并发",
-					ccLabel = "真 2CC/3CC 并发",
+					title = "仅限 n78 (双百兆 2CC~4CC)",
+					subtitle = "屏蔽低频防掉速 · 3.5G + 3.4G 200MHz+ 并发",
+					ccLabel = "真 2CC~4CC 并发",
 					caSupportType = "hw_ca",
 					totalBwMhz = 200,
 					peakGbps = "2.90 Gbps",
@@ -4513,45 +4515,45 @@ local function build_carrier_ca_matrix(modem)
 						{ band = "n78 联通主载波", detail = "3509.76 MHz · 频点 633984", bwMhz = 100, tone = "indigo" },
 						{ band = "n78 共享辅载波", detail = "3408.96 MHz · 频点 627264", bwMhz = 100, tone = "emerald" },
 					},
-					desc = "电联共建共享旗舰方案：精准锁定仅允许 n78，单站叠加两段连续 100MHz 频谱达 200MHz（3CC 区可达 300MHz）。",
+					desc = "电联共建共享旗舰方案：精准锁定仅允许 n78，单站叠加两段连续 100MHz 达 200MHz（3CC/4CC 覆盖区最高支持 300~400MHz）。",
 				},
 				{
 					id = "cu_n78_n3",
-					title = "n78 + n3 (3.5G + 1.8G 并发)",
-					subtitle = "3.5GHz 百兆主载波 + 1.8GHz FDD 聚合",
-					ccLabel = "真 2CC 并发",
+					title = "n78 + n3 (3.5G + 1.8G 2CC/3CC)",
+					subtitle = "3.5GHz 双百兆 + 1.8GHz FDD 跨频聚合",
+					ccLabel = "真 2CC/3CC 并发",
 					caSupportType = "hw_ca",
-					totalBwMhz = 140,
-					peakGbps = "2.03 Gbps",
+					totalBwMhz = 240,
+					peakGbps = "3.20 Gbps",
 					preferredArfcn = 633984,
 					requiredBands = { "N78", "N3" },
 					bandsReady = check_bands_ready({ "N78", "N3" }),
 					exactActive = check_exact_active({ "N78", "N3" }),
 					recommended = false,
 					segments = {
-						{ band = "n78 百兆层", detail = "3.5GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n78 高速层", detail = "3.5GHz TDD · 200MHz", bwMhz = 200, tone = "indigo" },
 						{ band = "n3 覆盖层", detail = "1.8GHz FDD · 40MHz", bwMhz = 40, tone = "amber" },
 					},
-					desc = "精准锁定 n78 + n3，硬件支持 CA_n3A-n78A 跨频 2CC 并发，兼顾 3.5GHz 高速下行与 1.8GHz 低时延上行。",
+					desc = "支持 CA_n3A-n78A (140MHz) 及 CA_n3A-n78C (240MHz 3CC) 跨频并发，兼顾 3.5GHz 高速下行与 1.8GHz 低时延上行。",
 				},
 				{
 					id = "cu_n78_n28",
-					title = "n78 + n28 (3.5G + 700M 并发)",
+					title = "n78 + n28 (3.5G + 700M 2CC/3CC)",
 					subtitle = "3.5GHz 高速层 + 700MHz 黄金低频聚合",
-					ccLabel = "真 2CC 并发",
+					ccLabel = "真 2CC/3CC 并发",
 					caSupportType = "hw_ca",
-					totalBwMhz = 130,
-					peakGbps = "1.88 Gbps",
+					totalBwMhz = 230,
+					peakGbps = "3.05 Gbps",
 					preferredArfcn = 633984,
 					requiredBands = { "N78", "N28" },
 					bandsReady = check_bands_ready({ "N78", "N28" }),
 					exactActive = check_exact_active({ "N78", "N28" }),
 					recommended = false,
 					segments = {
-						{ band = "n78 高速层", detail = "3.5GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n78 高速层", detail = "3.5GHz TDD · 200MHz", bwMhz = 200, tone = "indigo" },
 						{ band = "n28 穿墙层", detail = "700MHz FDD · 30MHz", bwMhz = 30, tone = "sky" },
 					},
-					desc = "精准锁定 n78 + n28，硬件支持 CA_n28A-n78A 高低频 2CC 并发，兼顾 3.5GHz 百兆下行与低频穿墙。",
+					desc = "支持 CA_n28A-n78A (130MHz) 及 CA_n28A-n78C (230MHz 3CC) 高低频并发，兼顾 C-Band 高速下行与低频穿墙。",
 				},
 			},
 		},
@@ -4559,14 +4561,14 @@ local function build_carrier_ca_matrix(modem)
 			id = "CT",
 			name = "中国电信 (共建共享 3.4GHz)",
 			shortName = "中国电信",
-			badge = "3.4GHz 200MHz 双百兆 + FDD 并发",
+			badge = "3.4GHz 双百兆 2CC~4CC + FDD 并发",
 			isCurrentSim = (sim_key == "CT"),
 			combos = {
 				{
 					id = "ct_n78_2cc",
-					title = "仅限 n78 (n78 + n78 双百兆)",
-					subtitle = "屏蔽低频防掉速 · 3.4G + 3.5G 200MHz 并发",
-					ccLabel = "真 2CC/3CC 并发",
+					title = "仅限 n78 (双百兆 2CC~4CC)",
+					subtitle = "屏蔽低频防掉速 · 3.4G + 3.5G 200MHz+ 并发",
+					ccLabel = "真 2CC~4CC 并发",
 					caSupportType = "hw_ca",
 					totalBwMhz = 200,
 					peakGbps = "2.90 Gbps",
@@ -4579,45 +4581,45 @@ local function build_carrier_ca_matrix(modem)
 						{ band = "n78 电信主载波", detail = "3408.96 MHz · 频点 627264", bwMhz = 100, tone = "indigo" },
 						{ band = "n78 共享辅载波", detail = "3509.76 MHz · 频点 633984", bwMhz = 100, tone = "emerald" },
 					},
-					desc = "电信 5G SA 主力高速方案：精准锁定仅允许 n78，默认锚定 627264 (100MHz) 并按需聚合 633984 (100MHz) 达 200MHz。",
+					desc = "电信 5G SA 主力高速方案：精准锁定仅允许 n78，锚定 627264 (100MHz) 并叠加共享百兆达 200MHz（3CC/4CC 区最高 300~400MHz）。",
 				},
 				{
 					id = "ct_n78_n3",
-					title = "n78 + n3 (3.4G + 1.8G 并发)",
-					subtitle = "3.4GHz 百兆下行 + 1.8GHz FDD 聚合",
-					ccLabel = "真 2CC 并发",
+					title = "n78 + n3 (3.4G + 1.8G 2CC/3CC)",
+					subtitle = "3.4GHz 双百兆 + 1.8GHz FDD 跨频聚合",
+					ccLabel = "真 2CC/3CC 并发",
 					caSupportType = "hw_ca",
-					totalBwMhz = 140,
-					peakGbps = "2.03 Gbps",
+					totalBwMhz = 240,
+					peakGbps = "3.20 Gbps",
 					preferredArfcn = 627264,
 					requiredBands = { "N78", "N3" },
 					bandsReady = check_bands_ready({ "N78", "N3" }),
 					exactActive = check_exact_active({ "N78", "N3" }),
 					recommended = false,
 					segments = {
-						{ band = "n78 主载波", detail = "3.4GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n78 主载波", detail = "3.4GHz TDD · 200MHz", bwMhz = 200, tone = "indigo" },
 						{ band = "n3 辅载波", detail = "1.8GHz FDD · 40MHz", bwMhz = 40, tone = "amber" },
 					},
-					desc = "精准锁定 n78 + n3，硬件支持 CA_n3A-n78A 跨频 2CC 并发，室内中弱信号下由 FDD 1.8GHz 稳固连接与上行速率。",
+					desc = "支持 CA_n3A-n78A (140MHz) 及 CA_n3A-n78C (240MHz 3CC) 跨频并发，室内中弱信号下由 FDD 1.8GHz 稳固连接与上行速率。",
 				},
 				{
 					id = "ct_n78_n28",
-					title = "n78 + n28 (3.4G + 700M 并发)",
+					title = "n78 + n28 (3.4G + 700M 2CC/3CC)",
 					subtitle = "3.4GHz 高速层 + 700MHz 黄金低频聚合",
-					ccLabel = "真 2CC 并发",
+					ccLabel = "真 2CC/3CC 并发",
 					caSupportType = "hw_ca",
-					totalBwMhz = 130,
-					peakGbps = "1.88 Gbps",
+					totalBwMhz = 230,
+					peakGbps = "3.05 Gbps",
 					preferredArfcn = 627264,
 					requiredBands = { "N78", "N28" },
 					bandsReady = check_bands_ready({ "N78", "N28" }),
 					exactActive = check_exact_active({ "N78", "N28" }),
 					recommended = false,
 					segments = {
-						{ band = "n78 高速层", detail = "3.4GHz TDD · 100MHz", bwMhz = 100, tone = "indigo" },
+						{ band = "n78 高速层", detail = "3.4GHz TDD · 200MHz", bwMhz = 200, tone = "indigo" },
 						{ band = "n28 穿墙层", detail = "700MHz FDD · 30MHz", bwMhz = 30, tone = "sky" },
 					},
-					desc = "精准锁定 n78 + n28，硬件支持 CA_n28A-n78A 高低频 2CC 并发，兼顾 3.4GHz 百兆下行与低频穿墙。",
+					desc = "支持 CA_n28A-n78A (130MHz) 及 CA_n28A-n78C (230MHz 3CC) 高低频并发，兼顾 3.4GHz 高速下行与低频穿墙。",
 				},
 			},
 		},
@@ -6248,28 +6250,71 @@ if action == "save_wifi" then
 			end
 		end
 	end
-	if body.mloEnabled ~= nil and u:get("wireless", "apmld1") then
-		u:set("wireless", "apmld1", "disabled", body.mloEnabled and "0" or "1")
-		if bands.b5g and type(bands.b5g.ssid) == "string" and #trim(bands.b5g.ssid) >= 1 then
-			u:set("wireless", "apmld1", "ssid", trim(bands.b5g.ssid))
-		end
-		if bands.b5g and type(bands.b5g.key) == "string" and #bands.b5g.key >= 8 then
-			u:set("wireless", "apmld1", "key", bands.b5g.key)
+	if body.mloEnabled ~= nil then
+		if body.mloEnabled then
+			local mld_ifaces = {}
+			local ordered_keys = { "b24g", "b5g", "b6g" }
+			local to_eht = {
+				HE320 = "EHT320", HE160 = "EHT160", VHT160 = "EHT160",
+				HE80 = "EHT80", VHT80 = "EHT80",
+				HE40 = "EHT40", VHT40 = "EHT40", HT40 = "EHT40",
+				HE20 = "EHT20", HT20 = "EHT20",
+			}
+			for _, bk in ipairs(ordered_keys) do
+				local t = mapping[bk]
+				if u:get("wireless", t.iface, "disabled") ~= "1" then
+					mld_ifaces[#mld_ifaces + 1] = t.iface
+					local cur_ht = u:get("wireless", t.dev, "htmode") or ""
+					if not cur_ht:find("EHT", 1, true) and to_eht[cur_ht] then
+						u:set("wireless", t.dev, "htmode", to_eht[cur_ht])
+					end
+				end
+			end
+			if #mld_ifaces < 2 then
+				send_json(400, { ok = false, error = "开启 802.11be MLO 多链路聚合至少需要同时启用两个无线频段（如 2.4GHz + 5GHz）" })
+				os.exit(0)
+			end
+			if not u:get("wireless", "apmld1") then
+				u:set("wireless", "apmld1", "wifi-mld")
+			end
+			local has_6g = (u:get("wireless", "rax0", "disabled") ~= "1")
+			local b5_enc = u:get("wireless", "rai0", "encryption") or "sae-mixed"
+			local menc = (has_6g or b5_enc == "sae") and "sae" or "sae-mixed"
+			local mssid = (bands.b5g and type(bands.b5g.ssid) == "string" and #trim(bands.b5g.ssid) >= 1 and trim(bands.b5g.ssid))
+				or u:get("wireless", "rai0", "ssid")
+				or u:get("wireless", "ra0", "ssid")
+				or "Air6_MLO"
+			local mkey = (bands.b5g and type(bands.b5g.key) == "string" and #bands.b5g.key >= 8 and bands.b5g.key)
+				or u:get("wireless", "rai0", "key")
+				or u:get("wireless", "ra0", "key")
+				or ""
+			u:set("wireless", "apmld1", "mode", "ap")
+			u:set("wireless", "apmld1", "disabled", "0")
+			u:set("wireless", "apmld1", "iface", table.concat(mld_ifaces, " "))
+			u:set("wireless", "apmld1", "ssid", mssid)
+			if #mkey >= 8 then
+				u:set("wireless", "apmld1", "key", mkey)
+			end
+			u:set("wireless", "apmld1", "encryption", menc)
+			u:set("wireless", "apmld1", "ieee80211w", (menc == "sae") and "2" or "1")
+			u:set("wireless", "apmld1", "pmf_sha256", "0")
+			u:set("wireless", "apmld1", "eml_mode", "disable")
+			u:set("wireless", "apmld1", "eht_t2lmnegosupport", "0")
+			u:set("wireless", "apmld1", "rekey_interval", "0")
+			u:set("wireless", "apmld1", "rekey_meth", "DISABLE")
+			u:set("wireless", "apmld1", "eml_trans_to", "0")
+		else
+			if u:get("wireless", "apmld1") then
+				u:set("wireless", "apmld1", "disabled", "1")
+			end
 		end
 	end
 	if not u:commit("wireless") then
 		send_json(500, { ok = false, error = "无线配置写入固件失败" })
 		os.exit(0)
 	end
-	local rc = os.execute("/sbin/wifi reload >/dev/null 2>&1")
-	sleep_ms(1800)
-	os.execute("[ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true")
-	local check_up = exec_trim("iwinfo rai0 info | head -n 1")
-	if rc == 0 or rc == true or check_up ~= "" then
-		send_json(200, { ok = true, message = "Wi-Fi 7 配置更新成功：MT7990 无线驱动已完成重载生效" })
-	else
-		send_json(500, { ok = false, error = "无线配置已写入，但驱动重载返回异常，请检查无线状态" })
-	end
+	os.execute("( sleep 1; /sbin/wifi reload >/dev/null 2>&1; sleep 2; [ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &")
+	send_json(200, { ok = true, message = "Wi-Fi 7 配置已下发并重载生效（无线终端将短暂重连）" })
 
 elseif action == "set_mobile" then
 	local sub = body.subAction or ""

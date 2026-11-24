@@ -5,7 +5,7 @@
 #  - Full 4-carrier (CMCC / CU / CT / CBN 广电) + HK/MO/TW/JP/Global SIM auto-APN & EDSBP
 #  - Excludes N77 on Mainland China (460xx) SIMs so 3.3-3.8GHz C-band always resolves to N78
 #  - Preserves user manual enterprise APN on the same SIM; auto-switches on SIM swap
-#  - Writes modem RAM tables (n41 2496-2690 MHz + PA100 + CA-81) once per modem boot
+#  - Writes modem RAM tables (n41 2496-2690 MHz + PA100 + CA-203 + MML1) once per modem boot
 set -u
 umask 077
 base=/usr/lib/air6-nr
@@ -279,8 +279,27 @@ else
     fi
 fi
 
-# 1d. Always enforce 2CC NLCA_001 & remove SoftBank 1CC/SML locks after ccci_fsd boot restore
+# 1d. Always enforce patched NL06_001, 2CC NLCA_001 & remove SoftBank 1CC/SML locks after ccci_fsd boot restore
 rm -f /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/D2A0* /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001
+if [ -f /data/NL06_001_patched ] && [ -d /mnt/vendor/nvdata/md/NVRAM/CALIBRAT ]; then
+    nl06_src_md5=$(md5sum /data/NL06_001_patched 2>/dev/null | awk '{print $1}')
+    nl06_cur_md5=$(md5sum /mnt/vendor/nvdata/md/NVRAM/CALIBRAT/NL06_001 2>/dev/null | awk '{print $1}')
+    if [ -n "$nl06_src_md5" ] && [ "$nl06_cur_md5" != "$nl06_src_md5" ]; then
+        cp -f /data/NL06_001_patched /mnt/vendor/nvdata/md/NVRAM/CALIBRAT/NL06_001
+        chmod 644 /mnt/vendor/nvdata/md/NVRAM/CALIBRAT/NL06_001
+        sync
+        log "restored CALIBRAT/NL06_001 ($nl06_cur_md5 -> $nl06_src_md5); reloading MD1 NVRAM"
+        at "AT+CFUN=1,1" 8 >/dev/null || true
+        _mi=0
+        while [ "$_mi" -lt 22 ]; do
+            sleep 1
+            _mi=$((_mi + 1))
+            [ "$_mi" -ge 6 ] && grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null && break
+        done
+        sleep 2
+        wait_sim 30 || true
+    fi
+fi
 if [ -f /data/NLCA_001_2cc ] && [ -d /mnt/vendor/nvdata/md/NVRAM/NVD_DATA ]; then
     cp -f /data/NLCA_001_2cc /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001
     chmod 644 /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001
@@ -308,11 +327,12 @@ fi
 saved_erat=$(at "AT+ERAT?" 5 | awk -F, '/^\+ERAT:/ {gsub(/ /,"",$3);gsub(/ /,"",$4);print $3 "," $4}')
 printf '%s\n' "$saved_erat" | grep -Eq '^[0-9]+,[0-9]+$' || saved_erat="21,128"
 
-# 2. Write modem RAM tables (n41 2496-2690 MHz + calibration + CA-81) if not yet active in modem RAM
+# 2. Write modem RAM tables (n41 2496-2690 MHz + calibration + CA-203 + MML1) if not yet active in modem RAM
 n41_status_file="/tmp/air6_n41_status"
 if [ -L "$state/current" ] && "$n41_bin" verify-normal "$state/current" >/dev/null 2>&1; then
-    log "modem RAM tables already verified active"
-    printf 'boot=%s state=already_active verify_rc=0 carrier=%s ts=%s\n' "$boot" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
+    md_prof=$(tr -d '\000\r\n' <"$state/current/md_profile" 2>/dev/null || echo "auto")
+    log "modem RAM tables already verified active ($md_prof, CA-203 + MML1)"
+    printf 'boot=%s state=already_active arch=CA203_MML1 profile=%s verify_rc=0 carrier=%s ts=%s\n' "$boot" "$md_prof" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
     if [ "$sbp_changed" = "1" ] || [ "$sim_changed" = "1" ]; then
         at "AT+COPS=2" 20 >/dev/null
         at "AT+ERAT=3,0" 10 >/dev/null
@@ -320,6 +340,17 @@ if [ -L "$state/current" ] && "$n41_bin" verify-normal "$state/current" >/dev/nu
         at "AT+ERAT=$saved_erat" 10 >/dev/null
         at "AT+ESBP=1,1533,1,1" 10 >/dev/null
     fi
+elif [ -L "$state/current" ] && [ -f "$state/current/accepted.bin" ] && "$n41_bin" upgrade-ca "$state/current" >/dev/null 2>&1; then
+    md_prof=$(tr -d '\000\r\n' <"$state/current/md_profile" 2>/dev/null || echo "auto")
+    log "upgraded active modem RAM tables in-place to CA-203 + MML1 ($md_prof)"
+    at "AT+COPS=2" 20 >/dev/null
+    at "AT+ERAT=3,0" 10 >/dev/null
+    "$n41_bin" refresh-ca "$state/current" >/dev/null 2>&1 || log "refresh-ca warning"
+    at "AT+ERAT=$saved_erat" 10 >/dev/null
+    at "AT+ESBP=1,1533,1,1" 10 >/dev/null
+    verify_rc=0
+    "$n41_bin" verify-normal "$state/current" >/dev/null 2>&1 || verify_rc=$?
+    printf 'boot=%s state=upgraded arch=CA203_MML1 profile=%s verify_rc=%s carrier=%s ts=%s\n' "$boot" "$md_prof" "$verify_rc" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
 else
     mkdir -p "$run"
     rm -rf "$run/native" "$run/native.log"
@@ -349,7 +380,7 @@ else
         fi
     done
     if [ "$apply_rc" != "0" ]; then
-        printf 'boot=%s state=apply_fail apply_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$apply_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
+        printf 'boot=%s state=apply_fail arch=CA203_MML1 apply_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$apply_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
         log "apply-rf-off warning; restoring stock radio"
         at "AT+EMETACFG=0" 10 >/dev/null
         at "AT+CFUN=1" 30 >/dev/null
@@ -368,7 +399,8 @@ else
     verify_rc=0
     "$n41_bin" verify-normal "$run/native" >/dev/null 2>&1 || { verify_rc=$?; log "verify-normal warning (rc=$verify_rc)"; }
     "$n41_bin" release-lifetime "$run/native" >/dev/null 2>&1 || true
-    printf 'boot=%s state=applied verify_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$verify_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
+    md_prof=$(tr -d '\000\r\n' <"$run/native/md_profile" 2>/dev/null || echo "auto")
+    printf 'boot=%s state=applied arch=CA203_MML1 profile=%s verify_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$md_prof" "$verify_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
 fi
 
 # 3. Restore user's persistent cell lock (if enabled for this exact SIM, with 20s unreachable auto-failsafe),

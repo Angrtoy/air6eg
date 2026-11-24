@@ -11,18 +11,31 @@
 #   sim    : green = SIM ready/cfun1, red otherwise   (mipc_wan_cli --show_sim_status)
 #   lte    : red = not registered, green = 4G, blue = 5G (mipc_wan_cli --nw_show_register_rat)
 #   lan1/2 : down -> off, 100M -> red, 1000M+ -> green
+#
+# 灯的驱动方式: 每组一个独立轮询循环, 周期可在 LuCI 逐项配置
+#   LAN1/2  : lan_interval  默认 3s - 端口状态只在交换机寄存器里, 只能轮询
+#   wifi    : wifi_interval 默认 5s
+#   sim     : sim_interval  默认 5s - modem 的 ubus 主动上报实测不可靠
+#   lte     : lte_interval  默认 5s - 同上
+#   level   : 信号强度 3 格指示 (随 lte_interval 轮询 mipc_wan_cli --nw_get_signal)
+#   power/status: 开机静态设置(本脚本)
+# 每组还可用 led_status 里的开关单独关掉。
+# sysfs 只在状态变化时写(led_apply 内部有缓存比较)。
 
 LEDS=/sys/class/leds
 CACHE=/tmp/.led_status
 
 mkdir -p "$CACHE" 2>/dev/null
 
+# 各指示灯组的开关(/etc/config/led_status, 每项 1=参与指示, 0=不用该灯)。
+# 关掉的组会被显式熄灭并跳过更新 —— 也就是"不使用该灯做状态显示"。
 led_flag() {
 	local v
 	v=$(uci -q get "led_status.config.$1" 2>/dev/null)
 	[ "$v" = "0" ] && echo 0 || echo 1
 }
 
+# 扫描周期(秒), 每组独立配置; 非法/缺失时用默认值。
 led_num() {
 	local v
 	v=$(uci -q get "led_status.config.$1" 2>/dev/null)
@@ -38,7 +51,10 @@ EN_LTE=$(led_flag lte)
 EN_LAN=$(led_flag lan)
 EN_POWER=$(led_flag power)
 EN_STATUS=$(led_flag status)
+EN_LEVEL=$(led_flag level)
 
+# 旧脚本用的是 aw9523:<group>:<color>, 但 DTS/驱动最终注册到 sysfs 的
+# label 是 <group>_<color>。这里统一映射, 避免所有调用点各自维护两套名字。
 led_sysfs() {
 	case "$1" in
 		aw9523:power:red)   echo power_red ;;
@@ -64,6 +80,7 @@ led_sysfs() {
 	esac
 }
 
+# led_apply <name> <off|on|blink:ON_MS:OFF_MS>
 led_apply() {
 	local name spec="$2" cur f rest on off max
 
@@ -71,6 +88,8 @@ led_apply() {
 	[ -e "$LEDS/$name/brightness" ] || return 0
 
 	f="$CACHE/$name"
+	# 首次运行时缓存文件还不存在; 注意不能靠 `read < f 2>/dev/null` 消音 ——
+	# 重定向是从左到右处理的, 报错发生在 2>/dev/null 生效之前。先判存在。
 	[ -f "$f" ] && read -r cur < "$f"
 	[ "$cur" = "$spec" ] && return 0
 	echo "$spec" > "$f"
@@ -106,6 +125,8 @@ iface_up() {
 	[ "$st" = "up" ]
 }
 
+# WPS 闪烁已移除: 驱动不提供事件源, 查询工具在这套固件里也不存在。
+
 wifi_update() {
 	local g=0 b=0 any=0
 
@@ -116,9 +137,9 @@ wifi_update() {
 		return
 	fi
 
-	iface_up ra0  && { any=1; g=1; }
-	iface_up rai0 && { any=1; g=1; }
-	iface_up rax0 && { any=1; b=1; }
+	iface_up ra0  && { any=1; g=1; }	# 2.4G
+	iface_up rai0 && { any=1; g=1; }	# 5G
+	iface_up rax0 && { any=1; b=1; }	# 6G
 
 	if [ "$any" = "0" ]; then
 		led_apply "aw9523:wifi:green" off
@@ -131,28 +152,37 @@ wifi_update() {
 	fi
 }
 
-# Check a list of candidate switch ports so boards wiring LAN1/LAN2 to Port 1/2
-# OR Port 0/3/4 all drive front-panel LAN1/LAN2 LEDs accurately.
-lan_port_multi() {
-	local ports="$1" green="$2" red="$3" swport out spd
+# LAN port LEDs driven by link speed, like the factory (Down / Up(100) / Up(1000)):
+#   down -> both off, 100M -> red on, 1000M and above -> green on
+#
+# 状态取自**交换机的端口**, 不能读 eth0.1/eth0.2: 那两个只是 eth0 上的 VLAN,
+# 实测 carrier 恒为 1、speed 恒为 2500(CPU 口的速度), 与插不插网线无关 ——
+# 之前就是因此绿灯常亮、插拔无反应。
+# MT7531 驱动实现了 swconfig(mt753x_swconfig.c 的 .get_port_link, 内核
+# CONFIG_SWCONFIG=y), 输出形如:
+#   Port 1:
+#       link: port:1 link:down
+#       link: port:1 link:up speed:1000baseT full-duplex
+# 端口号按物理口排: 1 = LAN1, 2 = LAN2(若实际相反, 交换这两个数字即可)。
+lan_port() {
+	local swport="$1" green="$2" red="$3" out spd
 
-	for swport in $ports; do
-		out=$(swconfig dev switch0 port "$swport" get link 2>/dev/null)
-		if echo "$out" | grep -q 'link:up'; then
-			spd=$(echo "$out" | sed -n 's/.*speed:\([0-9]*\)baseT.*/\1/p' | head -1)
-			if [ "${spd:-0}" -ge 1000 ] 2>/dev/null; then
-				led_apply "$green" on
-				led_apply "$red" off
-			else
-				led_apply "$green" off
-				led_apply "$red" on
-			fi
-			return
-		fi
-	done
+	out=$(swconfig dev switch0 port "$swport" show 2>/dev/null)
 
-	led_apply "$green" off
-	led_apply "$red" off
+	if ! echo "$out" | grep -q 'link:up'; then
+		led_apply "$green" off
+		led_apply "$red" off
+		return
+	fi
+
+	spd=$(echo "$out" | sed -n 's/.*speed:\([0-9]*\)baseT.*/\1/p' | head -1)
+	if [ "${spd:-0}" -ge 1000 ] 2>/dev/null; then
+		led_apply "$green" on
+		led_apply "$red" off
+	else
+		led_apply "$green" off
+		led_apply "$red" on
+	fi
 }
 
 lan_update() {
@@ -164,8 +194,8 @@ lan_update() {
 		return
 	fi
 
-	lan_port_multi "1 0 3" lan1_green lan1_red
-	lan_port_multi "2 4" lan2_green lan2_red
+	lan_port 1 lan1_green lan1_red
+	lan_port 2 lan2_green lan2_red
 }
 
 sim_update() {
@@ -177,6 +207,14 @@ sim_update() {
 		return
 	fi
 
+	# start.sh 执行基带初始化/META 注入期间避让 ttyCMIPC6 端口
+	[ -d /tmp/air6-nr-worker.lock ] && return
+
+	# 必须用**长选项**: 短选项 -G 在 getopt 串里是 `G:`(必带参数), 但源码只在
+	# argc==3 时才走 atoi(argv[2]) —— 实测 `-G` 报 "option requires an argument",
+	# `-G 0` 则**什么都不输出**(两条路径都不对), 只有长选项
+	# `--show_sim_status` 会走 argc==2 分支并打印状态。
+	# 输出形如 MIPC_SIM_STATUS_READY / _COMPLETE_READY / _NOT_INSERT ...
 	out=$(mipc_wan_cli --show_sim_status 2>/dev/null)
 	if echo "$out" | grep -qE 'READY|CFUN[[:space:]]*1|RADIO_STATE_ON'; then
 		led_apply "aw9523:sim:green" on
@@ -187,34 +225,87 @@ sim_update() {
 	fi
 }
 
-lte_update() {
-	local out
+modem_leds_update() {
+	local sig_out rat_out rat="" rsrp=""
 
 	if [ "$EN_LTE" != "1" ]; then
 		led_apply "aw9523:lte:red" off
 		led_apply "aw9523:lte:green" off
 		led_apply "aw9523:lte:blue" off
-		return
+	fi
+	if [ "$EN_LEVEL" != "1" ]; then
+		led_apply "aw9523:level:red" off
+		led_apply "aw9523:level:1" off
+		led_apply "aw9523:level:2" off
+		led_apply "aw9523:level:3" off
+	fi
+	[ "$EN_LTE" != "1" ] && [ "$EN_LEVEL" != "1" ] && return
+
+	# start.sh 执行基带初始化/META 注入期间避让 ttyCMIPC6 端口
+	[ -d /tmp/air6-nr-worker.lock ] && return
+
+	# 单次调用 `--nw_get_signal` 同时拿到 RAT 与 RSRP ("RAT 5G, RSRP=-86"),
+	# 将 ttyCMIPC6 打开频次减半并保证 lte 灯与顶部 3 颗 level 信号灯严格同步。
+	sig_out=$(mipc_wan_cli --nw_get_signal 2>/dev/null)
+	if echo "$sig_out" | grep -q 'RAT 5G'; then
+		rat="5G"
+	elif echo "$sig_out" | grep -q 'RAT 4G'; then
+		rat="4G"
+	else
+		rat_out=$(mipc_wan_cli --nw_show_register_rat 2>/dev/null)
+		if echo "$rat_out" | grep -q 'registered: 5G'; then
+			rat="5G"
+		elif echo "$rat_out" | grep -q 'registered: 4G'; then
+			rat="4G"
+		fi
 	fi
 
-	out=$(mipc_wan_cli --nw_show_register_rat 2>/dev/null)
+	if [ "$EN_LTE" = "1" ]; then
+		if [ "$rat" = "5G" ]; then
+			led_apply "aw9523:lte:red" off; led_apply "aw9523:lte:green" off; led_apply "aw9523:lte:blue" on
+		elif [ "$rat" = "4G" ]; then
+			led_apply "aw9523:lte:red" off; led_apply "aw9523:lte:green" on; led_apply "aw9523:lte:blue" off
+		else
+			led_apply "aw9523:lte:red" on; led_apply "aw9523:lte:green" off; led_apply "aw9523:lte:blue" off
+		fi
+	fi
 
-	if echo "$out" | grep -q 'registered: 5G'; then
-		led_apply "aw9523:lte:red" off; led_apply "aw9523:lte:green" off; led_apply "aw9523:lte:blue" on
-	elif echo "$out" | grep -q 'registered: 4G'; then
-		led_apply "aw9523:lte:red" off; led_apply "aw9523:lte:green" on; led_apply "aw9523:lte:blue" off
-	else
-		led_apply "aw9523:lte:red" on; led_apply "aw9523:lte:green" off; led_apply "aw9523:lte:blue" off
+	if [ "$EN_LEVEL" = "1" ]; then
+		rsrp=$(echo "$sig_out" | sed -n 's/.*RSRP=\(-*[0-9][0-9]*\).*/\1/p' | head -1)
+		if [ -z "$rat" ] || [ -z "$rsrp" ] || [ "$rsrp" -le -140 ] 2>/dev/null || [ "$rsrp" -ge 0 ] 2>/dev/null; then
+			led_apply "aw9523:level:red" on
+			led_apply "aw9523:level:1" off
+			led_apply "aw9523:level:2" off
+			led_apply "aw9523:level:3" off
+		elif [ "$rsrp" -ge -95 ] 2>/dev/null; then
+			led_apply "aw9523:level:red" off
+			led_apply "aw9523:level:1" on
+			led_apply "aw9523:level:2" on
+			led_apply "aw9523:level:3" on
+		elif [ "$rsrp" -ge -108 ] 2>/dev/null; then
+			led_apply "aw9523:level:red" off
+			led_apply "aw9523:level:1" on
+			led_apply "aw9523:level:2" on
+			led_apply "aw9523:level:3" off
+		else
+			led_apply "aw9523:level:red" off
+			led_apply "aw9523:level:1" on
+			led_apply "aw9523:level:2" off
+			led_apply "aw9523:level:3" off
+		fi
 	fi
 }
 
 case "$1" in
 	boot)
+		# 开机先点红灯(此阶段还没有 /etc/config, 只认是否被显式关掉)
 		[ "$EN_POWER" = "1" ] && led_apply "aw9523:power:red" on
 		led_apply "aw9523:power:green" off
 		led_apply "aw9523:status:green" off
 		;;
 	daemon)
+		# 进入时先把电源/系统灯置为"已启动"(不依赖 init 脚本在开实例前调用
+		# up, 那一步在 boot 阶段会失败; 且 respawn 后这里会自动重设)。
 		if [ "$EN_POWER" = "1" ]; then
 			led_apply "aw9523:power:red" off
 			led_apply "aw9523:power:green" on
@@ -228,11 +319,15 @@ case "$1" in
 			led_apply "aw9523:status:green" off
 		fi
 
+		# 先按当前状态点一次灯, 之后交给轮询。
 		lan_update
+
+		# 开机先按当前状态点一次灯(sim/lte 的首次事件可能很久才来)
 		sim_update
-		lte_update
+		modem_leds_update
 		wifi_update
 
+		# 每组一个独立轮询循环, 周期取自 /etc/config/led_status 的 <组>_interval。
 		POLL_LAN=$(led_num lan_interval 3)
 		POLL_WIFI=$(led_num wifi_interval 5)
 		POLL_SIM=$(led_num sim_interval 5)
@@ -242,8 +337,10 @@ case "$1" in
 		( while :; do sleep "$POLL_LAN";  lan_update;  done ) & PIDS="$PIDS $!"
 		( while :; do sleep "$POLL_WIFI"; wifi_update; done ) & PIDS="$PIDS $!"
 		( while :; do sleep "$POLL_SIM";  sim_update;  done ) & PIDS="$PIDS $!"
-		( while :; do sleep "$POLL_LTE";  lte_update;  done ) & PIDS="$PIDS $!"
+		( while :; do sleep "$POLL_LTE";  modem_leds_update; done ) & PIDS="$PIDS $!"
 
+		# 忽略会话退出 SIGHUP; 收到 TERM/INT 时连轮询子进程一起结束, 否则它们会变成孤儿继续抢灯。
+		trap '' HUP
 		trap 'kill $PIDS 2>/dev/null; exit 0' TERM INT
 
 		while :; do

@@ -201,8 +201,10 @@ export function WifiSettingsView({
         bands,
       });
       setDirty(false);
-      await onRefresh(false);
       showToast(res.message || "Wi-Fi 7 配置更新成功");
+      window.setTimeout(() => {
+        void onRefresh(false).catch(() => {});
+      }, 6500);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "保存无线配置失败", "err");
     } finally {
@@ -251,7 +253,7 @@ export function WifiSettingsView({
                   802.11be MLO 多链路聚合
                 </div>
                 <div className="font-mono text-[11.5px] font-semibold text-indigo-700">
-                  apmld1 · 自动同步 5G 主频段密码
+                  apmld1 · PPE 硬件加速协同 · 自动同步主频段密码
                 </div>
               </div>
               <Switch

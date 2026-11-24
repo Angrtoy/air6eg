@@ -65,6 +65,10 @@ export interface Air6Modem {
   cellLocked: boolean;
   cellLockArfcn: string;
   cellLockPci: string;
+  cellLockFreqOnly?: boolean;
+  cellLockType?: number;
+  cellLockBandNum?: number;
+  cellLockPersist?: boolean;
   wanIface: string;
   wanIpv4: string;
   wanIpv6: string;
@@ -199,6 +203,7 @@ export interface Air6LanPort {
   bmsr: string;
   adv: string;
   lpAdv: string;
+  st1k?: string;
   peerDetected: boolean;
   healthLevel: "good" | "idle" | "warn" | "disabled" | "fault" | string;
   healthBadge: string;
@@ -523,11 +528,13 @@ export interface Air6CarrierCaCombo {
   title: string;
   subtitle: string;
   ccLabel: string;
+  caSupportType?: "hw_ca" | "dual_band" | string;
   totalBwMhz: number;
   peakGbps: string;
   preferredArfcn: number;
   requiredBands: string[];
   bandsReady: boolean;
+  exactActive?: boolean;
   recommended: boolean;
   segments: Air6CaSegment[];
   desc: string;
@@ -561,6 +568,9 @@ export interface Air6CellScanResult {
   lockArfcn: number;
   lockPci: number;
   lockFreqOnly: boolean;
+  lockType?: number;
+  lockBandNum?: number;
+  lockPersist?: boolean;
   diagnosis: Air6ScanDiagnosis;
   antennas: Air6AntennaBranch[];
   antennaSpreadDb: number;
@@ -1238,11 +1248,13 @@ export function normalizeCellScanResult(rawScan: unknown): Air6CellScanResult {
       title: String(cb.title || ""),
       subtitle: String(cb.subtitle || ""),
       ccLabel: String(cb.ccLabel || "2CC"),
+      caSupportType: String(cb.caSupportType || "hw_ca"),
       totalBwMhz: Number(cb.totalBwMhz) || 100,
       peakGbps: String(cb.peakGbps || "2.00 Gbps"),
       preferredArfcn: Number(cb.preferredArfcn) || 0,
       requiredBands: asArray<string>(cb.requiredBands),
       bandsReady: Boolean(cb.bandsReady),
+      exactActive: Boolean(cb.exactActive),
       recommended: Boolean(cb.recommended),
       segments: asArray<Air6CaSegment>(cb.segments),
       desc: String(cb.desc || ""),
@@ -1263,8 +1275,14 @@ export function normalizeCellScanResult(rawScan: unknown): Air6CellScanResult {
     interCount: Number(s.interCount) || 0,
     lockActive: Boolean(s.lockActive),
     lockArfcn: Number(s.lockArfcn) || 0,
-    lockPci: Number(s.lockPci) || 0,
+    lockPci:
+      s.lockPci !== undefined && s.lockPci !== null && s.lockPci !== ""
+        ? Number(s.lockPci)
+        : -1,
     lockFreqOnly: Boolean(s.lockFreqOnly),
+    lockType: s.lockType !== undefined ? Number(s.lockType) : 2,
+    lockBandNum: s.lockBandNum !== undefined ? Number(s.lockBandNum) : 0,
+    lockPersist: Boolean(s.lockPersist),
     diagnosis: {
       level: String(diagObj.level || "good"),
       title: String(diagObj.title || "正在读取周边基站与频谱状态..."),

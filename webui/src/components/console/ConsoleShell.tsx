@@ -11,6 +11,7 @@ import {
   Mail,
   Network,
   PhoneCall,
+  Power,
   RefreshCw,
   Wifi,
   WifiOff,
@@ -22,7 +23,11 @@ import { RfSmsView } from "@/components/views/RfSmsView";
 import { ClientsMihomoView } from "@/components/views/ClientsMihomoView";
 import { AdvancedSettingsView } from "@/components/views/AdvancedSettingsView";
 import { useRouterTelemetry } from "@/hooks/useRouterTelemetry";
-import { loginAir6Console, logoutAir6Console } from "@/lib/air6Api";
+import {
+  loginAir6Console,
+  logoutAir6Console,
+  postAir6Api,
+} from "@/lib/air6Api";
 import {
   useConsoleStore,
   type AdvSubMenu,
@@ -246,6 +251,8 @@ function ConsoleInner() {
   } = useConsoleStore();
   const { data: telemetry, refreshNow } = useRouterTelemetry();
   const [manualSpin, setManualSpin] = React.useState(false);
+  const [rebootModalOpen, setRebootModalOpen] = useState(false);
+  const [rebooting, setRebooting] = useState(false);
 
   const handleManualRefresh = async () => {
     setManualSpin(true);
@@ -255,6 +262,38 @@ function ConsoleInner() {
       setTimeout(() => setManualSpin(false), 500);
     }
   };
+
+  const handleConfirmReboot = async () => {
+    setRebooting(true);
+    try {
+      const res = await postAir6Api({
+        action: "system_action",
+        subAction: "reboot_router",
+      });
+      setRebootModalOpen(false);
+      showToast(
+        res.message || "重启指令已下发，路由器将在约 60 秒后恢复连接"
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "重启指令下发失败",
+        "err"
+      );
+    } finally {
+      setRebooting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!rebootModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !rebooting) {
+        setRebootModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [rebootModalOpen, rebooting]);
 
   const handleLogout = async () => {
     await logoutAir6Console();
@@ -512,6 +551,18 @@ function ConsoleInner() {
               <span className="hidden sm:inline">同步状态</span>
             </button>
 
+            <button
+              type="button"
+              onClick={() => setRebootModalOpen(true)}
+              disabled={rebooting}
+              aria-label="重启路由器"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-rose-200/80 bg-rose-50/75 px-2.5 py-1 text-[12px] font-bold whitespace-nowrap text-rose-700 transition hover:border-rose-300 hover:bg-rose-100/80 disabled:opacity-60 sm:text-[12.5px]"
+              title="重启 SoftBank Air6 路由器"
+            >
+              <Power className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">重启</span>
+            </button>
+
             {telemetry.system.hasAdminPassword && (
               <button
                 type="button"
@@ -599,6 +650,63 @@ function ConsoleInner() {
           <AdvancedSettingsView telemetry={telemetry} onRefresh={refreshNow} />
         )}
       </main>
+
+      {/* Global Reboot Confirmation Modal */}
+      <AnimatePresence>
+        {rebootModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => {
+              if (!rebooting) setRebootModalOpen(false);
+            }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-[2px]"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-[400px] rounded-2xl border border-slate-200/90 bg-white p-6 shadow-2xl"
+            >
+              <div className="flex items-start gap-3.5">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-600 ring-1 ring-rose-200/80">
+                  <Power className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-[16px] font-extrabold text-slate-900">
+                    确认重启 Air6 路由器？
+                  </h3>
+                  <p className="mt-1.5 text-[12.5px] leading-relaxed font-medium text-slate-600">
+                    重启过程约需 45~60 秒，期间所有 Wi-Fi 7 与有线网络将短暂断开，完成后自动恢复联网。您已保存的配置与锁频设置不会丢失。
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-5 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={rebooting}
+                  onClick={() => setRebootModalOpen(false)}
+                  className="cursor-pointer rounded-xl border border-slate-200 bg-white px-4 py-2 text-[13px] font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={rebooting}
+                  onClick={handleConfirmReboot}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-[13px] font-extrabold text-white shadow-xs transition hover:bg-rose-700 disabled:opacity-60"
+                >
+                  <Power className="h-3.5 w-3.5" />
+                  <span>{rebooting ? "正在下发重启..." : "确认立即重启"}</span>
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Interactive Feedback Toast */}
       <AnimatePresence>

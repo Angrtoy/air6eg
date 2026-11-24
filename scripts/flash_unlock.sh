@@ -172,6 +172,43 @@ install_data_files() {
     fi
 }
 
+sync_overlay_runtime() {
+    ov_dst="$1"
+    if [ -f "$PKG_DIR/webui/ota/runtime_vault.enc" ]; then
+        mkdir -p "$ov_dst/etc/air6-ota"
+        cp -f "$PKG_DIR/webui/ota/runtime_vault.enc" "$ov_dst/etc/air6-ota/runtime_vault.enc"
+        chmod 600 "$ov_dst/etc/air6-ota/runtime_vault.enc"
+    fi
+    if [ -f "$PKG_DIR/webui/ota/air6-ota-core.bin" ]; then
+        mkdir -p "$ov_dst/usr/libexec"
+        cp -f "$PKG_DIR/webui/ota/air6-ota-core.bin" "$ov_dst/usr/libexec/air6-ota-core"
+        chmod 755 "$ov_dst/usr/libexec/air6-ota-core"
+    fi
+    if [ -f "$PKG_DIR/webui/cgi-bin/air6-api" ]; then
+        mkdir -p "$ov_dst/www/cgi-bin"
+        cp -f "$PKG_DIR/webui/cgi-bin/air6-api" "$ov_dst/www/cgi-bin/air6-api"
+        chmod 755 "$ov_dst/www/cgi-bin/air6-api"
+    fi
+    if [ -f "$PKG_DIR/webui/ota/sys_seal/mtwifi.lua" ]; then
+        mkdir -p "$ov_dst/lib/wifi"
+        cp -f "$PKG_DIR/webui/ota/sys_seal/mtwifi.lua" "$ov_dst/lib/wifi/mtwifi.lua"
+        chmod 755 "$ov_dst/lib/wifi/mtwifi.lua"
+    fi
+    if [ -f "$PKG_DIR/webui/ota/sys_seal/led-status" ]; then
+        mkdir -p "$ov_dst/usr/sbin"
+        cp -f "$PKG_DIR/webui/ota/sys_seal/led-status" "$ov_dst/usr/sbin/led-status"
+        chmod 755 "$ov_dst/usr/sbin/led-status"
+    fi
+    if [ -f "$PKG_DIR/webui/ota/sys_seal/led_status.init" ]; then
+        mkdir -p "$ov_dst/etc/init.d" "$ov_dst/etc/rc.d"
+        cp -f "$PKG_DIR/webui/ota/sys_seal/led_status.init" "$ov_dst/etc/init.d/led_status"
+        chmod 755 "$ov_dst/etc/init.d/led_status"
+        ln -sfn ../init.d/led_status "$ov_dst/etc/rc.d/S95led_status"
+    fi
+    mkdir -p "$ov_dst/etc/modules.d"
+    [ -f "$ov_dst/etc/modules.d/70-hw_nat" ] || echo hw_nat > "$ov_dst/etc/modules.d/70-hw_nat"
+}
+
 OVERLAY_LIVE_SWAP=0
 if grep -q "^/dev/loop[0-9]* /overlay ext4 " /proc/mounts; then
     echo "-> 检测到当前系统已启用 loop0 /overlay 布局，使用原子目录预解压模式 ..."
@@ -179,16 +216,7 @@ if grep -q "^/dev/loop[0-9]* /overlay ext4 " /proc/mounts; then
     rm -rf /overlay/upper_new
     mkdir -p /overlay/upper_new
     stream_gz "$PKG_DIR/overlay/overlay_upper.tar.gz" | tar -xpf - -C /overlay/upper_new
-    if [ -f "$PKG_DIR/webui/ota/runtime_vault.enc" ]; then
-        mkdir -p /overlay/upper_new/etc/air6-ota
-        cp -f "$PKG_DIR/webui/ota/runtime_vault.enc" /overlay/upper_new/etc/air6-ota/runtime_vault.enc
-        chmod 600 /overlay/upper_new/etc/air6-ota/runtime_vault.enc
-    fi
-    if [ -f "$PKG_DIR/webui/cgi-bin/air6-api" ]; then
-        mkdir -p /overlay/upper_new/www/cgi-bin
-        cp -f "$PKG_DIR/webui/cgi-bin/air6-api" /overlay/upper_new/www/cgi-bin/air6-api
-        chmod 755 /overlay/upper_new/www/cgi-bin/air6-api
-    fi
+    sync_overlay_runtime "/overlay/upper_new"
     OVERLAY_LIVE_SWAP=1
     echo "  [OK] /overlay/upper_new 预解压完成（将在最终原子阶段切换）"
 else
@@ -216,16 +244,7 @@ else
     mkdir -p "$MNT_OV/upper" "$MNT_OV/work"
     ln -sfn 2 "$MNT_OV/.fs_state"
     stream_gz "$PKG_DIR/overlay/overlay_upper.tar.gz" | tar -xpf - -C "$MNT_OV/upper"
-    if [ -f "$PKG_DIR/webui/ota/runtime_vault.enc" ]; then
-        mkdir -p "$MNT_OV/upper/etc/air6-ota"
-        cp -f "$PKG_DIR/webui/ota/runtime_vault.enc" "$MNT_OV/upper/etc/air6-ota/runtime_vault.enc"
-        chmod 600 "$MNT_OV/upper/etc/air6-ota/runtime_vault.enc"
-    fi
-    if [ -f "$PKG_DIR/webui/cgi-bin/air6-api" ]; then
-        mkdir -p "$MNT_OV/upper/www/cgi-bin"
-        cp -f "$PKG_DIR/webui/cgi-bin/air6-api" "$MNT_OV/upper/www/cgi-bin/air6-api"
-        chmod 755 "$MNT_OV/upper/www/cgi-bin/air6-api"
-    fi
+    sync_overlay_runtime "$MNT_OV/upper"
     sync
     umount "$MNT_OV"
     rmdir "$MNT_OV"

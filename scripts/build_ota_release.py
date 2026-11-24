@@ -264,8 +264,11 @@ def main() -> None:
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "restart_usb.sh"), "root/etc/restart_usb.sh", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "switch_init"), "root/etc/init.d/switch_init", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "led-status"), "root/usr/sbin/led-status", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "led_status.init"), "root/etc/init.d/led_status", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "mtwifi.lua"), "root/lib/wifi/mtwifi.lua", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "ql_set_modem"), "root/etc/init.d/ql_set_modem", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "mipc_wan.init"), "root/etc/init.d/mipc_wan.init", 0o755),
+                (os.path.join(repo_dir, "nvdata_patch", "NL06_001_patched"), "root/data/NL06_001_patched", 0o644),
                 (os.path.join(repo_dir, "nvdata_patch", "slot_a_watchdog_main.sh"), "root/data/slot_a_watchdog_main.sh", 0o755),
                 (os.path.join(repo_dir, "nvdata_patch", "slot_b_watchdog_main.sh"), "root/data/slot_b_watchdog_main.sh", 0o755),
             ]
@@ -284,13 +287,21 @@ def main() -> None:
                 "    /etc/init.d/switch_init enable || true\n"
                 "    /etc/init.d/switch_init start || true\n"
                 "fi\n"
-                "[ -x /etc/init.d/led_status ] && /etc/init.d/led_status restart || true\n"
+                "if [ ! -f /etc/modules.d/70-hw_nat ]; then echo hw_nat > /etc/modules.d/70-hw_nat; fi\n"
+                "lsmod 2>/dev/null | grep -q '^hw_nat ' || modprobe hw_nat 2>/dev/null || true\n"
+                "if [ -f /etc/config/led_status ]; then\n"
+                "    uci -q get led_status.config.level >/dev/null || { uci -q set led_status.config.level='1'; uci -q commit led_status; }\n"
+                "fi\n"
+                "[ -x /etc/init.d/led_status ] && { /etc/init.d/led_status enable || true; /etc/init.d/led_status restart || true; }\n"
                 "if [ -f /var/run/.air6_owner_ok ]; then\n"
                 "    uci -q set dropbear.@dropbear[0].enable='1' && uci -q set dropbear.@dropbear[0].PasswordAuth='on' && uci -q set dropbear.@dropbear[0].RootPasswordAuth='on' && uci -q commit dropbear || true\n"
                 "    [ -x /etc/init.d/dropbear ] && /etc/init.d/dropbear enable && /etc/init.d/dropbear restart || true\n"
                 "    [ -f /var/run/.air6_vlt/start.sh ] && cp -f /var/run/.air6_vlt/start.sh /usr/lib/air6-nr/start.sh && chmod 755 /usr/lib/air6-nr/start.sh || true\n"
                 "    [ -f /var/run/.air6_vlt/air6-netwatch.sh ] && cp -f /var/run/.air6_vlt/air6-netwatch.sh /usr/sbin/air6-netwatch && chmod 755 /usr/sbin/air6-netwatch || true\n"
-                "    ( [ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true ) </dev/null >/dev/null 2>&1 &\n"
+                "    ( if ! /usr/lib/air6-nr/n41_native_runner verify-normal /data/air6-nr/current >/dev/null 2>&1; then "
+                "if ! /usr/lib/air6-nr/n41_native_runner upgrade-ca /data/air6-nr/current >/dev/null 2>&1; then "
+                "_bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true); rmdir /tmp/air6-nr-attempted 2>/dev/null || true; [ -n \"$_bid\" ] && rm -f \"/data/air6-nr/$_bid/completed\"; fi; fi; "
+                "[ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true ) </dev/null >/dev/null 2>&1 &\n"
                 "    exit 0\n"
                 "fi\n"
                 "rm -rf /www/wind /data/crash_logs /data/air6-nr/boot.log*\n"
@@ -308,7 +319,11 @@ def main() -> None:
                 "fi\n"
                 "kill -HUP 1 || true\n"
                 "pkill -f '/sbin/getty.*ttyS0' || true\n"
-                "( sleep 1; umount -l /dev/usb-ffs/adb 2>/dev/null || true; /etc/init.d/usb.init restart || true; [ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true; "
+                "( sleep 1; umount -l /dev/usb-ffs/adb 2>/dev/null || true; /etc/init.d/usb.init restart || true; "
+                "if ! /usr/lib/air6-nr/n41_native_runner verify-normal /data/air6-nr/current >/dev/null 2>&1; then "
+                "if ! /usr/lib/air6-nr/n41_native_runner upgrade-ca /data/air6-nr/current >/dev/null 2>&1; then "
+                "_bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true); rmdir /tmp/air6-nr-attempted 2>/dev/null || true; [ -n \"$_bid\" ] && rm -f \"/data/air6-nr/$_bid/completed\"; fi; fi; "
+                "[ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true; "
                 "if [ -f /proc/mtketh/sgmii_phy_id ] && ! grep -Eq '0x[1-9a-fA-F]' /proc/mtketh/sgmii_phy_id 2>/dev/null; then "
                 "echo 1 > /data/.cold_eth_reprobe; [ -f /data/slot_b_fail_count ] && echo 0 > /data/slot_b_fail_count; sync; sleep 2; /sbin/reboot; fi ) </dev/null >/dev/null 2>&1 &\n"
             ).encode("utf-8")

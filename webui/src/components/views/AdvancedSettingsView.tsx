@@ -1832,6 +1832,9 @@ export function AdvancedSettingsView({
                         <span className="font-mono text-[10.5px] font-semibold text-slate-400 tabular-nums">
                           BMCR {port.bmcr} · BMSR {port.bmsr} · ADV {port.adv} ·
                           LP {port.lpAdv}
+                          {port.st1k && port.st1k !== "--"
+                            ? ` · 1G ${port.st1k}`
+                            : ""}
                         </span>
 
                         <div className="flex items-center gap-2">

@@ -2024,11 +2024,20 @@ export function OverviewView({ telemetry }: { telemetry: RouterTelemetry }) {
         ? `${modem.band} · ${modem.bwMhz}MHz · PCI ${modem.pci}`
         : "搜索蜂窝信号...";
 
-  const sccDisplay = modem.carriers[1]
-    ? `${modem.carriers[1].band} (${modem.carriers[1].bwMhz}M)`
-    : `PCI ${modem.pci}`;
+  const sccCarriers = modem.carriers.slice(1);
+  const sccDisplay =
+    sccCarriers.length >= 2
+      ? sccCarriers.map((c) => `${c.band}(${c.bwMhz}M)`).join(" + ")
+      : sccCarriers.length === 1
+        ? `${sccCarriers[0].band} (${sccCarriers[0].bwMhz}M)`
+        : `PCI ${modem.pci}`;
 
-  const sccLabel = modem.carriers[1] ? "辅载波 SCC1" : "物理小区 PCI";
+  const sccLabel =
+    sccCarriers.length >= 2
+      ? `辅载波 SCC1~${sccCarriers.length}`
+      : sccCarriers.length === 1
+        ? "辅载波 SCC1"
+        : "物理小区 PCI";
 
   const ipv4Clean = modem.wanIpv4
     ? modem.wanIpv4.split("/")[0]

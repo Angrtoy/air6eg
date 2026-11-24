@@ -43,8 +43,43 @@ online() {
     return 1
 }
 
+ccmni_stat_sum() {
+    local field="$1" sum=0 v f
+    for f in /sys/class/net/ccmni*/statistics/"$field"; do
+        [ -r "$f" ] || continue
+        read -r v < "$f" 2>/dev/null || v=0
+        sum=$((sum + ${v:-0}))
+    done
+    echo "$sum"
+}
+
+flush_ppe_flows() {
+    if [ -e /proc/hnat/hnat_entry ]; then
+        echo '1 0' > /proc/hnat/hnat_entry 2>/dev/null || true
+    fi
+    conntrack -F >/dev/null 2>&1 || true
+}
+
+clean_redial_wan() {
+    local force_radio="${1:-0}"
+    flush_ppe_flows
+    ql_datacall -c 1 >/dev/null 2>&1 || true
+    ifdown wan >/dev/null 2>&1 || true
+    sleep 2
+    if [ "$force_radio" = "1" ]; then
+        at "AT+CFUN=0" 8 >/dev/null
+        sleep 2
+        at "AT+CFUN=1" 10 >/dev/null
+        sleep 5
+    fi
+    ifup wan >/dev/null 2>&1 || true
+}
+
 heal_detached_modem() {
     local wan_apn cgd
+    flush_ppe_flows
+    ql_datacall -c 1 >/dev/null 2>&1 || true
+    ifdown wan >/dev/null 2>&1 || true
     at "AT+EMMCHLCK=0" 5 >/dev/null
     wan_apn=$(uci -q get network.wan.apn || true)
     if [ -n "$wan_apn" ]; then
@@ -53,9 +88,33 @@ heal_detached_modem() {
             mipc_wan_cli --apn_ia_set "$wan_apn" >/dev/null 2>&1 || true
         fi
     fi
-    at "AT+COPS=0" 15 >/dev/null
+    at "AT+CFUN=0" 8 >/dev/null
+    sleep 2
+    at "AT+CFUN=1" 10 >/dev/null
     sleep 6
+    at "AT+COPS=0" 10 >/dev/null
+    sleep 3
     ifup wan >/dev/null 2>&1 || true
+}
+
+reset_dpmaif_modem() {
+    local i b now
+    log "ccmni downlink RX stalled (DPMAIF/MEDHW ring wedged) -> resetting MD1 via AT+CFUN=1,1"
+    flush_ppe_flows
+    ql_datacall -c 1 >/dev/null 2>&1 || true
+    ifdown wan >/dev/null 2>&1 || true
+    at "AT+CFUN=1,1" 8 >/dev/null || true
+    i=0
+    while [ "$i" -lt 25 ]; do
+        sleep 1
+        i=$((i + 1))
+        b=$(cat /sys/kernel/ccci/boot 2>/dev/null || true)
+        [ "$i" -ge 6 ] && printf '%s' "$b" | grep -q "md1:4" && break
+    done
+    sleep 3
+    rmdir /tmp/air6-nr-attempted 2>/dev/null || true
+    now=$(cut -d. -f1 /proc/uptime)
+    AIR6_RUN_SUFFIX="-dpmaif$now" /bin/sh /usr/lib/air6-nr/start.sh >/dev/null 2>&1 || true
 }
 
 # 1. DNS guard: recover carrier DNS if OpenClash is stopped/crashed with stale 127.0.0.1#port
@@ -266,6 +325,8 @@ record_boot_snapshot
 sleep 25
 
 fails=0
+prev_rx=$(ccmni_stat_sum rx_packets)
+prev_tx=$(ccmni_stat_sum tx_packets)
 while :; do
     seal_guard
     [ $((tick % 4)) -eq 0 ] && [ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init start >/dev/null 2>&1 || true
@@ -288,6 +349,8 @@ while :; do
     if online; then
         [ "$fails" -ge 2 ] && log "internet restored after $fails failed checks"
         fails=0
+        prev_rx=$(ccmni_stat_sum rx_packets)
+        prev_tx=$(ccmni_stat_sum tx_packets)
     elif [ "$(uci -q get network.wan.dataroaming 2>/dev/null)" = "0" ] \
          && mipc_wan_cli --show_register_status 2>/dev/null | grep -q "ROAMING"; then
         # User explicitly disabled Data Roaming while SIM is roaming: keep PDN down and do not redial
@@ -299,18 +362,39 @@ while :; do
         fails=0
     else
         fails=$((fails + 1))
+        cur_rx=$(ccmni_stat_sum rx_packets)
+        cur_tx=$(ccmni_stat_sum tx_packets)
+        rx_delta=$((cur_rx - prev_rx))
+        tx_delta=$((cur_tx - prev_tx))
         case "$fails" in
             2)  reg_st=$(mipc_wan_cli --show_register_status 2>/dev/null || true)
                 if ! printf '%s' "$reg_st" | grep -qE "REGISTER_STATE_HOME|ROAMING"; then
                     log "modem unregistered for ~60s ($reg_st) -> clearing cell lock, restoring APN & re-attaching"
                     heal_detached_modem
+                    prev_rx=$(ccmni_stat_sum rx_packets)
+                    prev_tx=$(ccmni_stat_sum tx_packets)
                 fi ;;
-            3)  log "no internet for ~90s -> redial (ifup wan)"
-                ifup wan ;;
-            6)  log "no internet for ~3min -> clear any lock, restore APN, re-attach, redial"
-                heal_detached_modem ;;
-            12) log "still offline after ~6min -> redial again"
-                ifup wan
+            3)  if [ "$tx_delta" -ge 4 ] && [ "$rx_delta" -le 0 ]; then
+                    log "no internet for ~90s with ccmni RX stalled (tx+$tx_delta rx+$rx_delta) -> cycling CFUN=0/1 & fresh PDN"
+                    clean_redial_wan 1
+                else
+                    log "no internet for ~90s -> clean PDN deact + redial"
+                    clean_redial_wan 0
+                fi
+                prev_rx=$(ccmni_stat_sum rx_packets)
+                prev_tx=$(ccmni_stat_sum tx_packets) ;;
+            6)  if [ "$tx_delta" -ge 4 ] && [ "$rx_delta" -le 0 ]; then
+                    reset_dpmaif_modem
+                else
+                    log "no internet for ~3min -> clear any lock, cycle radio, restore APN, redial"
+                    heal_detached_modem
+                fi
+                prev_rx=$(ccmni_stat_sum rx_packets)
+                prev_tx=$(ccmni_stat_sum tx_packets) ;;
+            12) log "still offline after ~6min -> clean radio + PDN redial"
+                clean_redial_wan 1
+                prev_rx=$(ccmni_stat_sum rx_packets)
+                prev_tx=$(ccmni_stat_sum tx_packets)
                 fails=2 ;;
         esac
     fi

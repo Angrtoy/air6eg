@@ -324,7 +324,7 @@ export function RfSmsView({
             }`}
           >
             <Radar className="h-4 w-4 text-sky-600" />
-            <span>基站扫描与聚合寻优</span>
+            <span>锁频锁小区与扫描</span>
           </button>
 
           <button
@@ -783,7 +783,7 @@ export function RfSmsView({
                   className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1 text-[12px] font-extrabold text-white shadow-2xs transition hover:bg-indigo-700"
                 >
                   <Radar className="h-3.5 w-3.5" />
-                  <span>扫描周边小区 / 聚合寻优</span>
+                  <span>自定义锁频 / 锁小区与扫描</span>
                 </button>
               </div>
             </div>
