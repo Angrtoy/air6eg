@@ -92,3 +92,7 @@ if [ "$WIFI_OK" -ne 1 ]; then
 	sleep 5
 	[ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply >/dev/null 2>&1
 fi
+if ! pidof dnsmasq >/dev/null 2>&1; then
+	rm -f /var/etc/dnsmasq.conf.cfg*.* 2>/dev/null || true
+	/etc/init.d/dnsmasq start >/dev/null 2>&1 || true
+fi

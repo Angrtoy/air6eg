@@ -6,19 +6,48 @@ if nft list chain inet fw4 mangle_forward >/dev/null 2>&1; then
     fi
 fi
 
-# 2. Remove conflicting dead link-local IPv6 default route on cellular WAN interfaces (never touch ccmni0 VoNR IMS)
+# 1b. Instant TCP RST / ICMPv6 reject for unrouted cellular NAT64 64:ff9b::/96 when 464xlat is not active
+#     (prevents iOS/Android switching from mobile data onto Wi-Fi from hanging 30-60s in SYN_SENT)
+if nft list chain inet fw4 forward_lan >/dev/null 2>&1; then
+    if ! ip link show 464-clatd >/dev/null 2>&1; then
+        if ! nft list chain inet fw4 forward_lan | grep -q "64:ff9b::/96"; then
+            nft insert rule inet fw4 forward_lan ip6 daddr 64:ff9b::/96 jump handle_reject 2>/dev/null || true
+        fi
+    fi
+fi
+
+# 2. Remove conflicting dead link-local IPv6 default route & stale rotated br-lan /64 prefixes (never touch ccmni0 VoNR IMS)
 ip -6 route del default via fe80::1 dev ccmni1 2>/dev/null || true
 if [ "$INTERFACE" = "wan" ] && [ -n "$DEVICE" ] && [ "$DEVICE" != "ccmni0" ]; then
     ip -6 route del default via fe80::1 dev "$DEVICE" 2>/dev/null || true
 fi
+active_br6_pfx=$(ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '$4 !~ /^fd/ {sub(/::1\/.*/, "::/64", $4); print $4; exit}')
+if [ -n "$active_br6_pfx" ]; then
+    ip -6 route show dev br-lan 2>/dev/null | awk '/^[23][0-9a-fA-F:]*::\/64/ {print $1}' | while read -r r6; do
+        [ -n "$r6" ] && [ "$r6" != "$active_br6_pfx" ] && ip -6 route del "$r6" dev br-lan 2>/dev/null || true
+    done
+fi
 
-# 3. If resolv.conf.auto has IPv4 DNS servers from the current SIM carrier, strip unreachable IPv6 DNS entries
+# 3. Strip unreachable IPv6 DNS when IPv4 carrier DNS exists, and guard dnsmasq against ql_lan_config.sh SIGTERM race
 RESOLV_AUTO="/tmp/resolv.conf.d/resolv.conf.auto"
+dns_stripped=0
 if [ -f "$RESOLV_AUTO" ] && grep -qE "^nameserver [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" "$RESOLV_AUTO"; then
     if grep -qE "^nameserver [0-9a-fA-F:]+:" "$RESOLV_AUTO"; then
         sed -i "/^nameserver [0-9a-fA-F:]*:/d" "$RESOLV_AUTO"
-        killall -HUP dnsmasq 2>/dev/null || true
+        dns_stripped=1
     fi
+fi
+if [ "$INTERFACE" = "wan" ] || [ "$dns_stripped" -eq 1 ]; then
+    (
+        sleep 6
+        if ! pidof dnsmasq >/dev/null 2>&1 || ! netstat -lnu 2>/dev/null | grep -Eq ':53[[:space:]]'; then
+            rm -f /var/etc/dnsmasq.conf.cfg*.* 2>/dev/null || true
+            /etc/init.d/dnsmasq start >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+            logger -t air6-hotplug "DNS/DHCP guard: restarted dnsmasq after WAN update race"
+        elif [ "$dns_stripped" -eq 1 ]; then
+            killall -HUP dnsmasq 2>/dev/null || true
+        fi
+    ) </dev/null >/dev/null 2>&1 &
 fi
 
 # 4. Fast WAN session rotation convergence: flush stale PPE FOE, dead WAN NAT conntrack & Mihomo/OpenClash sockets (<1s recovery)

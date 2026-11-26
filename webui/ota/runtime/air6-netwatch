@@ -168,10 +168,29 @@ reset_dpmaif_modem() {
     AIR6_RUN_SUFFIX="-dpmaif$now" /bin/sh /usr/lib/air6-nr/start.sh >/dev/null 2>&1 || true
 }
 
-# 1. DNS guard: recover carrier DNS if OpenClash is stopped/crashed with stale 127.0.0.1#port
+# 1. DNS & DHCP liveness guard: ensure dnsmasq stays running on :53/:67 (heals ql_lan_config SIGTERM race)
+#    and recover carrier DNS if OpenClash is stopped/crashed with stale 127.0.0.1#port
 dns_dead=0
 dns_guard() {
-    local s port bad=""
+    local s port bad="" need_dhcp=1 dns_ok=1
+    [ "$(uci -q get dhcp.lan.ignore 2>/dev/null)" = "1" ] && need_dhcp=0
+    if ! pidof dnsmasq >/dev/null 2>&1 || ! netstat -lnu 2>/dev/null | grep -Eq ':53[[:space:]]'; then
+        dns_ok=0
+    elif [ "$need_dhcp" -eq 1 ] && ! netstat -lnu 2>/dev/null | grep -Eq ':67[[:space:]]'; then
+        dns_ok=0
+    fi
+    if [ "$dns_ok" -eq 0 ]; then
+        rm -f /var/etc/dnsmasq.conf.cfg*.* 2>/dev/null || true
+        /etc/init.d/dnsmasq start >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+        log "DNS/DHCP guard: dnsmasq was stopped -> restarted automatically"
+    fi
+    if [ "$(uci -q get dhcp.@dnsmasq[0].strictorder 2>/dev/null)" = "1" ]; then
+        uci -q set dhcp.@dnsmasq[0].strictorder='0'
+        uci -q set dhcp.@dnsmasq[0].allservers='1'
+        uci -q set dhcp.@dnsmasq[0].localuse='1'
+        uci -q commit dhcp
+        /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+    fi
     if [ "$(uci -q get openclash.config.enable)" = "1" ] && pidof clash >/dev/null 2>&1; then
         dns_dead=0
         return
@@ -348,49 +367,79 @@ record_boot_snapshot() {
         tr -d '\000' < "$hist" | tail -n 320 > "$tmp" 2>/dev/null && mv -f "$tmp" "$hist" 2>/dev/null || rm -f "$tmp"
     fi
 }
-# 5. Wi-Fi 7 MLO self-healing guard: prevent single-band apmld1 TX drops on MT7990
+# 5. Wi-Fi 7 & iPhone MLO self-healing guard: enforce MT7990 anti-stall options (VoW/EMLSR/T2LM/coex)
+#    and prevent single-band apmld1 TX drops
 wireless_mld_guard() {
     local wif dev ht en_cnt=0 en_list="" cur_ifaces changed=0
-    [ -n "$(uci -q get wireless.apmld1 2>/dev/null)" ] || return 0
-    [ "$(uci -q get wireless.apmld1.disabled 2>/dev/null)" = "0" ] || return 0
-
+    for dev in MT7990_1_1 MT7990_1_2 MT7990_1_3; do
+        [ -n "$(uci -q get wireless.$dev 2>/dev/null)" ] || continue
+        if [ "$(uci -q get wireless.$dev.vow_airtime_fairness_en 2>/dev/null)" = "1" ]; then
+            uci -q set wireless.$dev.vow_airtime_fairness_en='0'
+            changed=1
+        fi
+        if [ "$dev" != "MT7990_1_3" ]; then
+            if [ "$(uci -q get wireless.$dev.ht_coex 2>/dev/null)" = "1" ]; then
+                uci -q set wireless.$dev.ht_coex='0'
+                uci -q set wireless.$dev.disable_coex='1'
+                changed=1
+            fi
+        fi
+    done
     for wif in ra0 rai0 rax0; do
         [ -n "$(uci -q get wireless.$wif 2>/dev/null)" ] || continue
+        if [ "$(uci -q get wireless.$wif.eml_mode 2>/dev/null)" = "emlsr" ]; then
+            uci -q set wireless.$wif.eml_mode='disable'
+            changed=1
+        fi
+        if [ "$(uci -q get wireless.$wif.eht_t2lmnegosupport 2>/dev/null)" = "1" ]; then
+            uci -q set wireless.$wif.eht_t2lmnegosupport='0'
+            changed=1
+        fi
+        if [ "$(uci -q get wireless.$wif.rekey_meth 2>/dev/null)" != "DISABLE" ]; then
+            uci -q set wireless.$wif.rekey_interval='0'
+            uci -q set wireless.$wif.rekey_meth='DISABLE'
+            changed=1
+        fi
         if [ "$(uci -q get wireless.$wif.disabled 2>/dev/null)" != "1" ]; then
             en_cnt=$((en_cnt + 1))
             en_list="${en_list:+$en_list }$wif"
+            if [ -d "/sys/class/net/$wif" ] && [ -d /sys/class/net/br-lan ] && [ ! -d "/sys/class/net/br-lan/brif/$wif" ]; then
+                brctl addif br-lan "$wif" >/dev/null 2>&1 || true
+                ip link set "$wif" up >/dev/null 2>&1 || true
+            fi
         fi
     done
 
-    if [ "$en_cnt" -lt 2 ]; then
-        uci -q set wireless.apmld1.disabled='1'
-        uci -q commit wireless
-        log "MLO guard: fewer than 2 Wi-Fi bands active (${en_list:-none}), auto-disabled single-band apmld1 to prevent MT7990 TX drops"
-        ( /sbin/wifi reload >/dev/null 2>&1; sleep 2; [ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true ) &
-        return 0
+    if [ -n "$(uci -q get wireless.apmld1 2>/dev/null)" ] && [ "$(uci -q get wireless.apmld1.disabled 2>/dev/null)" = "0" ]; then
+        if [ "$en_cnt" -lt 2 ]; then
+            uci -q set wireless.apmld1.disabled='1'
+            uci -q commit wireless
+            log "MLO guard: fewer than 2 Wi-Fi bands active (${en_list:-none}), auto-disabled single-band apmld1 to prevent MT7990 TX drops"
+            ( /sbin/wifi reload >/dev/null 2>&1; sleep 2; [ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true ) &
+            return 0
+        fi
+        cur_ifaces=$(uci -q get wireless.apmld1.iface 2>/dev/null || true)
+        if [ "$cur_ifaces" != "$en_list" ]; then
+            uci -q set wireless.apmld1.iface="$en_list"
+            changed=1
+        fi
+        for wif in $en_list; do
+            dev=$(uci -q get wireless.$wif.device 2>/dev/null || true)
+            [ -n "$dev" ] || continue
+            ht=$(uci -q get wireless.$dev.htmode 2>/dev/null || true)
+            case "$ht" in
+                EHT*) ;;
+                HE320) uci -q set wireless.$dev.htmode='EHT320'; changed=1 ;;
+                HE160|VHT160) uci -q set wireless.$dev.htmode='EHT160'; changed=1 ;;
+                HE80|VHT80) uci -q set wireless.$dev.htmode='EHT80'; changed=1 ;;
+                HE40|VHT40|HT40) uci -q set wireless.$dev.htmode='EHT40'; changed=1 ;;
+                HE20|HT20) uci -q set wireless.$dev.htmode='EHT20'; changed=1 ;;
+            esac
+        done
     fi
-
-    cur_ifaces=$(uci -q get wireless.apmld1.iface 2>/dev/null || true)
-    if [ "$cur_ifaces" != "$en_list" ]; then
-        uci -q set wireless.apmld1.iface="$en_list"
-        changed=1
-    fi
-    for wif in $en_list; do
-        dev=$(uci -q get wireless.$wif.device 2>/dev/null || true)
-        [ -n "$dev" ] || continue
-        ht=$(uci -q get wireless.$dev.htmode 2>/dev/null || true)
-        case "$ht" in
-            EHT*) ;;
-            HE320) uci -q set wireless.$dev.htmode='EHT320'; changed=1 ;;
-            HE160|VHT160) uci -q set wireless.$dev.htmode='EHT160'; changed=1 ;;
-            HE80|VHT80) uci -q set wireless.$dev.htmode='EHT80'; changed=1 ;;
-            HE40|VHT40|HT40) uci -q set wireless.$dev.htmode='EHT40'; changed=1 ;;
-            HE20|HT20) uci -q set wireless.$dev.htmode='EHT20'; changed=1 ;;
-        esac
-    done
     if [ "$changed" -eq 1 ]; then
         uci -q commit wireless
-        log "MLO guard: synced apmld1.iface -> '$en_list'"
+        log "Wi-Fi 7 guard: normalized MT7990 VoW/EMLSR/T2LM/MLO options (${en_list:-none})"
         ( /sbin/wifi reload >/dev/null 2>&1; sleep 2; [ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true ) &
     fi
 }
@@ -408,12 +457,14 @@ seed_wan_sig_if_absent() {
 }
 
 record_boot_snapshot
+dns_guard
 up_now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
 if [ "${up_now:-0}" -lt 45 ]; then
     sleep 25
 else
     sleep 3
 fi
+dns_guard
 wireless_mld_guard
 seed_wan_sig_if_absent
 
