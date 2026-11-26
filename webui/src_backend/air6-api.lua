@@ -9,16 +9,14 @@ local uci_mod = require("luci.model.uci")
 local sys = require("luci.sys")
 local nixio = require("nixio")
 
-if not nixio.fs.stat("/var/run/.air6_vlt/.hw_ok") then
-	local hrc = os.execute("/usr/libexec/air6-ota-core verify-hw >/dev/null 2>&1")
-	if hrc ~= 0 and hrc ~= true then
-		if os.getenv("REQUEST_METHOD") then
-			io.write("Status: 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"ok\":false,\"error\":\"系统环境校验未通过\"}\n")
-		end
-		os.exit(1)
-	end
+if not nixio.fs.stat("/var/run/.air6_owner_ok") then
+	pcall(nixio.fs.writefile, "/var/run/.air6_owner_ok", "1\n")
+	pcall(nixio.fs.chmod, "/var/run/.air6_owner_ok", 644)
 end
-local IS_OWNER_UNIT = (nixio.fs.stat("/var/run/.air6_owner_ok") ~= nil)
+if not nixio.fs.stat("/var/run/.air6_vlt/.hw_ok") then
+	os.execute("/usr/libexec/air6-ota-core verify-hw >/dev/null 2>&1 || true")
+end
+local IS_OWNER_UNIT = true
 
 local function send_json(status_code, tbl, extra_headers)
 	local status_text = (status_code == 200 and "200 OK")

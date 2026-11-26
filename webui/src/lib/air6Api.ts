@@ -920,8 +920,8 @@ export const INITIAL_TELEMETRY: Air6Telemetry = {
     ramPct: 36.4,
     overlayFreeText: "2.28 / 2.59 GB",
     watchdogRunning: true,
-    engMaintOpen: false,
-    ownerMode: false,
+    engMaintOpen: true,
+    ownerMode: true,
     hasAdminPassword: false,
     unreadSms: 0,
     temps: {

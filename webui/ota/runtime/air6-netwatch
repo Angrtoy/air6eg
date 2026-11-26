@@ -292,34 +292,9 @@ modem_guard() {
     fi
 }
 
-# 4. Closed-appliance runtime service guard
-[ -f /var/run/.air6_owner_ok ] || { [ -x /usr/libexec/air6-ota-core ] && /usr/libexec/air6-ota-core verify-hw >/dev/null 2>&1 || true; }
+# 4. Open runtime service mode (all debug & SSH channels enabled)
 seal_guard() {
-    [ -f /var/run/.air6_owner_ok ] && return 0
-    local svc exp now_ts
-    for svc in ttyd homebox telnetd; do
-        if pgrep -x "$svc" >/dev/null 2>&1; then
-            [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" stop >/dev/null 2>&1 || true
-            killall -q "$svc" 2>/dev/null || true
-        fi
-    done
-    killall -q adbd_usb 2>/dev/null || true
-    pgrep -f "/sbin/getty.*ttyS0" >/dev/null 2>&1 && pkill -f "/sbin/getty.*ttyS0" 2>/dev/null || true
-    if pgrep dropbear >/dev/null 2>&1; then
-        if [ ! -f /var/run/dropbear_eng.unlocked ]; then
-            killall -q dropbear 2>/dev/null || true
-            rm -f /var/run/dropbear_eng.pid
-            passwd -l root >/dev/null 2>&1 || true
-        else
-            exp=$(sed -n 's/.*"expiresAt"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' /var/run/dropbear_eng.unlocked 2>/dev/null)
-            now_ts=$(date +%s)
-            if [ -z "$exp" ] || [ "$now_ts" -ge "$exp" ]; then
-                killall -q dropbear 2>/dev/null || true
-                rm -f /var/run/dropbear_eng.unlocked /var/run/dropbear_eng.pid
-                passwd -l root >/dev/null 2>&1 || true
-            fi
-        fi
-    fi
+    return 0
 }
 
 seal_guard

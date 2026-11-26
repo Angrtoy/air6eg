@@ -2756,8 +2756,20 @@ export function AdvancedSettingsView({
                   )}
                 </div>
 
-                {/* Engineering Maintenance Seal Row */}
-                {!system.ownerMode && (
+                {/* SSH & Debug Full-Open Status Row */}
+                {system.ownerMode ? (
+                  <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-3.5 py-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                      <span className="text-[12.5px] font-bold text-emerald-950">
+                        SSH (:22) · USB ADB · 全指令通道
+                      </span>
+                    </div>
+                    <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-700">
+                      已全开
+                    </span>
+                  </div>
+                ) : (
                 <div className="mt-3 rounded-xl border border-slate-100 bg-slate-50/75 px-3.5 py-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">

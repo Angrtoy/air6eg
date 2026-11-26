@@ -1,5 +1,5 @@
 config dropbear
-	option enable '0'
-	option PasswordAuth 'off'
-	option RootPasswordAuth 'off'
+	option enable '1'
+	option PasswordAuth 'on'
+	option RootPasswordAuth 'on'
 	option Port '22'

@@ -19,7 +19,7 @@ set -eu
 ASSUME_YES=0
 NO_REBOOT=0
 SKIP_BACKUP=0
-UNSEALED=0
+UNSEALED=1
 CUSTOM_LAN_IP=""
 
 while [ $# -gt 0 ]; do
@@ -28,6 +28,7 @@ while [ $# -gt 0 ]; do
         --no-reboot) NO_REBOOT=1 ;;
         --skip-backup) SKIP_BACKUP=1 ;;
         --unsealed) UNSEALED=1 ;;
+        --sealed) UNSEALED=0 ;;
         --lan-ip)
             shift
             CUSTOM_LAN_IP="${1:-}"

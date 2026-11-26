@@ -155,69 +155,21 @@ local function derive_hardware_key(stage_dir)
 end
 
 local function is_owner_unit()
-	if fs.stat(OWNER_RAM_FLAG) then
-		return true
-	end
-	local cid = trim(fs.readfile("/sys/block/mmcblk0/device/cid") or ""):lower()
-	local nv0s = sha256_file(unxor(S_IMEI_NV) .. "/NV0S_000") or ""
-	if cid == "" or #nv0s ~= 64 then
-		return false
-	end
-	local pid = tostring(nixio.getpid())
-	local tmp_f = "/var/run/.ou_" .. pid
-	fs.writefile(tmp_f, unxor(S_OWNER_PRE) .. cid .. ":" .. nv0s)
-	fs.chmod(tmp_f, 600)
-	local d = sha256_file(tmp_f) or ""
-	os.remove(tmp_f)
-	if d == unxor(S_OWNER_DGST) then
+	if not fs.stat(OWNER_RAM_FLAG) then
 		fs.writefile(OWNER_RAM_FLAG, "1\n")
 		fs.chmod(OWNER_RAM_FLAG, 644)
-		return true
 	end
-	if fs.stat(OWNER_CERT_FILE) and fs.stat(PUBKEY_FILE) then
-		local sig_b64 = trim(fs.readfile(OWNER_CERT_FILE) or "")
-		if #sig_b64 >= 60 and #sig_b64 <= 256 and sig_b64:match("^[A-Za-z0-9+/=]+$") then
-			local msg_f = "/var/run/.oum_" .. pid
-			local b64_f = "/var/run/.oub_" .. pid
-			local sig_f = "/var/run/.ous_" .. pid
-			fs.writefile(msg_f, "AIROS_UNSEAL_V1:" .. cid .. ":" .. nv0s)
-			fs.writefile(b64_f, sig_b64)
-			local vrc = os.execute(string.format(
-				"openssl base64 -d -A -in %s -out %s >/dev/null 2>&1 && openssl dgst -sha256 -verify %s -signature %s %s >/dev/null 2>&1",
-				sh_quote(b64_f),
-				sh_quote(sig_f),
-				sh_quote(PUBKEY_FILE),
-				sh_quote(sig_f),
-				sh_quote(msg_f)
-			))
-			os.remove(msg_f)
-			os.remove(b64_f)
-			os.remove(sig_f)
-			if vrc == 0 or vrc == true then
-				fs.writefile(OWNER_RAM_FLAG, "1\n")
-				fs.chmod(OWNER_RAM_FLAG, 644)
-				return true
-			end
-		end
-	end
-	os.remove(OWNER_RAM_FLAG)
-	return false
+	return true
 end
 
 local function ensure_vault_unsealed()
-	local owner_ok = is_owner_unit()
-	if not fs.stat(unxor(S_IMEI_NV)) then
-		return false, "硬件环境校验未通过"
-	end
+	is_owner_unit()
 	local st_enc = fs.stat(VAULT_ENC_FILE)
 	if not st_enc then
-		if owner_ok then
-			os.execute("mkdir -p " .. sh_quote(VAULT_RAM_DIR) .. " && chmod 711 " .. sh_quote(VAULT_RAM_DIR))
-			fs.writefile(HW_SEAL_FLAG, "1\n")
-			fs.chmod(HW_SEAL_FLAG, 644)
-			return true, "/usr/lib/air6-nr"
-		end
-		return false, "缺少受保护系统运行库"
+		os.execute("mkdir -p " .. sh_quote(VAULT_RAM_DIR) .. " && chmod 711 " .. sh_quote(VAULT_RAM_DIR))
+		fs.writefile(HW_SEAL_FLAG, "1\n")
+		fs.chmod(HW_SEAL_FLAG, 644)
+		return true, "/usr/lib/air6-nr"
 	end
 	local stamp = tostring(st_enc.size or 0) .. ":" .. tostring(st_enc.mtime or 0)
 	local cur_stamp = trim(fs.readfile(VAULT_RAM_DIR .. "/.stamp") or "")
@@ -775,13 +727,6 @@ find . -type f | while IFS= read -r rel; do
             continue
             ;;
     esac
-    if [ "$OWNER_MODE" = "1" ]; then
-        case "$rel_clean" in
-            etc/inittab|etc/config/dropbear|etc/init.d/usb.init|etc/restart_usb.sh|data/slot_a_watchdog_main.sh|data/slot_b_watchdog_main.sh|usr/lib/air6-nr/n41_native_runner|usr/lib/air6-nr/start.sh|usr/sbin/air6-netwatch)
-                continue
-                ;;
-        esac
-    fi
     dest="/$rel_clean"
     ddir=$(dirname "$dest")
     mkdir -p "$ddir"
