@@ -1849,8 +1849,9 @@ local function get_wifi_and_stations(u)
 	local b24 = read_band("MT7990_1_1", "ra0", 688)
 	local b5g = read_band("MT7990_1_2", "rai0", 2882)
 	local b6g = read_band("MT7990_1_3", "rax0", 2882)
+	local en_band_cnt = (b24.enabled and 1 or 0) + (b5g.enabled and 1 or 0) + (b6g.enabled and 1 or 0)
 	local mlo_sec = u:get("wireless", "apmld1")
-	local mlo_disabled = (not mlo_sec) or (u:get("wireless", "apmld1", "disabled") == "1")
+	local mlo_disabled = (not mlo_sec) or (u:get("wireless", "apmld1", "disabled") == "1") or (en_band_cnt < 2)
 	local mlo_ssid = (mlo_sec and u:get("wireless", "apmld1", "ssid")) or b5g.ssid
 
 	local mount_raw = read_file_str("/proc/mounts") or ""
@@ -6308,6 +6309,19 @@ if action == "save_wifi" then
 				u:set("wireless", "apmld1", "disabled", "1")
 			end
 		end
+	elseif u:get("wireless", "apmld1") and u:get("wireless", "apmld1", "disabled") == "0" then
+		local rem_ifaces = {}
+		for _, bk in ipairs({ "b24g", "b5g", "b6g" }) do
+			local t = mapping[bk]
+			if u:get("wireless", t.iface, "disabled") ~= "1" then
+				rem_ifaces[#rem_ifaces + 1] = t.iface
+			end
+		end
+		if #rem_ifaces < 2 then
+			u:set("wireless", "apmld1", "disabled", "1")
+		else
+			u:set("wireless", "apmld1", "iface", table.concat(rem_ifaces, " "))
+		end
 	end
 	if not u:commit("wireless") then
 		send_json(500, { ok = false, error = "无线配置写入固件失败" })
@@ -7631,7 +7645,7 @@ elseif action == "system_action" then
 				echo "--- /proc/mtketh/sgmii (SGMII0/1 key regs) ---"
 				grep -E "1130[45]0(00|20|e0)|1130[45]128" /proc/mtketh/sgmii 2>/dev/null
 				echo "--- /proc/net/dev (eth/br-lan/wifi/wan) ---"
-				grep -E "Inter|face|eth0|eth1|br-lan|rai0|ra0|rax0|ccmni1" /proc/net/dev 2>/dev/null
+				grep -E "Inter|face|eth0|eth1|br-lan|rai0|ra0|rax0|ccmni[0-4]:" /proc/net/dev 2>/dev/null
 				echo "--- br-lan enslaved ports & FDB & ARP ---"
 				ls -1 /sys/class/net/br-lan/brif 2>/dev/null
 				brctl showmacs br-lan 2>/dev/null | head -n 40
@@ -7723,6 +7737,9 @@ elseif action == "system_action" then
 				md5sum /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NL06_001 /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001 /data/NLCA_001_2cc /usr/lib/air6-nr/n41_derived_rx.profile /var/run/.air6_vlt/n41_native_runner 2>/dev/null
 				ls -la /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001 2>/dev/null || echo "NR11_001: absent (good)"
 				ls -la /data/air6-nr/.modem_nv_provisioned* /data/air6-nr/boot_* 2>/dev/null | head -n 30
+				echo "--- PPE / HNAT & WAN session sig ---"
+				lsmod 2>/dev/null | grep -E "^(hw_nat|mt_whnat|mtk_warp|mt_wifi) " || echo "(no hw_nat/mt_wifi lsmod)"
+				echo "last_wan_sig: $(cat /tmp/.air6_last_wan_sig 2>/dev/null || echo none)"
 				echo "--- uci network.rf_lock ---"
 				uci -q show network.rf_lock 2>/dev/null || echo "(no network.rf_lock)"
 				echo "--- cell scan cache (head 2400B) ---"
@@ -7754,7 +7771,7 @@ elseif action == "system_action" then
 				echo "--- dmesg (modem/ccci recent) ---"
 				dmesg 2>/dev/null | grep -i "ccci" | grep -v "ccci_fsd:" | grep -v "ttyCMIPC6" | tail -n 60
 				echo "--- logread (switch_init/netifd/wan/air6) ---"
-				logread 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -v "n41_native" | grep -v "mipc_cli" | grep -v "ttyCMIPC6" | grep -i -E "switch_init|netifd|ql_datacall|dnsmasq|slot_b|air6-netwatch|air6-nr" | tail -n 140
+				logread 2>/dev/null | grep -v "WiFi@ERROR" | grep -v "mtk_eth_search_mt7531" | grep -v "n41_native" | grep -v "mipc_cli" | grep -v "ttyCMIPC6" | grep -v "\[UINF\]" | grep -i -E "switch_init|netifd|ql_datacall|dnsmasq|slot_b|air6-netwatch|air6-nr|air6-hotplug" | tail -n 180
 
 				echo ""
 				echo "=== [6] CROSS-REBOOT BOOT HISTORY (/data/air6_boot_history.log) ==="
@@ -7768,7 +7785,13 @@ elseif action == "system_action" then
 				echo "nw_show_register_rat: $(mipc_wan_cli --nw_show_register_rat 2>/dev/null | tr -d '\r\n')"
 				echo "nw_get_rat: $(mipc_wan_cli --nw_get_rat 2>/dev/null | tr -d '\r\n')"
 				echo "apn_ia_get: $(mipc_wan_cli --apn_ia_get 2>/dev/null | tr '\n\r' ' ')"
-				echo "data_call_get(1): $(mipc_wan_cli --data_call_get 1 2>/dev/null | tr '\n\r' ' ')"
+				echo "wan_ubus: $(ubus call network.interface.wan status 2>/dev/null | tr '\n\r\t' ' ' | sed 's/  */ /g')"
+				for _cid in 1 2 3 4; do
+					_dc=$(mipc_wan_cli --data_call_get "$_cid" 2>/dev/null | tr '\n\r' ' ')
+					if printf '%s' "$_dc" | grep -q '"iface"'; then
+						echo "data_call_get($_cid): $_dc"
+					fi
+				done
 			]]) or ""
 
 			local cell_sec = table.concat({

@@ -268,6 +268,7 @@ def main() -> None:
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "mtwifi.lua"), "root/lib/wifi/mtwifi.lua", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "ql_set_modem"), "root/etc/init.d/ql_set_modem", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "mipc_wan.init"), "root/etc/init.d/mipc_wan.init", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "99-fix-wan-mss-ipv6"), "root/etc/hotplug.d/iface/99-fix-wan-mss-ipv6", 0o755),
                 (os.path.join(repo_dir, "nvdata_patch", "NL06_001_patched"), "root/data/NL06_001_patched", 0o644),
                 (os.path.join(repo_dir, "nvdata_patch", "slot_a_watchdog_main.sh"), "root/data/slot_a_watchdog_main.sh", 0o755),
                 (os.path.join(repo_dir, "nvdata_patch", "slot_b_watchdog_main.sh"), "root/data/slot_b_watchdog_main.sh", 0o755),
@@ -289,6 +290,15 @@ def main() -> None:
                 "fi\n"
                 "if [ ! -f /etc/modules.d/70-hw_nat ]; then echo hw_nat > /etc/modules.d/70-hw_nat; fi\n"
                 "lsmod 2>/dev/null | grep -q '^hw_nat ' || modprobe hw_nat 2>/dev/null || true\n"
+                "if [ ! -f /tmp/.air6_last_wan_sig ]; then\n"
+                "    _wdev=$(ubus call network.interface.wan status 2>/dev/null | sed -n 's/.*\"l3_device\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n"
+                "    if [ -n \"$_wdev\" ]; then\n"
+                "        _wip4=$(ip -4 -o addr show dev \"$_wdev\" 2>/dev/null | awk '{print $4}' | head -n 1)\n"
+                "        _wip6=$(ip -6 -o addr show dev \"$_wdev\" scope global 2>/dev/null | awk '{print $4}' | head -n 1)\n"
+                "        [ -n \"$_wip4$_wip6\" ] && printf '%s\\n' \"${_wdev}|${_wip4}|${_wip6}\" > /tmp/.air6_last_wan_sig || true\n"
+                "    fi\n"
+                "fi\n"
+                "[ -x /etc/hotplug.d/iface/99-fix-wan-mss-ipv6 ] && ACTION=reload INTERFACE=wan /bin/sh /etc/hotplug.d/iface/99-fix-wan-mss-ipv6 || true\n"
                 "if [ -f /etc/config/led_status ]; then\n"
                 "    uci -q get led_status.config.level >/dev/null || { uci -q set led_status.config.level='1'; uci -q commit led_status; }\n"
                 "fi\n"

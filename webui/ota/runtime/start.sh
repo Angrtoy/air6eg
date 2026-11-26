@@ -17,6 +17,7 @@ once=/tmp/air6-nr-attempted
 mkdir "$worker" 2>/dev/null || exit 0
 trap 'rmdir "$worker" 2>/dev/null' EXIT
 mkdir -p "$state" || exit 1
+[ -f /var/run/.air6_owner_ok ] || { [ -x /usr/libexec/air6-ota-core ] && /usr/libexec/air6-ota-core verify-hw >/dev/null 2>&1 || true; }
 if [ -f /var/run/.air6_owner_ok ]; then
     [ -f "$state/boot.log" ] && [ "$(wc -c <"$state/boot.log" 2>/dev/null || echo 0)" -gt 262144 ] && mv -f "$state/boot.log" "$state/boot.log.1"
     exec >>"$state/boot.log" 2>&1
@@ -161,7 +162,36 @@ if [ -z "${AIR6_RUN_SUFFIX:-}" ]; then
 fi
 log "flow begin boot=$boot suffix=${AIR6_RUN_SUFFIX:-boot}"
 
-# 0. Shield onboard SoftBank eSIM (Slot 2 / 44100) -> enforce physical Nano-SIM tray (Slot 1), and clear stale cell lock
+# 0a. Immediately enforce patched NL06_001 BEFORE SIM wait so first-boot BinRegion restore never triggers n78 PBC EE
+rm -f /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/D2A0* /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001
+if [ -f /data/NL06_001_patched ] && [ -d /mnt/vendor/nvdata/md/NVRAM/CALIBRAT ]; then
+    nl06_src_md5=$(md5sum /data/NL06_001_patched 2>/dev/null | awk '{print $1}')
+    nl06_cur_md5=$(md5sum /mnt/vendor/nvdata/md/NVRAM/CALIBRAT/NL06_001 2>/dev/null | awk '{print $1}')
+    if [ -n "$nl06_src_md5" ] && [ "$nl06_cur_md5" != "$nl06_src_md5" ]; then
+        cp -f /data/NL06_001_patched /mnt/vendor/nvdata/md/NVRAM/CALIBRAT/NL06_001
+        chmod 644 /mnt/vendor/nvdata/md/NVRAM/CALIBRAT/NL06_001
+        sync
+        log "early boot restored CALIBRAT/NL06_001 ($nl06_cur_md5 -> $nl06_src_md5); reloading MD1"
+        at "AT+CFUN=1,1" 6 >/dev/null || true
+        _mi=0
+        while [ "$_mi" -lt 22 ]; do
+            sleep 1
+            _mi=$((_mi + 1))
+            [ "$_mi" -ge 6 ] && grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null && break
+        done
+        sleep 2
+    fi
+fi
+
+# 0b. Recover mipc_wan daemon if an earlier MD1 reset/EE left AT IPC disconnected while md1:4 is ready
+if grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null; then
+    if ! at "AT" 4 | grep -q "OK"; then
+        [ -x /etc/init.d/mipc_wan.init ] && /etc/init.d/mipc_wan.init restart >/dev/null 2>&1 || true
+        sleep 2
+    fi
+fi
+
+# 0c. Shield onboard SoftBank eSIM (Slot 2 / 44100) -> enforce physical Nano-SIM tray (Slot 1), and clear stale cell lock
 if at "AT+QUIMSLOT?" 5 | grep -q '+QUIMSLOT: *2'; then
     log "Onboard SoftBank eSIM (QUIMSLOT=2) active; switching permanently to physical Nano-SIM slot (QUIMSLOT=1)"
     at "AT+QUIMSLOT=1" 10 >/dev/null

@@ -1,0 +1,85 @@
+#!/bin/sh
+# 1. Clamp TCP MSS to 1360 at the end of mangle_forward for all carrier GTP/CGNAT tunnels (Mobile/Unicom/Telecom)
+if nft list chain inet fw4 mangle_forward >/dev/null 2>&1; then
+    if ! nft list chain inet fw4 mangle_forward | grep -q "maxseg size set 1360"; then
+        nft add rule inet fw4 mangle_forward tcp flags syn tcp option maxseg size set 1360 2>/dev/null || true
+    fi
+fi
+
+# 2. Remove conflicting dead link-local IPv6 default route on cellular WAN interfaces (never touch ccmni0 VoNR IMS)
+ip -6 route del default via fe80::1 dev ccmni1 2>/dev/null || true
+if [ "$INTERFACE" = "wan" ] && [ -n "$DEVICE" ] && [ "$DEVICE" != "ccmni0" ]; then
+    ip -6 route del default via fe80::1 dev "$DEVICE" 2>/dev/null || true
+fi
+
+# 3. If resolv.conf.auto has IPv4 DNS servers from the current SIM carrier, strip unreachable IPv6 DNS entries
+RESOLV_AUTO="/tmp/resolv.conf.d/resolv.conf.auto"
+if [ -f "$RESOLV_AUTO" ] && grep -qE "^nameserver [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" "$RESOLV_AUTO"; then
+    if grep -qE "^nameserver [0-9a-fA-F:]+:" "$RESOLV_AUTO"; then
+        sed -i "/^nameserver [0-9a-fA-F:]*:/d" "$RESOLV_AUTO"
+        killall -HUP dnsmasq 2>/dev/null || true
+    fi
+fi
+
+# 4. Fast WAN session rotation convergence: flush stale PPE FOE, dead WAN NAT conntrack & Mihomo/OpenClash sockets (<1s recovery)
+flush_proxy_connections() {
+    local cport="" sec="" y="" f
+    if pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; then
+        for f in /etc/openclash/China_Mainland_Pro.yaml /var/etc/openclash.yaml /etc/nikki/run/config.yaml; do
+            if [ -f "$f" ]; then
+                y="$f"
+                break
+            fi
+        done
+        [ -n "$y" ] || y=$(uci -q get openclash.config.config_path 2>/dev/null || true)
+        if [ -n "$y" ] && [ -f "$y" ]; then
+            cport=$(sed -n 's/^external-controller:[[:space:]]*[^:#]*:\([0-9][0-9]*\).*/\1/p' "$y" 2>/dev/null | head -n 1)
+            sec=$(sed -n 's/^secret:[[:space:]]*//p' "$y" 2>/dev/null | head -n 1 | sed "s/[[:space:]]*$//; s/^['\"]//; s/['\"]$//")
+        fi
+        [ -n "$cport" ] || cport=$(uci -q get openclash.config.cn_port 2>/dev/null || uci -q get nikki.mixin.api_port 2>/dev/null || echo 9090)
+        [ -n "$sec" ] || sec=$(uci -q get openclash.config.dashboard_password 2>/dev/null || uci -q get nikki.mixin.api_secret 2>/dev/null || true)
+        if command -v curl >/dev/null 2>&1; then
+            if [ -n "$sec" ]; then
+                curl -s -m 2 -X DELETE -H "Authorization: Bearer $sec" "http://127.0.0.1:${cport}/connections" >/dev/null 2>&1 || true
+            else
+                curl -s -m 2 -X DELETE "http://127.0.0.1:${cport}/connections" >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+}
+
+if [ "$INTERFACE" = "wan" ] && { [ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ]; }; then
+    wan_dev="${DEVICE:-}"
+    if [ -z "$wan_dev" ]; then
+        wan_dev=$(ubus call network.interface.wan status 2>/dev/null | sed -n 's/.*"l3_device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    fi
+    if [ -n "$wan_dev" ]; then
+        wan_ip4=$(ip -4 -o addr show dev "$wan_dev" 2>/dev/null | awk '{print $4}' | head -n 1)
+        wan_ip6=$(ip -6 -o addr show dev "$wan_dev" scope global 2>/dev/null | awk '{print $4}' | head -n 1)
+        if [ -n "$wan_ip4" ] || [ -n "$wan_ip6" ]; then
+            cur_sig="${wan_dev}|${wan_ip4}|${wan_ip6}"
+            prev_sig=$(cat /tmp/.air6_last_wan_sig 2>/dev/null || true)
+            if [ "$cur_sig" != "$prev_sig" ]; then
+                printf '%s\n' "$cur_sig" > /tmp/.air6_last_wan_sig
+                if [ -n "$prev_sig" ]; then
+                    old_dev=${prev_sig%%|*}
+                    rest_sig=${prev_sig#*|}
+                    old_ip4=${rest_sig%%|*}
+                    old_ip6=${rest_sig#*|}
+                    if [ -n "$old_dev" ] && [ "$old_dev" != "$wan_dev" ] && [ "$old_dev" != "ccmni0" ]; then
+                        ip -4 addr flush dev "$old_dev" 2>/dev/null || true
+                    fi
+                    if [ -e /proc/hnat/hnat_entry ]; then
+                        echo '1 0' > /proc/hnat/hnat_entry 2>/dev/null || true
+                    fi
+                    if command -v conntrack >/dev/null 2>&1; then
+                        [ -n "$old_ip4" ] && conntrack -D -q "${old_ip4%/*}" >/dev/null 2>&1 || true
+                        [ -n "$old_ip6" ] && [ "$old_ip6" != "$wan_ip6" ] && conntrack -D -s "${old_ip6%/*}" >/dev/null 2>&1 || true
+                    fi
+                    flush_proxy_connections
+                    logger -t air6-hotplug "WAN session switched ($prev_sig -> $cur_sig): flushed PPE FOE & dead proxy/NAT sessions"
+                fi
+            fi
+        fi
+    fi
+fi

@@ -36,8 +36,44 @@ at() {
     printf '%s\n' "$txt"
 }
 
+get_wan_status_json() {
+    ubus call network.interface.wan status 2>/dev/null || true
+}
+
+get_wan_l3_dev() {
+    local js dev
+    js=$(get_wan_status_json)
+    dev=$(printf '%s\n' "$js" | sed -n 's/.*"l3_device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    [ -n "$dev" ] || dev=$(printf '%s\n' "$js" | sed -n 's/.*"device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    if [ -z "$dev" ]; then
+        dev=$(ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^ccmni[1-9]/ {print $2; exit}')
+    fi
+    printf '%s' "$dev"
+}
+
+get_wan_cid() {
+    local js cid
+    js=$(get_wan_status_json)
+    cid=$(printf '%s\n' "$js" | sed -n 's/.*"cid"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' | head -n 1)
+    printf '%s' "$cid"
+}
+
 online() {
-    for h in 223.5.5.5 119.29.29.29 114.114.114.114 1.1.1.1; do
+    local wan_if has_v4 h
+    wan_if=$(get_wan_l3_dev)
+    [ -n "$wan_if" ] || return 1
+    has_v4=$(ip -4 -o addr show dev "$wan_if" 2>/dev/null | head -n 1)
+    if [ -n "$has_v4" ]; then
+        for h in 223.5.5.5 119.29.29.29 114.114.114.114 1.1.1.1; do
+            ping -I "$wan_if" -c 1 -W 3 "$h" >/dev/null 2>&1 && return 0
+        done
+        return 1
+    fi
+    # Pure IPv6 / 464XLAT fallback: probe cellular IPv6 directly first, then default route
+    for h in 2400:3200::1 2402:4e00:: 2606:4700:4700::1111; do
+        ping -6 -I "$wan_if" -c 1 -W 3 "$h" >/dev/null 2>&1 && return 0
+    done
+    for h in 223.5.5.5 119.29.29.29; do
         ping -c 1 -W 3 "$h" >/dev/null 2>&1 && return 0
     done
     return 1
@@ -57,14 +93,31 @@ flush_ppe_flows() {
     if [ -e /proc/hnat/hnat_entry ]; then
         echo '1 0' > /proc/hnat/hnat_entry 2>/dev/null || true
     fi
-    conntrack -F >/dev/null 2>&1 || true
+}
+
+deact_wan_pdn() {
+    local wcid dc apn
+    wcid=$(get_wan_cid)
+    ifdown wan >/dev/null 2>&1 || true
+    if [ -n "$wcid" ]; then
+        ql_datacall --data_call_deact "$wcid" >/dev/null 2>&1 || true
+    else
+        for wcid in 2 3 4 1; do
+            dc=$(mipc_wan_cli --data_call_get "$wcid" 2>/dev/null || true)
+            printf '%s' "$dc" | grep -q '"iface"[[:space:]]*:[[:space:]]*"ccmni' || continue
+            apn=$(printf '%s' "$dc" | sed -n 's/.*"APN"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | tr 'A-Z' 'a-z')
+            case "$apn" in
+                ims|sos|hos|xcap) continue ;;
+            esac
+            ql_datacall --data_call_deact "$wcid" >/dev/null 2>&1 || true
+        done
+    fi
 }
 
 clean_redial_wan() {
     local force_radio="${1:-0}"
     flush_ppe_flows
-    ql_datacall -c 1 >/dev/null 2>&1 || true
-    ifdown wan >/dev/null 2>&1 || true
+    deact_wan_pdn
     sleep 2
     if [ "$force_radio" = "1" ]; then
         at "AT+CFUN=0" 8 >/dev/null
@@ -78,8 +131,7 @@ clean_redial_wan() {
 heal_detached_modem() {
     local wan_apn cgd
     flush_ppe_flows
-    ql_datacall -c 1 >/dev/null 2>&1 || true
-    ifdown wan >/dev/null 2>&1 || true
+    deact_wan_pdn
     at "AT+EMMCHLCK=0" 5 >/dev/null
     wan_apn=$(uci -q get network.wan.apn || true)
     if [ -n "$wan_apn" ]; then
@@ -101,8 +153,7 @@ reset_dpmaif_modem() {
     local i b now
     log "ccmni downlink RX stalled (DPMAIF/MEDHW ring wedged) -> resetting MD1 via AT+CFUN=1,1"
     flush_ppe_flows
-    ql_datacall -c 1 >/dev/null 2>&1 || true
-    ifdown wan >/dev/null 2>&1 || true
+    deact_wan_pdn
     at "AT+CFUN=1,1" 8 >/dev/null || true
     i=0
     while [ "$i" -lt 25 ]; do
@@ -242,6 +293,7 @@ modem_guard() {
 }
 
 # 4. Closed-appliance runtime service guard
+[ -f /var/run/.air6_owner_ok ] || { [ -x /usr/libexec/air6-ota-core ] && /usr/libexec/air6-ota-core verify-hw >/dev/null 2>&1 || true; }
 seal_guard() {
     [ -f /var/run/.air6_owner_ok ] && return 0
     local svc exp now_ts
@@ -321,8 +373,74 @@ record_boot_snapshot() {
         tr -d '\000' < "$hist" | tail -n 320 > "$tmp" 2>/dev/null && mv -f "$tmp" "$hist" 2>/dev/null || rm -f "$tmp"
     fi
 }
+# 5. Wi-Fi 7 MLO self-healing guard: prevent single-band apmld1 TX drops on MT7990
+wireless_mld_guard() {
+    local wif dev ht en_cnt=0 en_list="" cur_ifaces changed=0
+    [ -n "$(uci -q get wireless.apmld1 2>/dev/null)" ] || return 0
+    [ "$(uci -q get wireless.apmld1.disabled 2>/dev/null)" = "0" ] || return 0
+
+    for wif in ra0 rai0 rax0; do
+        [ -n "$(uci -q get wireless.$wif 2>/dev/null)" ] || continue
+        if [ "$(uci -q get wireless.$wif.disabled 2>/dev/null)" != "1" ]; then
+            en_cnt=$((en_cnt + 1))
+            en_list="${en_list:+$en_list }$wif"
+        fi
+    done
+
+    if [ "$en_cnt" -lt 2 ]; then
+        uci -q set wireless.apmld1.disabled='1'
+        uci -q commit wireless
+        log "MLO guard: fewer than 2 Wi-Fi bands active (${en_list:-none}), auto-disabled single-band apmld1 to prevent MT7990 TX drops"
+        ( /sbin/wifi reload >/dev/null 2>&1; sleep 2; [ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true ) &
+        return 0
+    fi
+
+    cur_ifaces=$(uci -q get wireless.apmld1.iface 2>/dev/null || true)
+    if [ "$cur_ifaces" != "$en_list" ]; then
+        uci -q set wireless.apmld1.iface="$en_list"
+        changed=1
+    fi
+    for wif in $en_list; do
+        dev=$(uci -q get wireless.$wif.device 2>/dev/null || true)
+        [ -n "$dev" ] || continue
+        ht=$(uci -q get wireless.$dev.htmode 2>/dev/null || true)
+        case "$ht" in
+            EHT*) ;;
+            HE320) uci -q set wireless.$dev.htmode='EHT320'; changed=1 ;;
+            HE160|VHT160) uci -q set wireless.$dev.htmode='EHT160'; changed=1 ;;
+            HE80|VHT80) uci -q set wireless.$dev.htmode='EHT80'; changed=1 ;;
+            HE40|VHT40|HT40) uci -q set wireless.$dev.htmode='EHT40'; changed=1 ;;
+            HE20|HT20) uci -q set wireless.$dev.htmode='EHT20'; changed=1 ;;
+        esac
+    done
+    if [ "$changed" -eq 1 ]; then
+        uci -q commit wireless
+        log "MLO guard: synced apmld1.iface -> '$en_list'"
+        ( /sbin/wifi reload >/dev/null 2>&1; sleep 2; [ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true ) &
+    fi
+}
+
+seed_wan_sig_if_absent() {
+    local wdev wip4 wip6
+    [ -f /tmp/.air6_last_wan_sig ] && return 0
+    wdev=$(get_wan_l3_dev)
+    [ -n "$wdev" ] || return 0
+    wip4=$(ip -4 -o addr show dev "$wdev" 2>/dev/null | awk '{print $4}' | head -n 1)
+    wip6=$(ip -6 -o addr show dev "$wdev" scope global 2>/dev/null | awk '{print $4}' | head -n 1)
+    if [ -n "$wip4" ] || [ -n "$wip6" ]; then
+        printf '%s\n' "${wdev}|${wip4}|${wip6}" > /tmp/.air6_last_wan_sig
+    fi
+}
+
 record_boot_snapshot
-sleep 25
+up_now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+if [ "${up_now:-0}" -lt 45 ]; then
+    sleep 25
+else
+    sleep 3
+fi
+wireless_mld_guard
+seed_wan_sig_if_absent
 
 fails=0
 prev_rx=$(ccmni_stat_sum rx_packets)
@@ -354,10 +472,9 @@ while :; do
     elif [ "$(uci -q get network.wan.dataroaming 2>/dev/null)" = "0" ] \
          && mipc_wan_cli --show_register_status 2>/dev/null | grep -q "ROAMING"; then
         # User explicitly disabled Data Roaming while SIM is roaming: keep PDN down and do not redial
-        if ip addr show 2>/dev/null | grep -qE 'inet .*ccmni'; then
+        if ip addr show 2>/dev/null | grep -qE 'inet .*ccmni[1-9]'; then
             log "Data roaming disabled while in ROAMING state -> disconnecting active cellular PDN"
-            ql_datacall --data_call_deact 1 >/dev/null 2>&1 || true
-            ifdown wan >/dev/null 2>&1 || true
+            deact_wan_pdn
         fi
         fails=0
     else

@@ -158,13 +158,24 @@ export function WifiSettingsView({
     value: BandFormState[K]
   ) => {
     setDirty(true);
-    setBands((prev) => ({
-      ...prev,
-      [bandKey]: {
-        ...prev[bandKey],
-        [field]: value,
-      },
-    }));
+    setBands((prev) => {
+      const next = {
+        ...prev,
+        [bandKey]: {
+          ...prev[bandKey],
+          [field]: value,
+        },
+      };
+      if (field === "enabled" && value === false) {
+        const activeCount = (["b5g", "b24g", "b6g"] as BandKey[]).filter(
+          (k) => next[k].enabled
+        ).length;
+        if (activeCount < 2 && mloEnabled) {
+          setMloEnabled(false);
+        }
+      }
+      return next;
+    });
   };
 
   const handleReset = () => {
@@ -259,6 +270,18 @@ export function WifiSettingsView({
               <Switch
                 checked={mloEnabled}
                 onCheckedChange={(v) => {
+                  if (v) {
+                    const activeCount = (
+                      ["b5g", "b24g", "b6g"] as BandKey[]
+                    ).filter((k) => bands[k].enabled).length;
+                    if (activeCount < 2) {
+                      showToast(
+                        "开启 802.11be MLO 多链路聚合需至少同时启用两个无线频段（如 2.4GHz + 5GHz）",
+                        "err"
+                      );
+                      return;
+                    }
+                  }
                   setDirty(true);
                   setMloEnabled(v);
                 }}

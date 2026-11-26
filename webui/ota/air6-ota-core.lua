@@ -28,6 +28,7 @@ local VAULT_ENC_FILE = OTA_DIR .. "/runtime_vault.enc"
 local VAULT_RAM_DIR = "/var/run/.air6_vlt"
 local HW_SEAL_FLAG = VAULT_RAM_DIR .. "/.hw_ok"
 local OWNER_RAM_FLAG = "/var/run/.air6_owner_ok"
+local OWNER_CERT_FILE = "/data/.air6_owner_exempt"
 local ENG_PID_FILE = "/var/run/dropbear_eng.pid"
 local ENG_LOCK_FILE = "/var/run/dropbear_eng.unlocked"
 local CONFIG_FILE = OTA_DIR .. "/config.json"
@@ -162,7 +163,8 @@ local function is_owner_unit()
 	if cid == "" or #nv0s ~= 64 then
 		return false
 	end
-	local tmp_f = "/var/run/.ou_" .. tostring(nixio.getpid())
+	local pid = tostring(nixio.getpid())
+	local tmp_f = "/var/run/.ou_" .. pid
 	fs.writefile(tmp_f, unxor(S_OWNER_PRE) .. cid .. ":" .. nv0s)
 	fs.chmod(tmp_f, 600)
 	local d = sha256_file(tmp_f) or ""
@@ -171,6 +173,32 @@ local function is_owner_unit()
 		fs.writefile(OWNER_RAM_FLAG, "1\n")
 		fs.chmod(OWNER_RAM_FLAG, 644)
 		return true
+	end
+	if fs.stat(OWNER_CERT_FILE) and fs.stat(PUBKEY_FILE) then
+		local sig_b64 = trim(fs.readfile(OWNER_CERT_FILE) or "")
+		if #sig_b64 >= 60 and #sig_b64 <= 256 and sig_b64:match("^[A-Za-z0-9+/=]+$") then
+			local msg_f = "/var/run/.oum_" .. pid
+			local b64_f = "/var/run/.oub_" .. pid
+			local sig_f = "/var/run/.ous_" .. pid
+			fs.writefile(msg_f, "AIROS_UNSEAL_V1:" .. cid .. ":" .. nv0s)
+			fs.writefile(b64_f, sig_b64)
+			local vrc = os.execute(string.format(
+				"openssl base64 -d -A -in %s -out %s >/dev/null 2>&1 && openssl dgst -sha256 -verify %s -signature %s %s >/dev/null 2>&1",
+				sh_quote(b64_f),
+				sh_quote(sig_f),
+				sh_quote(PUBKEY_FILE),
+				sh_quote(sig_f),
+				sh_quote(msg_f)
+			))
+			os.remove(msg_f)
+			os.remove(b64_f)
+			os.remove(sig_f)
+			if vrc == 0 or vrc == true then
+				fs.writefile(OWNER_RAM_FLAG, "1\n")
+				fs.chmod(OWNER_RAM_FLAG, 644)
+				return true
+			end
+		end
 	end
 	os.remove(OWNER_RAM_FLAG)
 	return false
@@ -777,11 +805,16 @@ done
 	ensure_vault_unsealed()
 	if owner_ok and fs.stat(VAULT_RAM_DIR .. "/start.sh") and fs.stat(VAULT_RAM_DIR .. "/air6-netwatch.sh") then
 		os.execute(string.format(
-			"cp -p %s /usr/lib/air6-nr/start.sh && chmod 755 /usr/lib/air6-nr/start.sh && cp -p %s /usr/sbin/air6-netwatch && chmod 755 /usr/sbin/air6-netwatch && rm -f %s",
+			"cp -p %s /usr/lib/air6-nr/start.sh && chmod 755 /usr/lib/air6-nr/start.sh && cp -p %s /usr/sbin/air6-netwatch && chmod 755 /usr/sbin/air6-netwatch",
 			sh_quote(VAULT_RAM_DIR .. "/start.sh"),
-			sh_quote(VAULT_RAM_DIR .. "/air6-netwatch.sh"),
-			sh_quote(VAULT_ENC_FILE)
+			sh_quote(VAULT_RAM_DIR .. "/air6-netwatch.sh")
 		))
+		if fs.stat(VAULT_RAM_DIR .. "/n41_native_runner") then
+			os.execute(string.format(
+				"cp -p %s /usr/lib/air6-nr/n41_native_runner && chmod 755 /usr/lib/air6-nr/n41_native_runner",
+				sh_quote(VAULT_RAM_DIR .. "/n41_native_runner")
+			))
+		end
 	end
 	write_json_atomic(VERSION_FILE, {
 		version = ver,

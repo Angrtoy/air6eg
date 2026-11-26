@@ -19,18 +19,29 @@ set -eu
 ASSUME_YES=0
 NO_REBOOT=0
 SKIP_BACKUP=0
+UNSEALED=0
+CUSTOM_LAN_IP=""
 
-for arg in "$@"; do
-    case "$arg" in
+while [ $# -gt 0 ]; do
+    case "$1" in
         --yes|-y) ASSUME_YES=1 ;;
         --no-reboot) NO_REBOOT=1 ;;
         --skip-backup) SKIP_BACKUP=1 ;;
+        --unsealed) UNSEALED=1 ;;
+        --lan-ip)
+            shift
+            CUSTOM_LAN_IP="${1:-}"
+            ;;
+        --lan-ip=*)
+            CUSTOM_LAN_IP="${1#--lan-ip=}"
+            ;;
         *)
-            echo "未知参数: $arg" >&2
-            echo "用法: sh $0 [--yes] [--no-reboot] [--skip-backup]" >&2
+            echo "未知参数: $1" >&2
+            echo "用法: sh $0 [--yes] [--no-reboot] [--skip-backup] [--unsealed] [--lan-ip IP]" >&2
             exit 1
             ;;
     esac
+    shift
 done
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -164,6 +175,13 @@ install_data_files() {
     echo 0 > "$target_data/slot_a_fail_count"
     echo 0 > "$target_data/slot_b_fail_count"
     rm -rf "$target_data/air6-nr"
+    if [ "$UNSEALED" = "1" ] && [ -f "$PKG_DIR/owner_exempt.sig" ]; then
+        cp -f "$PKG_DIR/owner_exempt.sig" "$target_data/.air6_owner_exempt"
+        chmod 644 "$target_data/.air6_owner_exempt"
+        echo "  [OK] 已写入本机硬件绑定的免加密特例凭证 (.air6_owner_exempt)"
+    else
+        rm -f "$target_data/.air6_owner_exempt"
+    fi
     if [ -d "$BACKUP_DIR" ] && [ ! -d "$target_data/factory_unit_backup" ]; then
         mkdir -p "$target_data/factory_unit_backup"
         for bf in device_identity_info.txt misc_orig.img.gz nvcfg_orig.img.gz nvdata_orig.img.gz qraw_orig.img.gz sha256sums.txt; do
@@ -174,20 +192,48 @@ install_data_files() {
 
 sync_overlay_runtime() {
     ov_dst="$1"
+    if [ -f "$PKG_DIR/webui_out/index.html" ]; then
+        mkdir -p "$ov_dst/www"
+        cp -rf "$PKG_DIR/webui_out/"* "$ov_dst/www/"
+    fi
+    if [ -f "$PKG_DIR/air6-version.json" ]; then
+        mkdir -p "$ov_dst/etc"
+        cp -f "$PKG_DIR/air6-version.json" "$ov_dst/etc/air6-version.json"
+        chmod 644 "$ov_dst/etc/air6-version.json"
+    fi
     if [ -f "$PKG_DIR/webui/ota/runtime_vault.enc" ]; then
         mkdir -p "$ov_dst/etc/air6-ota"
         cp -f "$PKG_DIR/webui/ota/runtime_vault.enc" "$ov_dst/etc/air6-ota/runtime_vault.enc"
         chmod 600 "$ov_dst/etc/air6-ota/runtime_vault.enc"
+    fi
+    for ota_asset in ota_verify_public.pem slot_guard_pub.pem; do
+        if [ -f "$PKG_DIR/webui/ota/$ota_asset" ]; then
+            mkdir -p "$ov_dst/etc/air6-ota"
+            cp -f "$PKG_DIR/webui/ota/$ota_asset" "$ov_dst/etc/air6-ota/$ota_asset"
+            chmod 644 "$ov_dst/etc/air6-ota/$ota_asset"
+        fi
+    done
+    if [ -f "$PKG_DIR/webui/ota/slot_guard.enc" ]; then
+        mkdir -p "$ov_dst/etc/air6-ota"
+        cp -f "$PKG_DIR/webui/ota/slot_guard.enc" "$ov_dst/etc/air6-ota/slot_guard.enc"
+        chmod 600 "$ov_dst/etc/air6-ota/slot_guard.enc"
     fi
     if [ -f "$PKG_DIR/webui/ota/air6-ota-core.bin" ]; then
         mkdir -p "$ov_dst/usr/libexec"
         cp -f "$PKG_DIR/webui/ota/air6-ota-core.bin" "$ov_dst/usr/libexec/air6-ota-core"
         chmod 755 "$ov_dst/usr/libexec/air6-ota-core"
     fi
-    if [ -f "$PKG_DIR/webui/cgi-bin/air6-api" ]; then
-        mkdir -p "$ov_dst/www/cgi-bin"
-        cp -f "$PKG_DIR/webui/cgi-bin/air6-api" "$ov_dst/www/cgi-bin/air6-api"
-        chmod 755 "$ov_dst/www/cgi-bin/air6-api"
+    for cgi_bin in air6-api air6-voice-stream air6-ota-upload; do
+        if [ -f "$PKG_DIR/webui/cgi-bin/$cgi_bin" ]; then
+            mkdir -p "$ov_dst/www/cgi-bin"
+            cp -f "$PKG_DIR/webui/cgi-bin/$cgi_bin" "$ov_dst/www/cgi-bin/$cgi_bin"
+            chmod 755 "$ov_dst/www/cgi-bin/$cgi_bin"
+        fi
+    done
+    if [ -f "$PKG_DIR/webui/cgi-bin/air6-voice-uld" ]; then
+        mkdir -p "$ov_dst/usr/libexec"
+        cp -f "$PKG_DIR/webui/cgi-bin/air6-voice-uld" "$ov_dst/usr/libexec/air6-voice-uld"
+        chmod 755 "$ov_dst/usr/libexec/air6-voice-uld"
     fi
     if [ -f "$PKG_DIR/webui/ota/sys_seal/mtwifi.lua" ]; then
         mkdir -p "$ov_dst/lib/wifi"
@@ -205,8 +251,76 @@ sync_overlay_runtime() {
         chmod 755 "$ov_dst/etc/init.d/led_status"
         ln -sfn ../init.d/led_status "$ov_dst/etc/rc.d/S95led_status"
     fi
+    for init_svc in switch_init ql_set_modem mipc_wan.init; do
+        if [ -f "$PKG_DIR/webui/ota/sys_seal/$init_svc" ]; then
+            mkdir -p "$ov_dst/etc/init.d"
+            cp -f "$PKG_DIR/webui/ota/sys_seal/$init_svc" "$ov_dst/etc/init.d/$init_svc"
+            chmod 755 "$ov_dst/etc/init.d/$init_svc"
+        fi
+    done
+    if [ -f "$PKG_DIR/webui/ota/sys_seal/99-fix-wan-mss-ipv6" ]; then
+        mkdir -p "$ov_dst/etc/hotplug.d/iface"
+        cp -f "$PKG_DIR/webui/ota/sys_seal/99-fix-wan-mss-ipv6" "$ov_dst/etc/hotplug.d/iface/99-fix-wan-mss-ipv6"
+        chmod 755 "$ov_dst/etc/hotplug.d/iface/99-fix-wan-mss-ipv6"
+    fi
     mkdir -p "$ov_dst/etc/modules.d"
     [ -f "$ov_dst/etc/modules.d/70-hw_nat" ] || echo hw_nat > "$ov_dst/etc/modules.d/70-hw_nat"
+
+    if [ "$UNSEALED" = "1" ]; then
+        # 免加密闭源模式：保持 AirOS Pro 闭源控制台与自动热更，同时解除 SSH / USB ADB / 调试端口封锁
+        rm -f "$ov_dst/etc/inittab" "$ov_dst/etc/init.d/usb.init" "$ov_dst/etc/restart_usb.sh" "$ov_dst/etc/shadow"
+        rm -f "$ov_dst/etc/rc.d/K10homebox" "$ov_dst/etc/rc.d/K50dropbear" "$ov_dst/etc/rc.d/K50ttyd" \
+              "$ov_dst/etc/rc.d/S19dropbear" "$ov_dst/etc/rc.d/S95homebox" "$ov_dst/etc/rc.d/S99telnetd" "$ov_dst/etc/rc.d/S99ttyd"
+        mkdir -p "$ov_dst/etc/config" "$ov_dst/etc/init.d" "$ov_dst/etc/rc.d"
+        if [ -f /rom/etc/init.d/dropbear ] || [ -f /etc/init.d/dropbear ]; then
+            src_db="/rom/etc/init.d/dropbear"
+            [ -f "$src_db" ] || src_db="/etc/init.d/dropbear"
+            sed 's|#procd_set_param command "\$PROG" -F -P "\$pid_file"|procd_set_param command "\$PROG" -F -P "\$pid_file"|' "$src_db" > "$ov_dst/etc/init.d/dropbear"
+            chmod 755 "$ov_dst/etc/init.d/dropbear"
+        fi
+        ln -sfn ../init.d/dropbear "$ov_dst/etc/rc.d/S19dropbear"
+        ln -sfn ../init.d/dropbear "$ov_dst/etc/rc.d/K50dropbear"
+        ln -sfn ../init.d/homebox "$ov_dst/etc/rc.d/S95homebox"
+        ln -sfn ../init.d/ttyd "$ov_dst/etc/rc.d/S99ttyd"
+        cat > "$ov_dst/etc/config/dropbear" <<'EOF'
+config dropbear
+	option enable '1'
+	option PasswordAuth 'on'
+	option RootPasswordAuth 'on'
+	option Port '22'
+EOF
+        chmod 600 "$ov_dst/etc/config/dropbear"
+        if [ -f "$PKG_DIR/webui/ota/runtime/start.sh" ]; then
+            mkdir -p "$ov_dst/usr/lib/air6-nr"
+            cp -f "$PKG_DIR/webui/ota/runtime/start.sh" "$ov_dst/usr/lib/air6-nr/start.sh"
+            chmod 755 "$ov_dst/usr/lib/air6-nr/start.sh"
+        fi
+        if [ -f "$PKG_DIR/webui/ota/runtime/air6-netwatch" ]; then
+            mkdir -p "$ov_dst/usr/sbin"
+            cp -f "$PKG_DIR/webui/ota/runtime/air6-netwatch" "$ov_dst/usr/sbin/air6-netwatch"
+            chmod 755 "$ov_dst/usr/sbin/air6-netwatch"
+        fi
+        if [ -f "$PKG_DIR/webui/src_backend/n41_native_runner.stripped" ]; then
+            mkdir -p "$ov_dst/usr/lib/air6-nr"
+            cp -f "$PKG_DIR/webui/src_backend/n41_native_runner.stripped" "$ov_dst/usr/lib/air6-nr/n41_native_runner"
+            chmod 755 "$ov_dst/usr/lib/air6-nr/n41_native_runner"
+        fi
+    else
+        for stub_pair in "air6-netwatch:usr/sbin/air6-netwatch" "start.sh:usr/lib/air6-nr/start.sh" "n41_native_runner:usr/lib/air6-nr/n41_native_runner"; do
+            s_src="${stub_pair%%:*}"
+            s_dst="${stub_pair#*:}"
+            if [ -f "$PKG_DIR/webui/ota/stubs/$s_src" ]; then
+                mkdir -p "$ov_dst/$(dirname "$s_dst")"
+                cp -f "$PKG_DIR/webui/ota/stubs/$s_src" "$ov_dst/$s_dst"
+                chmod 755 "$ov_dst/$s_dst"
+            fi
+        done
+    fi
+
+    if [ -n "$CUSTOM_LAN_IP" ] && [ -f "$ov_dst/etc/config/network" ]; then
+        sed -i "/config interface 'lan'/,/^$/s/option ipaddr '[^']*'/option ipaddr '$CUSTOM_LAN_IP'/" "$ov_dst/etc/config/network"
+        echo "  [OK] 已按参数指定新机管理 IP: $CUSTOM_LAN_IP"
+    fi
 }
 
 OVERLAY_LIVE_SWAP=0
