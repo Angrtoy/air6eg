@@ -752,22 +752,26 @@ local function collect_modem_cached(force)
 				fields[#fields + 1] = trim(tok)
 			end
 			local is_pcc = role_raw:find("PCC", 1, true) ~= nil
-			local band_n, pci_n, arfcn_n, bw_code, mimo_layers, scc_state, dl_phy_10kbps
+			local band_n, pci_n, arfcn_n, bw_code, mimo_layers, scc_state, ul_state, dl_prb, dl_phy_10kbps
 			if is_pcc then
 				band_n = tonumber(fields[1]) or 0
 				pci_n = tonumber(fields[2]) or 0
 				arfcn_n = tonumber(fields[3]) or 0
 				bw_code = tonumber(fields[4]) or 8
 				mimo_layers = tonumber(fields[6])
+				dl_prb = tonumber(fields[10]) or 0
 				dl_phy_10kbps = tonumber(fields[18]) or 0
 				scc_state = 2
+				ul_state = 1
 			else
 				scc_state = tonumber(fields[1]) or 0
+				ul_state = tonumber(fields[2]) or 0
 				band_n = tonumber(fields[3]) or 0
 				pci_n = tonumber(fields[4]) or 0
 				arfcn_n = tonumber(fields[5]) or 0
 				bw_code = tonumber(fields[6]) or 8
 				mimo_layers = tonumber(fields[8])
+				dl_prb = tonumber(fields[12]) or 0
 				dl_phy_10kbps = tonumber(fields[20]) or 0
 			end
 			if band_n > 0 and arfcn_n > 0 and (is_pcc or scc_state >= 1) then
@@ -783,7 +787,7 @@ local function collect_modem_cached(force)
 					mimo_label = "4R · 3流 (Rank 3)"
 				elseif live_rank == 2 then
 					mimo_label = "4R · 2流 (Rank 2)"
-				elseif dl_phy_10kbps > 50 then
+				elseif dl_phy_10kbps > 50 or dl_prb > 0 then
 					mimo_label = "4R · 单流 (Rank 1)"
 				else
 					mimo_label = "4x4 就绪 (空闲 RI=1)"
@@ -797,8 +801,8 @@ local function collect_modem_cached(force)
 				local cc_status
 				if is_pcc then
 					cc_status = "主载波激活"
-				elseif scc_state >= 2 then
-					cc_status = (dl_phy_10kbps > 50) and "辅载波并发传输中" or "辅载波已激活并发"
+				elseif scc_state >= 1 then
+					cc_status = (dl_phy_10kbps > 50 or dl_prb > 0 or ul_state >= 1) and "辅载波并发传输中" or "辅载波已激活并发"
 				else
 					cc_status = "辅载波已配待命 (流量唤醒)"
 				end
@@ -816,7 +820,7 @@ local function collect_modem_cached(force)
 					sinr = cc_sinr,
 					sccState = scc_state,
 					status = cc_status,
-					active = is_pcc or (scc_state >= 2),
+					active = is_pcc or (scc_state >= 1),
 				}
 			end
 		end
@@ -1337,29 +1341,63 @@ local function load_or_update_traffic_ledger(nc, mono, dl_mbps, ul_mbps, flush_m
 	return st
 end
 
+local FAST_CACHE = {
+	wan = "/tmp/air6_wan_if_cache.json",
+	ct = "/tmp/air6_conntrack_cache.json",
+	wifi = "/tmp/air6_wifi_assoc_cache.json",
+	sys = "/tmp/air6_sys_fast_cache.json",
+	sig = "/tmp/air6_sig_fast.json",
+}
+
 local function get_realtime_wan_and_speed(flush_mode)
-	-- Detect active ccmni interface with IPv4/IPv6
+	-- Detect active ccmni interface with IPv4/IPv6 (6s cache invalidated automatically on WAN sig change)
 	local active_if = "ccmni2"
 	local ipv4, ipv6, mtu = "", "", 1500
-	local ip_out = sys.exec("ip addr show 2>/dev/null") or ""
-	local cur_if, cur_mtu = nil, 1500
-	for line in ip_out:gmatch("[^\n]+") do
-		local ifname, flags, m = line:match("^%d+:%s+([%w_%-]+):%s+<([^>]*)>.*mtu%s+(%d+)")
-		if ifname then
-			cur_if = ifname
-			cur_mtu = tonumber(m) or 1500
-		elseif cur_if and cur_if:match("^ccmni%d+$") then
-			local v4 = line:match("inet%s+([%d%.]+/%d+)")
-			if v4 then
-				active_if = cur_if
-				ipv4 = v4
-				mtu = cur_mtu
-			end
-			local v6 = line:match("inet6%s+([%x:]+/%d+)%s+scope%s+global")
-			if v6 and cur_if == active_if then
-				ipv6 = v6
+	local now_ts = os.time()
+	local wan_sig = trim(read_file_str("/tmp/.air6_last_wan_sig") or "")
+	local used_wan_cache = false
+	if not flush_mode then
+		local wst = nixio.fs.stat(FAST_CACHE.wan)
+		if wst and wst.mtime and (now_ts - wst.mtime) < 6 then
+			local wraw = read_file_str(FAST_CACHE.wan)
+			local wparsed = wraw and jsonc.parse(wraw)
+			if type(wparsed) == "table" and tostring(wparsed.sig or "") == wan_sig and type(wparsed.iface) == "string" then
+				active_if = wparsed.iface
+				ipv4 = tostring(wparsed.ipv4 or "")
+				ipv6 = tostring(wparsed.ipv6 or "")
+				mtu = tonumber(wparsed.mtu) or 1500
+				used_wan_cache = true
 			end
 		end
+	end
+	if not used_wan_cache then
+		local ip_out = sys.exec("ip addr show 2>/dev/null") or ""
+		local cur_if, cur_mtu = nil, 1500
+		for line in ip_out:gmatch("[^\n]+") do
+			local ifname, flags, m = line:match("^%d+:%s+([%w_%-]+):%s+<([^>]*)>.*mtu%s+(%d+)")
+			if ifname then
+				cur_if = ifname
+				cur_mtu = tonumber(m) or 1500
+			elseif cur_if and cur_if:match("^ccmni%d+$") then
+				local v4 = line:match("inet%s+([%d%.]+/%d+)")
+				if v4 then
+					active_if = cur_if
+					ipv4 = v4
+					mtu = cur_mtu
+				end
+				local v6 = line:match("inet6%s+([%x:]+/%d+)%s+scope%s+global")
+				if v6 and cur_if == active_if then
+					ipv6 = v6
+				end
+			end
+		end
+		write_file_atomic(FAST_CACHE.wan, jsonc.stringify({
+			sig = wan_sig,
+			iface = active_if,
+			ipv4 = ipv4,
+			ipv6 = ipv6,
+			mtu = mtu,
+		}))
 	end
 
 	local nc = read_proc_net_counters()
@@ -1476,6 +1514,19 @@ end
 local function collect_conntrack_and_top_clients(clients, lan_ip)
 	local total_conns = tonumber(trim(read_file_str("/proc/sys/net/netfilter/nf_conntrack_count") or "0")) or 0
 	local max_conns = tonumber(trim(read_file_str("/proc/sys/net/netfilter/nf_conntrack_max") or "65536")) or 65536
+	local now_ct = os.time()
+	local cst = nixio.fs.stat(FAST_CACHE.ct)
+	if cst and cst.mtime and (now_ct - cst.mtime) < 6 then
+		local craw = read_file_str(FAST_CACHE.ct)
+		local cparsed = craw and jsonc.parse(craw)
+		if type(cparsed) == "table" and type(cparsed.conns) == "table" and type(cparsed.top) == "table" then
+			if total_conns > 0 then
+				cparsed.conns.total = total_conns
+			end
+			cparsed.conns.max = max_conns
+			return cparsed.conns, cparsed.top
+		end
+	end
 
 	local client_by_ip = {}
 	if type(clients) == "table" then
@@ -1580,13 +1631,18 @@ local function collect_conntrack_and_top_clients(clients, lan_ip)
 		table.remove(top_list)
 	end
 
-	return {
+	local conns_res = {
 		total = total_conns,
 		max = max_conns,
 		tcp = tcp_c,
 		udp = udp_c,
 		other = other_c,
-	}, top_list
+	}
+	write_file_atomic(FAST_CACHE.ct, jsonc.stringify({
+		conns = conns_res,
+		top = top_list,
+	}))
+	return conns_res, top_list
 end
 
 local function build_traffic_telemetry(rt, clients, lan_ip)
@@ -1776,35 +1832,57 @@ local function get_thermals()
 	}
 end
 
-local function get_wifi_and_stations(u)
+local function get_wifi_and_stations(u, force_refresh)
 	local assoc_map = {}
 	local max_assoc_phy = 0
+	local now_wf = os.time()
+	local used_wf_cache = false
+	if not force_refresh then
+		local wst = nixio.fs.stat(FAST_CACHE.wifi)
+		if wst and wst.mtime and (now_wf - wst.mtime) < 6 then
+			local wraw = read_file_str(FAST_CACHE.wifi)
+			local wparsed = wraw and jsonc.parse(wraw)
+			if type(wparsed) == "table" and type(wparsed.assoc) == "table" then
+				assoc_map = wparsed.assoc
+				max_assoc_phy = tonumber(wparsed.maxPhy) or 0
+				used_wf_cache = true
+			end
+		end
+	end
 
-	for _, ifname in ipairs({ "ra0", "rai0", "rax0" }) do
-		local out = sys.exec("iwinfo " .. ifname .. " assoclist 2>/dev/null") or ""
-		local cur_mac, cur_rssi = nil, nil
-		for line in out:gmatch("[^\n]+") do
-			local mac, rssi = line:match("^([%x][%x]:[%x][%x]:[%x][%x]:[%x][%x]:[%x][%x]:[%x][%x])%s+([%-%d]+)%s*dBm")
-			if mac then
-				cur_mac = mac:lower()
-				cur_rssi = tonumber(rssi) or -55
-				assoc_map[cur_mac] = {
-					iface = ifname,
-					rssi = cur_rssi,
-					rxMbps = 0,
-					txMbps = 0,
-				}
-			elseif cur_mac and assoc_map[cur_mac] then
-				local rxm = line:match("RX:%s*([%d%.]+)%s*MBit/s")
-				if rxm then assoc_map[cur_mac].rxMbps = math.floor((tonumber(rxm) or 0) + 0.5) end
-				local txm = line:match("TX:%s*([%d%.]+)%s*MBit/s")
-				if txm then
-					local v = math.floor((tonumber(txm) or 0) + 0.5)
-					assoc_map[cur_mac].txMbps = v
-					if v > max_assoc_phy then max_assoc_phy = v end
+	if not used_wf_cache then
+		for _, ifname in ipairs({ "ra0", "rai0", "rax0" }) do
+			if u:get("wireless", ifname, "disabled") ~= "1" then
+				local out = sys.exec("iwinfo " .. ifname .. " assoclist 2>/dev/null") or ""
+				local cur_mac, cur_rssi = nil, nil
+				for line in out:gmatch("[^\n]+") do
+					local mac, rssi = line:match("^([%x][%x]:[%x][%x]:[%x][%x]:[%x][%x]:[%x][%x]:[%x][%x])%s+([%-%d]+)%s*dBm")
+					if mac then
+						cur_mac = mac:lower()
+						cur_rssi = tonumber(rssi) or -55
+						assoc_map[cur_mac] = {
+							iface = ifname,
+							rssi = cur_rssi,
+							rxMbps = 0,
+							txMbps = 0,
+						}
+					elseif cur_mac and assoc_map[cur_mac] then
+						local rxm = line:match("RX:%s*([%d%.]+)%s*MBit/s")
+						if rxm then assoc_map[cur_mac].rxMbps = math.floor((tonumber(rxm) or 0) + 0.5) end
+						local txm = line:match("TX:%s*([%d%.]+)%s*MBit/s")
+						if txm then
+							local v = math.floor((tonumber(txm) or 0) + 0.5)
+							assoc_map[cur_mac].txMbps = v
+							if v > max_assoc_phy then max_assoc_phy = v end
+						end
+					end
 				end
 			end
 		end
+		write_file_atomic(FAST_CACHE.wifi, jsonc.stringify({
+			assoc = assoc_map,
+			maxPhy = max_assoc_phy,
+		}))
 	end
 
 	local function count_for(ifn)
@@ -2441,7 +2519,7 @@ local function collect_lan_switch_status(u, clients, force_refresh)
 	local now = os.time()
 	if not force_refresh then
 		local st = nixio.fs.stat(LAN_PORTS_CACHE_PATH)
-		if st and st.mtime and (now - st.mtime) < 2 then
+		if st and st.mtime and (now - st.mtime) < 12 then
 			local raw = read_file_str(LAN_PORTS_CACHE_PATH)
 			local parsed = raw and jsonc.parse(raw)
 			if parsed and type(parsed.switchInfo) == "table" and type(parsed.ports) == "table" then
@@ -2982,11 +3060,6 @@ local function get_system_summary(rt)
 	local slot = cmdline:match("bootslot=([ab])") or "b"
 	local slot_label = (slot == "b") and "Slot B" or "Slot A"
 
-	local df_line = exec_trim("df -m /overlay | awk 'NR==2 {print $2, $3, $4}'")
-	local ov_tot, ov_used, ov_free = df_line:match("^(%d+)%s+(%d+)%s+(%d+)$")
-	local ov_tot_gb = string.format("%.2f", (tonumber(ov_tot) or 2600) / 1024)
-	local ov_free_gb = string.format("%.2f", (tonumber(ov_free) or 2300) / 1024)
-
 	local sec = rt.uptimeSec or 0
 	local days = math.floor(sec / 86400)
 	local hrs = math.floor((sec % 86400) / 3600)
@@ -2994,20 +3067,54 @@ local function get_system_summary(rt)
 	local up_str = days > 0 and string.format("%d天 %d小时 %d分", days, hrs, mins)
 		or (hrs > 0 and string.format("%d小时 %d分", hrs, mins) or string.format("%d分钟", math.max(1, mins)))
 
-	local unread_sms = get_unread_sms_count()
-	local watchdog_ok = (exec_trim("pgrep -f air6-netwatch") ~= "")
+	local now_sys = os.time()
+	local ov_free_text, kver_str, distro_str, unread_sms, watchdog_ok
+	local sst = nixio.fs.stat(FAST_CACHE.sys)
+	if sst and sst.mtime and (now_sys - sst.mtime) < 15 then
+		local sraw = read_file_str(FAST_CACHE.sys)
+		local sparsed = sraw and jsonc.parse(sraw)
+		if type(sparsed) == "table" and type(sparsed.kernel) == "string" then
+			ov_free_text = tostring(sparsed.overlayFreeText or "2.25 / 2.54 GB")
+			kver_str = sparsed.kernel
+			distro_str = tostring(sparsed.distro or "SoftBank AirOS Pro 2.6.4 (Commercial)")
+			unread_sms = tonumber(sparsed.unreadSms) or 0
+			watchdog_ok = (sparsed.watchdogRunning == true)
+		end
+	end
+	if not kver_str then
+		local df_line = exec_trim("df -m /overlay | awk 'NR==2 {print $2, $3, $4}'")
+		local ov_tot, ov_used, ov_free = df_line:match("^(%d+)%s+(%d+)%s+(%d+)$")
+		local ov_tot_gb = string.format("%.2f", (tonumber(ov_tot) or 2600) / 1024)
+		local ov_free_gb = string.format("%.2f", (tonumber(ov_free) or 2300) / 1024)
+		ov_free_text = ov_free_gb .. " / " .. ov_tot_gb .. " GB"
+		kver_str = "Linux " .. exec_trim("uname -r")
+		local ver_raw = read_file_str("/etc/air6-version.json")
+		local ver_tbl = ver_raw and jsonc.parse(ver_raw) or nil
+		local ver_num = (type(ver_tbl) == "table" and type(ver_tbl.version) == "string" and ver_tbl.version ~= "") and ver_tbl.version or "2.6.4"
+		distro_str = "SoftBank AirOS Pro " .. ver_num .. " (Commercial)"
+		unread_sms = get_unread_sms_count()
+		watchdog_ok = (exec_trim("pgrep -f air6-netwatch") ~= "")
+		write_file_atomic(FAST_CACHE.sys, jsonc.stringify({
+			overlayFreeText = ov_free_text,
+			kernel = kver_str,
+			distro = distro_str,
+			unreadSms = unread_sms,
+			watchdogRunning = watchdog_ok,
+		}))
+	end
+
 	local eng_open = false
-	if nixio.fs.stat("/var/run/dropbear_eng.unlocked") and exec_trim("pgrep dropbear") ~= "" then
+	if nixio.fs.stat("/var/run/dropbear_eng.unlocked") then
 		local u_raw = read_file_str("/var/run/dropbear_eng.unlocked")
 		local u_tbl = u_raw and jsonc.parse(u_raw) or nil
-		if type(u_tbl) == "table" and tonumber(u_tbl.expiresAt) and os.time() < tonumber(u_tbl.expiresAt) then
+		if type(u_tbl) == "table" and tonumber(u_tbl.expiresAt) and now_sys < tonumber(u_tbl.expiresAt) then
 			eng_open = true
 		end
 	end
 
 	return {
-		distro = "SoftBank AirOS Pro 2.4 (Commercial)",
-		kernel = "Linux " .. exec_trim("uname -r"),
+		distro = distro_str,
+		kernel = kver_str,
 		soc = "MediaTek T830 (MT6990 四核 A55)",
 		activeSlot = slot_label,
 		uptimeStr = up_str,
@@ -3016,7 +3123,7 @@ local function get_system_summary(rt)
 		ramUsedMb = ram_used,
 		ramTotalMb = ram_total,
 		ramPct = ram_pct,
-		overlayFreeText = ov_free_gb .. " / " .. ov_tot_gb .. " GB",
+		overlayFreeText = ov_free_text,
 		watchdogRunning = watchdog_ok,
 		engMaintOpen = eng_open,
 		ownerMode = IS_OWNER_UNIT,
@@ -3620,11 +3727,13 @@ local function sync_modem_sms(force)
 	end)
 
 	release_sms_lock()
+	if ok_run and (tonumber(imported_cnt) or 0) > 0 then
+		os.remove(FAST_CACHE.sys)
+	end
 	return ok_run and (imported_cnt or 0) or 0
 end
 
 get_unread_sms_count = function()
-	sync_modem_sms(false)
 	return tonumber(trim(sqlite_exec("SELECT COUNT(*) FROM sms WHERE read=0;"))) or 0
 end
 
@@ -5668,10 +5777,22 @@ if method == "GET" then
 		local rt = get_realtime_wan_and_speed()
 		local modem = collect_modem_cached(query.force == "1")
 
-		-- Real-time fast signal RSRP & registration overlay (~15ms, no AT lock contention)
+		-- Real-time fast signal RSRP & registration overlay (6s cached to eliminate CCCI IPC spam)
 		if query.force ~= "1" then
-			local live_sig = exec_trim("mipc_wan_cli --nw_get_signal")
-			local live_rsrp = tonumber(live_sig:match("RSRP=([%-%d]+)"))
+			local live_rsrp = nil
+			local sig_st = nixio.fs.stat(FAST_CACHE.sig)
+			local now_sg = os.time()
+			if sig_st and sig_st.mtime and (now_sg - sig_st.mtime) < 6 then
+				local sraw = read_file_str(FAST_CACHE.sig)
+				local sp = sraw and jsonc.parse(sraw)
+				if type(sp) == "table" then
+					live_rsrp = tonumber(sp.rsrp)
+				end
+			else
+				local live_sig = exec_trim("mipc_wan_cli --nw_get_signal")
+				live_rsrp = tonumber(live_sig:match("RSRP=([%-%d]+)"))
+				write_file_atomic(FAST_CACHE.sig, jsonc.stringify({ rsrp = live_rsrp or 0 }))
+			end
 			if live_rsrp and live_rsrp < 0 and live_rsrp >= -140 and modem.simReady and modem.radioOn then
 				modem.rsrp = live_rsrp
 				modem.registered = true
@@ -5698,7 +5819,7 @@ if method == "GET" then
 		modem.txGb = rt.txGb
 		modem.totalGb = rt.totalGb
 
-		local wifi, assoc_map = get_wifi_and_stations(u)
+		local wifi, assoc_map = get_wifi_and_stations(u, query.force == "1")
 		local clients, wifi_cnt, wired_cnt = get_clients(u, assoc_map)
 		local mihomo = get_mihomo_status(u)
 		local lan, firewall = get_lan_and_firewall(u, clients, query.force == "1")
@@ -6321,10 +6442,18 @@ if action == "save_wifi" then
 			u:set("wireless", "apmld1", "iface", table.concat(rem_ifaces, " "))
 		end
 	end
+	for _, dev_sec in ipairs({ "MT7990_1_1", "MT7990_1_2", "MT7990_1_3" }) do
+		if u:get("wireless", dev_sec) then
+			u:set("wireless", dev_sec, "vow_airtime_fairness_en", "0")
+			u:set("wireless", dev_sec, "vow_ex_en", "0")
+		end
+	end
 	if not u:commit("wireless") then
 		send_json(500, { ok = false, error = "无线配置写入固件失败" })
 		os.exit(0)
 	end
+	os.remove("/etc/config/wireless_applied")
+	os.remove(FAST_CACHE.wifi)
 	os.execute("( sleep 1; /sbin/wifi reload >/dev/null 2>&1; sleep 2; [ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &")
 	send_json(200, { ok = true, message = "Wi-Fi 7 配置已下发并重载生效（无线终端将短暂重连）" })
 
@@ -7103,8 +7232,18 @@ elseif action == "save_lan" then
 			u:set("dhcp", "lan", "ra", body.ipv6Ra and "server" or "disabled")
 			u:set("dhcp", "lan", "dhcpv6", body.ipv6Ra and "server" or "disabled")
 		end
+		local ra_now = u:get("dhcp", "lan", "ra") or "disabled"
+		local oc_en = (u:get("openclash", "config", "enable") == "1")
+		u:foreach("dhcp", "dnsmasq", function(s)
+			u:set("dhcp", s[".name"], "cachesize", "4096")
+			u:set("dhcp", s[".name"], "rebind_protection", "0")
+			u:set("dhcp", s[".name"], "nonegcache", "1")
+			u:set("dhcp", s[".name"], "min_cache_ttl", "60")
+			u:set("dhcp", s[".name"], "filter_aaaa", (not oc_en and ra_now == "disabled") and "1" or "0")
+		end)
 		u:commit("network")
 		u:commit("dhcp")
+		os.remove(FAST_CACHE.wan)
 		local rc = os.execute("/etc/init.d/dnsmasq reload >/dev/null 2>&1; /etc/init.d/odhcpd reload >/dev/null 2>&1")
 		if ip ~= "" and ip ~= old_ip then
 			send_json(200, { ok = true, message = "网关地址修改成功，请使用新地址 http://" .. ip .. " 访问控制台" })
@@ -7206,15 +7345,19 @@ elseif action == "sms_action" then
 	local sub = body.subAction or ""
 	if sub == "mark_read" and tonumber(body.id) then
 		sqlite_exec(string.format("UPDATE sms SET read=1 WHERE id=%d;", tonumber(body.id)))
+		os.remove(FAST_CACHE.sys)
 		send_json(200, { ok = true })
 	elseif sub == "delete" and tonumber(body.id) then
 		sqlite_exec(string.format("DELETE FROM sms WHERE id=%d;", tonumber(body.id)))
+		os.remove(FAST_CACHE.sys)
 		send_json(200, { ok = true, message = "短信记录删除成功" })
 	elseif sub == "delete_all" then
 		sqlite_exec("DELETE FROM sms;")
+		os.remove(FAST_CACHE.sys)
 		send_json(200, { ok = true, message = "全部本地短信记录已清空", messages = {} })
 	elseif sub == "mark_all_read" then
 		sqlite_exec("UPDATE sms SET read=1;")
+		os.remove(FAST_CACHE.sys)
 		send_json(200, { ok = true, message = "全部未读短信已标为已读" })
 	elseif sub == "sync" then
 		local cnt = sync_modem_sms(true)
@@ -7462,7 +7605,21 @@ elseif action == "system_action" then
 		u:set("wireless", "rax0", "ssid", "AP_MTK_MT7990_6G")
 		u:set("wireless", "rax0", "key", "12345678")
 		u:set("wireless", "rax0", "encryption", "sae-mixed")
+		if u:get("wireless", "apmld1") then
+			u:set("wireless", "apmld1", "disabled", "0")
+			u:set("wireless", "apmld1", "iface", "ra0 rai0")
+			u:set("wireless", "apmld1", "ssid", "AP_MTK_MLO")
+			u:set("wireless", "apmld1", "key", "12345678")
+		end
+		for _, dev_sec in ipairs({ "MT7990_1_1", "MT7990_1_2", "MT7990_1_3" }) do
+			if u:get("wireless", dev_sec) then
+				u:set("wireless", dev_sec, "vow_airtime_fairness_en", "0")
+				u:set("wireless", dev_sec, "vow_ex_en", "0")
+			end
+		end
 		u:commit("wireless")
+		os.remove("/etc/config/wireless_applied")
+		os.remove(FAST_CACHE.wifi)
 		if u:get("mtwifipower", "settings") then
 			u:set("mtwifipower", "settings", "level", "high")
 			u:commit("mtwifipower")
@@ -7491,6 +7648,9 @@ elseif action == "system_action" then
 		os.remove(TRAFFIC_STATS_PATH)
 		os.remove(TRAFFIC_LIVE_PATH)
 		os.remove(NET_STATE_PATH)
+		os.remove(FAST_CACHE.wan)
+		os.remove(FAST_CACHE.ct)
+		os.remove(FAST_CACHE.sys)
 		if u:get("network", "lan_compat") then
 			u:set("network", "lan_compat", "ipaddr", "192.168.3.1")
 			u:set("network", "lan_compat", "netmask", "255.255.255.0")
@@ -7527,6 +7687,14 @@ elseif action == "system_action" then
 		u:foreach("dhcp", "dnsmasq", function(s)
 			u:delete("dhcp", s[".name"], "server")
 			u:delete("dhcp", s[".name"], "noresolv")
+			u:set("dhcp", s[".name"], "cachesize", "4096")
+			u:set("dhcp", s[".name"], "rebind_protection", "0")
+			u:set("dhcp", s[".name"], "nonegcache", "1")
+			u:set("dhcp", s[".name"], "min_cache_ttl", "60")
+			u:set("dhcp", s[".name"], "filter_aaaa", "1")
+			u:set("dhcp", s[".name"], "strictorder", "0")
+			u:set("dhcp", s[".name"], "allservers", "1")
+			u:set("dhcp", s[".name"], "localuse", "1")
 		end)
 		u:commit("dhcp")
 

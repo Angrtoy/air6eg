@@ -13,9 +13,10 @@
 
 START=21
 STOP=10
-EXTRA_COMMANDS="check_settled reinit"
+EXTRA_COMMANDS="check_settled reinit quick_health"
 EXTRA_HELP="	check_settled	Verify MT7531 PLL/AFE & VLAN state after cold-boot rail inrush
-	reinit		Force in-place MT7531 PLL/AFE recalibration and reapply port policies"
+	reinit		Force in-place MT7531 PLL/AFE recalibration and reapply port policies
+	quick_health	Fast 4-register health check; triggers full start() only on anomaly"
 
 FRONT_PORTS="0 1 2 3 4"
 REPROBE_FLAG="/data/.cold_eth_reprobe"
@@ -102,6 +103,25 @@ mt7531_cal_ok() {
 	[ -n "$irq_en" ] && [ $((0x$irq_en & 0x1f)) -eq $((0x1f)) ] || return 1
 	if [ -n "$clkgen" ] && [ $((0x$clkgen & 0x2)) -eq 0 ]; then
 		[ "$plln" = "ad0000" ] || return 1
+	fi
+	return 0
+}
+
+quick_health() {
+	if [ -f /proc/mtketh/sgmii_phy_id ] && ! grep -Eq '0x[1-9a-fA-F]' /proc/mtketh/sgmii_phy_id 2>/dev/null; then
+		start
+		return $?
+	fi
+	if ! mt7531_cal_ok; then
+		start
+		return $?
+	fi
+	local p6s p6m
+	p6s=$(regval 0x6000)
+	p6m=$(regval 0x6020)
+	if [ -z "$p6s" ] || [ $((0x$p6s & 0x40000)) -eq 0 ] || [ -z "$p6m" ] || [ $((0x$p6m & 0x1e)) -ne $((0x08)) ]; then
+		start
+		return $?
 	fi
 	return 0
 }

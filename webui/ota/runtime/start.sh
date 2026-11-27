@@ -510,5 +510,14 @@ rm -f /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001 /tmp/air6_modem_cache.json
 mkdir -p "$boot_dir" "$run"
 printf "ok\n" >"$boot_dir/completed"
 printf "ok\n" >"$run/completed"
+for _old_d in "$state"/*; do
+    [ -d "$_old_d" ] || continue
+    [ -L "$_old_d" ] && continue
+    case "${_old_d##*/}" in
+        "$boot"*|lost+found) continue ;;
+    esac
+    [ "$_old_d" = "$run" ] && continue
+    rm -rf "$_old_d" 2>/dev/null || true
+done
 sync
 log "flow completed boot=$boot carrier=$carrier"

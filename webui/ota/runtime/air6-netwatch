@@ -184,14 +184,32 @@ dns_guard() {
         /etc/init.d/dnsmasq start >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
         log "DNS/DHCP guard: dnsmasq was stopped -> restarted automatically"
     fi
-    if [ "$(uci -q get dhcp.@dnsmasq[0].strictorder 2>/dev/null)" = "1" ]; then
-        uci -q set dhcp.@dnsmasq[0].strictorder='0'
-        uci -q set dhcp.@dnsmasq[0].allservers='1'
-        uci -q set dhcp.@dnsmasq[0].localuse='1'
-        uci -q commit dhcp
-        /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+    local oc_active=0 want_fa="1" dns_cfg_changed=0 cur_cs
+    if [ "$(uci -q get openclash.config.enable 2>/dev/null)" = "1" ] && { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; }; then
+        oc_active=1
     fi
-    if [ "$(uci -q get openclash.config.enable)" = "1" ] && pidof clash >/dev/null 2>&1; then
+    if [ "$oc_active" -eq 1 ] || [ "$(uci -q get dhcp.lan.ra 2>/dev/null)" != "disabled" ]; then
+        want_fa="0"
+    fi
+    cur_cs=$(uci -q get dhcp.@dnsmasq[0].cachesize 2>/dev/null || echo 0)
+    case "$cur_cs" in ''|*[!0-9]*) cur_cs=0 ;; esac
+    if [ "$cur_cs" -lt 1024 ]; then
+        uci -q set dhcp.@dnsmasq[0].cachesize='4096'
+        dns_cfg_changed=1
+    fi
+    for kv in "strictorder:0" "allservers:1" "localuse:1" "rebind_protection:0" "nonegcache:1" "min_cache_ttl:60" "filter_aaaa:$want_fa"; do
+        k=${kv%%:*}; v=${kv#*:}
+        if [ "$(uci -q get dhcp.@dnsmasq[0].$k 2>/dev/null)" != "$v" ]; then
+            uci -q set "dhcp.@dnsmasq[0].$k=$v"
+            dns_cfg_changed=1
+        fi
+    done
+    if [ "$dns_cfg_changed" -eq 1 ]; then
+        uci -q commit dhcp
+        /etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+        log "DNS guard: enabled 4096-entry RAM cache, disabled false-positive DNS-rebind drops & synced filter_aaaa=$want_fa"
+    fi
+    if [ "$oc_active" -eq 1 ]; then
         dns_dead=0
         return
     fi
@@ -316,7 +334,37 @@ seal_guard() {
     return 0
 }
 
+prune_runtime_bloat() {
+    local svc bid cur_real d base_d
+    # Stop unused base-ROM LuCI/QoS daemons that contend on conntrack netlink & mt_wifi ioctls
+    for svc in luci-clientsd nlbwmon qos; do
+        if [ -x "/etc/init.d/$svc" ]; then
+            rm -f /etc/rc.d/*"${svc}"* 2>/dev/null || true
+            "/etc/init.d/$svc" stop >/dev/null 2>&1 || true
+        fi
+    done
+    killall -q luci-clientsd nlbwmon >/dev/null 2>&1 || true
+
+    # Prune old per-boot /data/air6-nr/<uuid>* folders so /data (256MB) never fills up
+    bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    cur_real=$(readlink /data/air6-nr/current 2>/dev/null || true)
+    cur_real=${cur_real%/native}
+    if [ -n "$bid" ] && [ -d /data/air6-nr ]; then
+        for d in /data/air6-nr/*; do
+            [ -d "$d" ] || continue
+            [ -L "$d" ] && continue
+            base_d=${d##*/}
+            case "$base_d" in
+                "$bid"*|lost+found) continue ;;
+            esac
+            [ -n "$cur_real" ] && [ "$d" = "$cur_real" ] && continue
+            rm -rf "$d" 2>/dev/null || true
+        done
+    fi
+}
+
 seal_guard
+prune_runtime_bloat
 [ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init start >/dev/null 2>&1 || true
 
 record_boot_snapshot() {
@@ -370,11 +418,15 @@ record_boot_snapshot() {
 # 5. Wi-Fi 7 & iPhone MLO self-healing guard: enforce MT7990 anti-stall options (VoW/EMLSR/T2LM/coex)
 #    and prevent single-band apmld1 TX drops
 wireless_mld_guard() {
-    local wif dev ht en_cnt=0 en_list="" cur_ifaces changed=0
+    local wif dev ht en_cnt=0 en_list="" cur_ifaces changed=0 mlo_dat_dirty=0
     for dev in MT7990_1_1 MT7990_1_2 MT7990_1_3; do
         [ -n "$(uci -q get wireless.$dev 2>/dev/null)" ] || continue
         if [ "$(uci -q get wireless.$dev.vow_airtime_fairness_en 2>/dev/null)" = "1" ]; then
             uci -q set wireless.$dev.vow_airtime_fairness_en='0'
+            changed=1
+        fi
+        if [ "$(uci -q get wireless.$dev.vow_ex_en 2>/dev/null)" = "1" ]; then
+            uci -q set wireless.$dev.vow_ex_en='0'
             changed=1
         fi
         if [ "$dev" != "MT7990_1_3" ]; then
@@ -414,7 +466,9 @@ wireless_mld_guard() {
         if [ "$en_cnt" -lt 2 ]; then
             uci -q set wireless.apmld1.disabled='1'
             uci -q commit wireless
-            log "MLO guard: fewer than 2 Wi-Fi bands active (${en_list:-none}), auto-disabled single-band apmld1 to prevent MT7990 TX drops"
+            rm -f /etc/config/wireless_applied 2>/dev/null || true
+            sed -i 's/^MldGroup=.*/MldGroup=0/g' /etc/wireless/mediatek/mt7990.b*.dat 2>/dev/null || true
+            log "MLO guard: fewer than 2 Wi-Fi bands active (${en_list:-none}), auto-disabled single-band apmld1 & cleared .dat MldGroup"
             ( /sbin/wifi reload >/dev/null 2>&1; sleep 2; [ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true ) &
             return 0
         fi
@@ -436,10 +490,17 @@ wireless_mld_guard() {
                 HE20|HT20) uci -q set wireless.$dev.htmode='EHT20'; changed=1 ;;
             esac
         done
+    else
+        # Heal legacy orphan MldGroup=1 in .dat when apmld1 is already disabled in UCI
+        if grep -q '^MldGroup=[1-9]' /etc/wireless/mediatek/mt7990.b*.dat 2>/dev/null; then
+            sed -i 's/^MldGroup=.*/MldGroup=0/g' /etc/wireless/mediatek/mt7990.b*.dat 2>/dev/null || true
+            mlo_dat_dirty=1
+        fi
     fi
-    if [ "$changed" -eq 1 ]; then
-        uci -q commit wireless
-        log "Wi-Fi 7 guard: normalized MT7990 VoW/EMLSR/T2LM/MLO options (${en_list:-none})"
+    if [ "$changed" -eq 1 ] || [ "$mlo_dat_dirty" -eq 1 ]; then
+        [ "$changed" -eq 1 ] && uci -q commit wireless
+        rm -f /etc/config/wireless_applied 2>/dev/null || true
+        log "Wi-Fi 7 guard: synced MT7990 VoW/MLO/.dat driver profile (${en_list:-none}, mlo_dat_healed=$mlo_dat_dirty)"
         ( /sbin/wifi reload >/dev/null 2>&1; sleep 2; [ -x /usr/sbin/mtwifipower-apply ] && /usr/sbin/mtwifipower-apply 3 >/dev/null 2>&1 || true ) &
     fi
 }
@@ -473,7 +534,7 @@ prev_rx=$(ccmni_stat_sum rx_packets)
 prev_tx=$(ccmni_stat_sum tx_packets)
 while :; do
     seal_guard
-    [ $((tick % 4)) -eq 0 ] && [ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init start >/dev/null 2>&1 || true
+    [ $((tick % 4)) -eq 0 ] && [ -x /etc/init.d/switch_init ] && /etc/init.d/switch_init quick_health >/dev/null 2>&1 || true
     dns_guard
     if [ -d /tmp/air6-nr-worker.lock ]; then sleep 20; continue; fi
     if ! sim_guard; then
@@ -484,7 +545,7 @@ while :; do
         continue
     fi
     if [ -x /www/cgi-bin/air6-api ]; then
-        if [ ! -f /var/run/air6_voice_active.flag ]; then
+        if [ $((tick % 3)) -eq 0 ] && [ ! -f /var/run/air6_voice_active.flag ]; then
             /usr/bin/lua /www/cgi-bin/air6-api --sync-sms >/dev/null 2>&1 || true
         else
             /usr/bin/lua /www/cgi-bin/air6-api --sync-traffic >/dev/null 2>&1 || true

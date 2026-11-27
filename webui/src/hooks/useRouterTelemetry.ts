@@ -17,7 +17,8 @@ export function useRouterTelemetry() {
     queryKey: ["air6-telemetry"],
     queryFn: () => fetchAir6Telemetry(false),
     initialData: INITIAL_TELEMETRY,
-    refetchInterval: 2500,
+    refetchInterval: 3000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     retry: 1,
   });

@@ -994,6 +994,30 @@ export function CellScannerCaView({
   const arfcnPreviewText = describeArfcnInput(lockArfcn);
   const isMainlandCn = (modem.mccmnc || "").startsWith("460");
 
+  const weakScc = useMemo(() => {
+    const sccs = modem.carriers.slice(1);
+    return (
+      sccs.find(
+        (c) =>
+          c.rsrp < 0 &&
+          c.rsrp <= -100 &&
+          (modem.rsrp <= 0 || modem.rsrp - c.rsrp >= 6 || c.rsrp <= -103)
+      ) ?? null
+    );
+  }, [modem.carriers, modem.rsrp]);
+
+  const dropWeakTargetBands = useMemo(() => {
+    if (!weakScc) return [];
+    const weakCode = weakScc.band.toUpperCase();
+    const base =
+      modem.nrBandsLocked.length > 0
+        ? modem.nrBandsLocked.map((b) => b.toUpperCase())
+        : modem.carriers.map((c) => c.band.toUpperCase());
+    const filtered = Array.from(new Set(base)).filter((b) => b !== weakCode);
+    if (filtered.length > 0) return filtered;
+    return modem.band && modem.band !== "--" ? [modem.band.toUpperCase()] : [];
+  }, [weakScc, modem.nrBandsLocked, modem.carriers, modem.band]);
+
   const targetBandLabel = useMemo(() => {
     const code = inferBandCodeFromArfcn(lockArfcn);
     return code ? code.toLowerCase() : "5G";
@@ -1193,6 +1217,45 @@ export function CellScannerCaView({
             </div>
           </div>
         </div>
+
+        {weakScc && dropWeakTargetBands.length > 0 && (
+          <div className="mt-4 flex flex-col justify-between gap-3 rounded-2xl border border-amber-300/90 bg-gradient-to-r from-amber-50/90 via-orange-50/50 to-white p-3.5 sm:flex-row sm:items-center">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-[13.5px] font-extrabold text-amber-950">
+                <Zap className="h-4 w-4 shrink-0 text-amber-600" />
+                <span>
+                  检测到弱场辅载波 {weakScc.band} ({weakScc.rsrp} dBm) 正在并发分流
+                </span>
+              </div>
+              <p className="mt-0.5 text-[12px] leading-relaxed font-medium text-amber-900/85">
+                当前主载波 {modem.band} ({modem.rsrp} dBm) 信号良好，但高频/边缘辅载波{" "}
+                {weakScc.band} 信号弱至 {weakScc.rsrp} dBm，空口 HARQ 反复重传会导致 PDCP 乱序等待（刷视频、网页偶发卡顿）。室内建议一键剔除{" "}
+                {weakScc.band}，保留高信噪比频段稳定聚合。
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={Boolean(busyAction)}
+              onClick={() =>
+                handleManualBands(
+                  false,
+                  dropWeakTargetBands,
+                  "drop_weak_scc_btn"
+                )
+              }
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-[12.5px] font-extrabold text-white shadow-sm transition hover:bg-amber-700 disabled:opacity-60"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>
+                {busyAction === "drop_weak_scc_btn"
+                  ? "正在应用..."
+                  : `一键剔除 ${weakScc.band}（锁定 ${dropWeakTargetBands
+                      .map((b) => b.toLowerCase())
+                      .join(" + ")}）`}
+              </span>
+            </button>
+          </div>
+        )}
 
         {/* Live Smart Diagnostic Banner (only shown when actionable) */}
         {diagnosis && diagnosis.suggestedAction === "prefer_100m" && (

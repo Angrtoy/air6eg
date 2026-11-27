@@ -1,8 +1,8 @@
 #!/bin/sh
-# 1. Clamp TCP MSS to 1360 at the end of mangle_forward for all carrier GTP/CGNAT tunnels (Mobile/Unicom/Telecom)
+# 1. Clamp TCP MSS to 1360 in BOTH directions (SYN and SYN+ACK) at the top of mangle_forward for all carrier GTP/CGNAT tunnels
 if nft list chain inet fw4 mangle_forward >/dev/null 2>&1; then
-    if ! nft list chain inet fw4 mangle_forward | grep -q "maxseg size set 1360"; then
-        nft add rule inet fw4 mangle_forward tcp flags syn tcp option maxseg size set 1360 2>/dev/null || true
+    if ! nft list chain inet fw4 mangle_forward | grep -q "syn / syn,rst tcp option maxseg size set 1360"; then
+        nft insert rule inet fw4 mangle_forward tcp flags syn / syn,rst tcp option maxseg size set 1360 2>/dev/null || true
     fi
 fi
 

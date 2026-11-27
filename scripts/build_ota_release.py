@@ -267,6 +267,9 @@ def main() -> None:
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "led-status"), "root/usr/sbin/led-status", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "led_status.init"), "root/etc/init.d/led_status", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "mtwifi.lua"), "root/lib/wifi/mtwifi.lua", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "mtwifipower-apply"), "root/usr/sbin/mtwifipower-apply", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "nft-qos-noop"), "root/etc/hotplug.d/dhcp/00-nft-qos-monitor", 0o755),
+                (os.path.join(repo_dir, "webui", "ota", "sys_seal", "nft-qos-noop"), "root/etc/hotplug.d/dhcp/01-nft-qos-dynamic", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "ql_set_modem"), "root/etc/init.d/ql_set_modem", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "mipc_wan.init"), "root/etc/init.d/mipc_wan.init", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "99-fix-wan-mss-ipv6"), "root/etc/hotplug.d/iface/99-fix-wan-mss-ipv6", 0o755),
@@ -282,8 +285,20 @@ def main() -> None:
             post_sh = (
                 "#!/bin/sh\n"
                 "exec </dev/null >/dev/null 2>&1\n"
-                "rm -rf /var/run/.air6_vlt/.stamp /tmp/air6_modem_cache.json /tmp/air6_lan_ports_cache.json\n"
+                "rm -rf /var/run/.air6_vlt/.stamp /tmp/air6_*_cache.json /tmp/air6_sig_fast.json /etc/config/wireless_applied\n"
                 "/usr/libexec/air6-ota-core verify-hw || true\n"
+                "for _bsvc in luci-clientsd nlbwmon qos; do\n"
+                "    rm -f /overlay/upper/etc/rc.d/*\"$_bsvc\"* /etc/rc.d/*\"$_bsvc\"* 2>/dev/null || true\n"
+                "    [ -x \"/etc/init.d/$_bsvc\" ] && \"/etc/init.d/$_bsvc\" stop >/dev/null 2>&1 || true\n"
+                "done\n"
+                "killall -q luci-clientsd nlbwmon >/dev/null 2>&1 || true\n"
+                "sysctl -w net.ipv4.ip_no_pmtu_disc=0 net.ipv4.ip_forward_use_pmtu=1 net.ipv4.neigh.br-lan.mcast_solicit=1 net.ipv4.neigh.br-lan.ucast_solicit=1 >/dev/null 2>&1 || true\n"
+                "if [ -f /etc/sysctl.conf ] && ! grep -q 'neigh.br-lan.mcast_solicit' /etc/sysctl.conf 2>/dev/null; then\n"
+                "    printf '\\nnet.ipv4.ip_no_pmtu_disc=0\\nnet.ipv4.neigh.br-lan.mcast_solicit=1\\nnet.ipv4.neigh.br-lan.ucast_solicit=1\\n' >> /etc/sysctl.conf\n"
+                "fi\n"
+                "_oc_on=0; [ \"$(uci -q get openclash.config.enable 2>/dev/null)\" = \"1\" ] && { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; } && _oc_on=1\n"
+                "_fa='1'; { [ \"$_oc_on\" -eq 1 ] || [ \"$(uci -q get dhcp.lan.ra 2>/dev/null)\" != \"disabled\" ]; } && _fa='0'\n"
+                "uci -q set dhcp.@dnsmasq[0].cachesize='4096' && uci -q set dhcp.@dnsmasq[0].rebind_protection='0' && uci -q set dhcp.@dnsmasq[0].nonegcache='1' && uci -q set dhcp.@dnsmasq[0].min_cache_ttl='60' && uci -q set dhcp.@dnsmasq[0].strictorder='0' && uci -q set dhcp.@dnsmasq[0].allservers='1' && uci -q set dhcp.@dnsmasq[0].localuse='1' && uci -q set dhcp.@dnsmasq[0].filter_aaaa=\"$_fa\" && uci -q commit dhcp || true\n"
                 "if [ -x /etc/init.d/switch_init ]; then\n"
                 "    rm -f /etc/rc.d/S99switch_init || true\n"
                 "    /etc/init.d/switch_init enable || true\n"
@@ -311,7 +326,8 @@ def main() -> None:
                 "uci -q set air6_wind.main.enabled='0' && uci -q commit air6_wind || true\n"
                 "for _wf in /etc/init.d/*wind*; do [ -x \"$_wf\" ] && \"$_wf\" stop && \"$_wf\" disable || true; done\n"
                 "killall wind-server >/dev/null 2>&1 || true\n"
-                "if ! pidof dnsmasq >/dev/null 2>&1; then rm -f /var/etc/dnsmasq.conf.cfg*.* 2>/dev/null || true; /etc/init.d/dnsmasq start || true; fi\n"
+                "rm -f /var/etc/dnsmasq.conf.cfg*.* 2>/dev/null || true\n"
+                "/etc/init.d/dnsmasq restart || /etc/init.d/dnsmasq start || true\n"
                 "for svc in dropbear homebox ttyd telnetd; do\n"
                 "    rm -f /overlay/upper/etc/rc.d/*\"$svc\"* /etc/rc.d/*\"$svc\"* 2>/dev/null || true\n"
                 "done\n"

@@ -1,0 +1,138 @@
+#!/bin/sh
+# AirOS Pro — Non-disruptive MT7990 Wi-Fi 7 RF & Anti-Stall Runtime Tuner
+# Respects user WebUI channel, bandwidth (EHT80/EHT160), TX power & LEDs while
+# preventing IDC UnsafeChannel kicks, VoW RX/ATF micro-stutters, and orphan MLD state.
+
+level="$(uci -q get mtwifipower.settings.level 2>/dev/null || echo high)"
+case "$level" in
+    low)    lvl_pct=30 ;;
+    medium) lvl_pct=60 ;;
+    *)      lvl_pct=100 ;;
+esac
+
+uci_changed=0
+uci_ensure() {
+    local cur
+    cur="$(uci -q get "wireless.$1.$2" 2>/dev/null || true)"
+    if [ "$cur" != "$3" ]; then
+        uci -q set "wireless.$1.$2=$3"
+        uci_changed=1
+    fi
+}
+
+en_cnt=0
+for vif in ra0 rai0 rax0; do
+    [ -n "$(uci -q get "wireless.$vif" 2>/dev/null)" ] || continue
+    if [ "$(uci -q get "wireless.$vif.disabled" 2>/dev/null)" != "1" ]; then
+        en_cnt=$((en_cnt + 1))
+    fi
+    uci_ensure "$vif" dtim_period "1"
+    uci_ensure "$vif" sta_keepalive "0"
+    if [ "$vif" != "rax0" ]; then
+        uci_ensure "$vif" ieee80211k "0"
+        uci_ensure "$vif" interworking "0"
+    fi
+done
+
+for section in MT7990_1_1 MT7990_1_2 MT7990_1_3; do
+    [ -n "$(uci -q get "wireless.$section" 2>/dev/null)" ] || continue
+    cur_txp="$(uci -q get "wireless.$section.txpower" 2>/dev/null || echo 100)"
+    if [ "$level" = "low" ] || [ "$level" = "medium" ]; then
+        eff_pct="$lvl_pct"
+    else
+        case "$cur_txp" in
+            ''|*[!0-9]*) eff_pct=100 ;;
+            *) eff_pct="$cur_txp" ;;
+        esac
+    fi
+    uci_ensure "$section" power_U "$eff_pct"
+    uci_ensure "$section" PowerU "$eff_pct"
+    uci_ensure "$section" sku_enable "0"
+    uci_ensure "$section" bf_backoff_enable "0"
+    uci_ensure "$section" dfs_enable "0"
+    uci_ensure "$section" doth "0"
+    uci_ensure "$section" vow_airtime_fairness_en "0"
+    uci_ensure "$section" vow_ex_en "0"
+done
+
+mlo_active=0
+if [ "$en_cnt" -ge 2 ] && [ -n "$(uci -q get wireless.apmld1 2>/dev/null)" ] && [ "$(uci -q get wireless.apmld1.disabled 2>/dev/null)" = "0" ]; then
+    mlo_active=1
+fi
+
+if [ "$uci_changed" -eq 1 ]; then
+    uci -q commit wireless 2>/dev/null || true
+    [ -f /etc/config/wireless_applied ] && cp -f /etc/config/wireless /etc/config/wireless_applied 2>/dev/null || true
+fi
+
+sync_dat() {
+    local dat="$1" sec="$2" txp
+    [ -f "$dat" ] || return 0
+    txp="$(uci -q get "wireless.$sec.txpower" 2>/dev/null || echo 100)"
+    if [ "$level" = "low" ] || [ "$level" = "medium" ]; then
+        txp="$lvl_pct"
+    fi
+    sed -i \
+        -e "s/^TxPower=.*/TxPower=${txp}/g" \
+        -e "s/^SKUenable=.*/SKUenable=0/g" \
+        -e "s/^BFBackoffenable=.*/BFBackoffenable=0/g" \
+        -e "s/^PercentageCtrl=.*/PercentageCtrl=1/g" \
+        -e "s/^TWTSupport=.*/TWTSupport=0/g" \
+        -e "s/^TWTInfoFrame=.*/TWTInfoFrame=0/g" \
+        -e "s/^APSDCapable=.*/APSDCapable=0/g" \
+        -e "s/^EHT_ApEmlsr_mr=.*/EHT_ApEmlsr_mr=0/g" \
+        -e "s/^EHT_ApEmlsr_mr_trans_to=.*/EHT_ApEmlsr_mr_trans_to=0/g" \
+        -e "s/^DTIMPeriod=.*/DTIMPeriod=1/g" \
+        -e "s/^IEEE80211H=.*/IEEE80211H=0/g" \
+        -e "s/^DfsEnable=.*/DfsEnable=0/g" \
+        -e "s/^DfsZeroWait=.*/DfsZeroWait=0/g" \
+        -e "s/^DfsDedicatedZeroWait=.*/DfsDedicatedZeroWait=0/g" \
+        -e "s/^DfsZeroWaitDefault=.*/DfsZeroWaitDefault=0/g" \
+        -e "s/^VOW_Airtime_Fairness_En=.*/VOW_Airtime_Fairness_En=0/g" \
+        -e "s/^VOW_RX_En=.*/VOW_RX_En=0/g" \
+        "$dat" 2>/dev/null || true
+    if [ "$mlo_active" -eq 0 ]; then
+        sed -i -e "s/^MldGroup=.*/MldGroup=0/g" -e "s/^ApcliMloDisable=.*/ApcliMloDisable=1/g" "$dat" 2>/dev/null || true
+    fi
+}
+
+sync_dat /etc/wireless/mediatek/mt7990.b0.dat MT7990_1_1
+sync_dat /etc/wireless/mediatek/mt7990.b1.dat MT7990_1_2
+sync_dat /etc/wireless/mediatek/mt7990.b2.dat MT7990_1_3
+
+# Disable LTE/NR IDC UnsafeChannel kick, keepalive null-frame kick & VoW RX/ATF scheduler stalls
+apply_live_if() {
+    local ifn="$1" sec="$2" txp
+    ip link show "$ifn" 2>/dev/null | grep -q "state UP" || return 0
+    txp="$(uci -q get "wireless.$sec.txpower" 2>/dev/null || echo 100)"
+    if [ "$level" = "low" ] || [ "$level" = "medium" ]; then
+        txp="$lvl_pct"
+    fi
+    mwctl "$ifn" set UnsafeState=0 >/dev/null 2>&1 || true
+    mwctl "$ifn" set IdcState=0 >/dev/null 2>&1 || true
+    mwctl "$ifn" set sta_keepalive=0 >/dev/null 2>&1 || true
+    mwctl "$ifn" set dtim_int 1 >/dev/null 2>&1 || true
+    mwctl "$ifn" set vow atf_en=0 >/dev/null 2>&1 || true
+    mwctl "$ifn" set vow rx_en=0 >/dev/null 2>&1 || true
+    mwctl "$ifn" set pwr SKUCtrl=0 >/dev/null 2>&1 || true
+    mwctl "$ifn" set pwr BFBackoffCtrl=0 >/dev/null 2>&1 || true
+    mwctl "$ifn" set pwr PercentageCtrl=1 >/dev/null 2>&1 || true
+    mwctl "$ifn" set pwr "PowerDropCtrl=${txp}" >/dev/null 2>&1 || true
+}
+
+apply_live_if ra0 MT7990_1_1
+apply_live_if rai0 MT7990_1_2
+apply_live_if rax0 MT7990_1_3
+
+mwctl phy phy0 set ieee80211h 0 >/dev/null 2>&1 || true
+mwctl phy phy1 set ieee80211h 0 >/dev/null 2>&1 || true
+
+# Ensure bidirectional TCP MSS clamping (both SYN and SYN+ACK) to 1360 for carrier GTP/CGNAT tunnels
+if nft list chain inet fw4 mangle_forward >/dev/null 2>&1; then
+    if ! nft list chain inet fw4 mangle_forward | grep -q "syn / syn,rst tcp option maxseg size set 1360"; then
+        nft add rule inet fw4 mangle_forward tcp flags syn / syn,rst tcp option maxseg size set 1360 2>/dev/null || true
+    fi
+fi
+
+ip -6 route del default via fe80::1 dev ccmni1 2>/dev/null || true
+exit 0

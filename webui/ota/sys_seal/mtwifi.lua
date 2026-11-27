@@ -93,6 +93,34 @@ function mtwifi_setup_ap_vif_postinit(uci_dev, uci_vif)
     end
 end
 
+local function sync_mld_dat_state(uci)
+    uci = uci or mtkdat.uci_load_wireless()
+    local en_cnt = 0
+    for _, ifn in ipairs({ "ra0", "rai0", "rax0" }) do
+        local v = uci and mtkdat.get_uci_vif_by_vif_name(uci, ifn) or nil
+        if v and (v.disabled == nil or v.disabled == "0") then
+            en_cnt = en_cnt + 1
+        end
+    end
+    local mld_dis = mtkdat.read_pipe("uci -q get wireless.apmld1.disabled 2>/dev/null") or ""
+    local mld_sec = mtkdat.read_pipe("uci -q get wireless.apmld1 2>/dev/null") or ""
+    local mlo_active = (string.find(mld_sec, "wifi%-mld") ~= nil)
+        and (not string.find(mld_dis, "1", 1, true))
+        and (en_cnt >= 2)
+    for _, dat in ipairs({
+        "/etc/wireless/mediatek/mt7990.b0.dat",
+        "/etc/wireless/mediatek/mt7990.b1.dat",
+        "/etc/wireless/mediatek/mt7990.b2.dat",
+    }) do
+        if mtkdat.exist(dat) then
+            if not mlo_active then
+                os.execute("sed -i -e 's/^MldGroup=.*/MldGroup=0/g' -e 's/^ApcliMloDisable=.*/ApcliMloDisable=1/g' "..dat.." 2>/dev/null")
+            end
+            os.execute("sed -i -e 's/^VOW_Airtime_Fairness_En=.*/VOW_Airtime_Fairness_En=0/g' -e 's/^VOW_RX_En=.*/VOW_RX_En=0/g' "..dat.." 2>/dev/null")
+        end
+    end
+end
+
 function mtwifi_up(devname)
     local wifi_services_exist = false
     local l1profile = "/etc/wireless/l1profile.dat"
@@ -106,12 +134,13 @@ function mtwifi_up(devname)
         end
     end
 
-    local path = "/etc/config/wireless"
-    os.execute("cp -f "..path.." "..mtkdat.__uci_applied_settings_path())
-
     if mtkdat.cfg_is_diff() then
         mtkdat.uci2dat()
     end
+    sync_mld_dat_state(uci)
+
+    local path = "/etc/config/wireless"
+    os.execute("cp -f "..path.." "..mtkdat.__uci_applied_settings_path())
 
     if  mtkdat.exist("/lib/wifi/wifi_services.lua") then
         wifi_services_exist = require("wifi_services")
@@ -282,6 +311,7 @@ function mtwifi_down(devname)
     if mtkdat.cfg_is_diff() then
         mtkdat.uci2dat()
     end
+    sync_mld_dat_state()
 
     local path = "/etc/config/wireless"
     os.execute("cp -f "..path.." "..mtkdat.__uci_applied_settings_path())
@@ -390,12 +420,13 @@ function mtwifi_reload(devname)
         end
     end
 
-    local path = "/etc/config/wireless"
-    os.execute("cp -f "..path.." "..mtkdat.__uci_applied_settings_path())
-
     if mtkdat.cfg_is_diff() then
         mtkdat.uci2dat()
     end
+    sync_mld_dat_state()
+
+    local path = "/etc/config/wireless"
+    os.execute("cp -f "..path.." "..mtkdat.__uci_applied_settings_path())
 
     -- For one card , all interface should be down, then up
     if not devname then

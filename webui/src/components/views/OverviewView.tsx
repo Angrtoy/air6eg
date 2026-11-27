@@ -2025,11 +2025,25 @@ export function OverviewView({ telemetry }: { telemetry: RouterTelemetry }) {
         : "搜索蜂窝信号...";
 
   const sccCarriers = modem.carriers.slice(1);
+  const weakScc = sccCarriers.find(
+    (c) =>
+      c.rsrp < 0 &&
+      c.rsrp <= -100 &&
+      (modem.rsrp <= 0 || modem.rsrp - c.rsrp >= 6 || c.rsrp <= -103)
+  );
   const sccDisplay =
     sccCarriers.length >= 2
-      ? sccCarriers.map((c) => `${c.band}(${c.bwMhz}M)`).join(" + ")
+      ? sccCarriers
+          .map((c) =>
+            c.rsrp < 0
+              ? `${c.band}(${c.bwMhz}M·${c.rsrp})`
+              : `${c.band}(${c.bwMhz}M)`
+          )
+          .join(" + ")
       : sccCarriers.length === 1
-        ? `${sccCarriers[0].band} (${sccCarriers[0].bwMhz}M)`
+        ? sccCarriers[0].rsrp < 0
+          ? `${sccCarriers[0].band} (${sccCarriers[0].bwMhz}M · ${sccCarriers[0].rsrp}dBm)`
+          : `${sccCarriers[0].band} (${sccCarriers[0].bwMhz}M)`
         : `PCI ${modem.pci}`;
 
   const sccLabel =
@@ -2447,6 +2461,22 @@ export function OverviewView({ telemetry }: { telemetry: RouterTelemetry }) {
                 </div>
               </div>
             </div>
+
+            {weakScc && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("rf");
+                  setRfSubTab("scanner");
+                }}
+                className="mt-2.5 flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/85 px-3 py-2 text-left text-[11.5px] font-bold text-amber-900 transition hover:bg-amber-100/80"
+              >
+                <span className="leading-snug">
+                  弱场辅载波 {weakScc.band} ({weakScc.rsrp} dBm) 穿墙衰减较大，重传易拖慢主载波响应，建议室内剔除该弱频
+                </span>
+                <ChevronRight className="h-4 w-4 shrink-0 text-amber-700" />
+              </button>
+            )}
           </div>
 
           <div className="mt-3 flex flex-col gap-2 border-t border-slate-100 pt-3 text-[13px]">

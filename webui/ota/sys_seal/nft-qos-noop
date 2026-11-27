@@ -1,0 +1,3 @@
+#!/bin/sh
+# Disabled in AirOS Pro to avoid redundant nft-qos hotplug forks on every DHCP renewal
+exit 0

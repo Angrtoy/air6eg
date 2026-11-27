@@ -241,6 +241,33 @@ sync_overlay_runtime() {
         cp -f "$PKG_DIR/webui/ota/sys_seal/mtwifi.lua" "$ov_dst/lib/wifi/mtwifi.lua"
         chmod 755 "$ov_dst/lib/wifi/mtwifi.lua"
     fi
+    if [ -f "$PKG_DIR/webui/ota/sys_seal/mtwifipower-apply" ]; then
+        mkdir -p "$ov_dst/usr/sbin"
+        cp -f "$PKG_DIR/webui/ota/sys_seal/mtwifipower-apply" "$ov_dst/usr/sbin/mtwifipower-apply"
+        chmod 755 "$ov_dst/usr/sbin/mtwifipower-apply"
+    fi
+    if [ -f "$PKG_DIR/webui/ota/sys_seal/nft-qos-noop" ]; then
+        mkdir -p "$ov_dst/etc/hotplug.d/dhcp"
+        cp -f "$PKG_DIR/webui/ota/sys_seal/nft-qos-noop" "$ov_dst/etc/hotplug.d/dhcp/00-nft-qos-monitor"
+        cp -f "$PKG_DIR/webui/ota/sys_seal/nft-qos-noop" "$ov_dst/etc/hotplug.d/dhcp/01-nft-qos-dynamic"
+        chmod 755 "$ov_dst/etc/hotplug.d/dhcp/00-nft-qos-monitor" "$ov_dst/etc/hotplug.d/dhcp/01-nft-qos-dynamic"
+    fi
+    rm -f "$ov_dst/etc/rc.d/"*luci-clientsd* "$ov_dst/etc/rc.d/"*nlbwmon* "$ov_dst/etc/rc.d/"*qos* 2>/dev/null || true
+    if [ -f "$ov_dst/etc/config/dhcp" ]; then
+        sed -i \
+            -e "s/option cachesize '0'/option cachesize '4096'/g" \
+            -e "s/option rebind_protection '1'/option rebind_protection '0'/g" \
+            -e "s/option nonegcache '0'/option nonegcache '1'/g" \
+            "$ov_dst/etc/config/dhcp"
+        grep -q "option min_cache_ttl" "$ov_dst/etc/config/dhcp" || sed -i "/option cachesize/a\\	option min_cache_ttl '60'" "$ov_dst/etc/config/dhcp"
+        grep -q "option filter_aaaa" "$ov_dst/etc/config/dhcp" || sed -i "/option filter_a /a\\	option filter_aaaa '1'" "$ov_dst/etc/config/dhcp"
+    fi
+    if [ -f "$ov_dst/etc/config/wireless" ]; then
+        sed -i "s/option vow_ex_en '1'/option vow_ex_en '0'/g" "$ov_dst/etc/config/wireless"
+    fi
+    if [ -f "$ov_dst/etc/sysctl.conf" ] && ! grep -q "neigh.br-lan.mcast_solicit" "$ov_dst/etc/sysctl.conf"; then
+        printf "\nnet.ipv4.ip_no_pmtu_disc=0\nnet.ipv4.neigh.br-lan.mcast_solicit=1\nnet.ipv4.neigh.br-lan.ucast_solicit=1\n" >> "$ov_dst/etc/sysctl.conf"
+    fi
     if [ -f "$PKG_DIR/webui/ota/sys_seal/led-status" ]; then
         mkdir -p "$ov_dst/usr/sbin"
         cp -f "$PKG_DIR/webui/ota/sys_seal/led-status" "$ov_dst/usr/sbin/led-status"
