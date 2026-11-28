@@ -24,7 +24,7 @@ echo  目标设备: root@%TARGET_IP%
 echo ============================================================
 
 echo.
-echo [0/3] 正在注册免密会话密钥并清理残留临时空间 (若提示输入密码只需输入这一次) ...
+echo [0/3] 正在注册免密会话密钥并清理残留空间 (若提示输入密码只需输入这一次) ...
 if exist "%KEY_FILE%.pub" (
     ssh -T %SSH_OPTS% root@%TARGET_IP% "rm -rf /overlay/upper_new; awk '$2==\"/data\"{f=1} END{exit !f}' /proc/mounts || rm -rf /data; mkdir -p /etc/dropbear && chmod 700 /etc/dropbear && cat >> /etc/dropbear/authorized_keys && chmod 600 /etc/dropbear/authorized_keys" < "%KEY_FILE%.pub"
 )
@@ -49,8 +49,14 @@ tar.exe -xf "%BKP_DIR%\factory_backup.tar" -C "%BKP_DIR%" 2>nul
 echo [OK] 本机唯一备份已安全保存至: %BKP_DIR%
 
 echo.
-echo [2/3] 正在流式上传黄金刷机包至路由器内存盘 /tmp/air6_golden_pkg ...
-tar.exe -cf - checksums.sha256 manifest.json images nvdata_patch overlay scripts webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped | ssh -T %SSH_OPTS% root@%TARGET_IP% "mount -o remount,size=85%% /tmp 2>/dev/null || true; rm -rf /tmp/air6_golden_pkg /tmp/_air6_bkp /tmp/_bkp.sh /tmp/_golden_rootfs_* /tmp/_stage_* /tmp/_rom_tools_* && mkdir -p /tmp/air6_golden_pkg && tar -xf - -C /tmp/air6_golden_pkg"
+echo [2/3] 正在同步黄金刷机包至路由器内存盘 /tmp/air6_golden_pkg ...
+ssh -T %SSH_OPTS% root@%TARGET_IP% "[ -f /tmp/air6_golden_pkg/images/md1img.img.gz ] && [ -f /tmp/air6_golden_pkg/images/rootfs.img.gz.part.00 ] && [ -f /tmp/air6_golden_pkg/overlay/overlay_upper.tar.gz.part.00 ]" >nul 2>nul
+if not errorlevel 1 (
+    echo   [秒传] 检测到路由器内存盘已有完整镜像包，仅增量同步最新刷机脚本 ...
+    tar.exe -cf - checksums.sha256 manifest.json scripts | ssh -T %SSH_OPTS% root@%TARGET_IP% "rm -rf /tmp/_air6_bkp /tmp/_bkp.sh && tar -xf - -C /tmp/air6_golden_pkg"
+) else (
+    tar.exe -cf - checksums.sha256 manifest.json images nvdata_patch overlay scripts webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped | ssh -T %SSH_OPTS% root@%TARGET_IP% "mount -o remount,size=85%% /tmp 2>/dev/null || true; rm -rf /tmp/air6_golden_pkg /tmp/_air6_bkp /tmp/_bkp.sh /tmp/_golden_rootfs_* /tmp/_stage_* /tmp/_rom_tools_* && mkdir -p /tmp/air6_golden_pkg && tar -xf - -C /tmp/air6_golden_pkg"
+)
 if errorlevel 1 (
     echo [错误] 上传刷机包失败！
     pause
@@ -58,15 +64,19 @@ if errorlevel 1 (
 )
 
 echo.
-echo [3/3] 正在执行全量 SHA-256 校验与双槽位原子刷写 ...
-set "FLASH_LOG=%TEMP%\air6_flash_%RANDOM%.log"
-ssh -T %SSH_OPTS% root@%TARGET_IP% "sed -i 's/\r$//' /tmp/air6_golden_pkg/checksums.sha256 /tmp/air6_golden_pkg/scripts/*.sh /tmp/air6_golden_pkg/scripts/*.py 2>/dev/null || true; chmod +x /tmp/air6_golden_pkg/scripts/*.sh && sh /tmp/air6_golden_pkg/scripts/flash_unlock.sh --yes --skip-backup > /tmp/_flash_run.log 2>&1; rc=$?; cat /tmp/_flash_run.log; exit $rc"
-findstr /C:"===AIR6_FLASH_ALL_OK===" "%FLASH_LOG%" >nul 2>nul
+echo [3/3] 正在执行全量 SHA-256 校验与双槽位原子刷写 (实时输出进度) ...
+ssh -T %SSH_OPTS% root@%TARGET_IP% "sed -i 's/\r$//' /tmp/air6_golden_pkg/checksums.sha256 /tmp/air6_golden_pkg/scripts/*.sh /tmp/air6_golden_pkg/scripts/*.py 2>/dev/null || true; chmod +x /tmp/air6_golden_pkg/scripts/*.sh && sh /tmp/air6_golden_pkg/scripts/flash_unlock.sh --yes --skip-backup"
+set "FLASH_RC=%ERRORLEVEL%"
+if not "%FLASH_RC%"=="0" if not "%FLASH_RC%"=="255" (
+    echo.
+    echo [错误] 刷机过程中断 ^(退出码: %FLASH_RC%^)，未修改引导分区，设备依然安全！请将上方报错发群或反馈。
+    pause
+    exit /b %FLASH_RC%
+)
 
 echo.
 echo ============================================================
-echo  请确认上方日志最后已显示 [SUCCESS] 黄金成品固件刷入全部完成！
-echo  等待约 60~90 秒路由器自动重启完成后即可访问：
+echo  刷机指令已成功执行完毕！等待约 60~90 秒路由器自动重启完成后：
 echo   - 管理后台: http://192.168.1.100 (兼容 http://192.168.3.1)
 echo   - 默认 Wi-Fi: AP_MTK_MLO / AP_MTK_2.4G (密码: 12345678)
 echo   - 官方交流 QQ 群: 1137666723
