@@ -636,23 +636,28 @@ chmod 755 "$RAMROOT/busybox" "$RAMROOT/mke2fs" "$RAMROOT/libc.so"
 for slib in \
     "$ROM_TOOLS"/lib/ld-musl-*.so* \
     "$ROM_TOOLS/lib/libgcc_s.so.1" \
-    "$ROM_TOOLS/usr/lib/libext2fs.so.2" \
-    "$ROM_TOOLS/usr/lib/libcom_err.so.0" \
-    "$ROM_TOOLS/usr/lib/libblkid.so.1" \
-    "$ROM_TOOLS/usr/lib/libuuid.so.1" \
-    "$ROM_TOOLS/usr/lib/libe2p.so.2"; do
+    "$ROM_TOOLS"/usr/lib/libpam.so* \
+    "$ROM_TOOLS"/usr/lib/libpam_misc.so* \
+    "$ROM_TOOLS"/usr/lib/libpamc.so* \
+    "$ROM_TOOLS"/lib/libpam*.so* \
+    "$ROM_TOOLS/usr/lib/libext2fs.so.2"* \
+    "$ROM_TOOLS/usr/lib/libcom_err.so.0"* \
+    "$ROM_TOOLS/usr/lib/libblkid.so.1"* \
+    "$ROM_TOOLS/usr/lib/libuuid.so.1"* \
+    "$ROM_TOOLS/usr/lib/libe2p.so.2"*; do
     [ -e "$slib" ] && cp -Lf "$slib" "$RAMROOT/$(basename "$slib")"
 done
-if [ -x /sbin/upgraded ]; then
+if [ -x "$ROM_TOOLS/sbin/upgraded" ]; then
+    cp -Lf "$ROM_TOOLS/sbin/upgraded" "$RAMROOT/upgraded" 2>/dev/null || true
+    for ulib in "$ROM_TOOLS"/lib/libubox.so* "$ROM_TOOLS"/lib/libubus.so* "$ROM_TOOLS"/lib/libblobmsg_json.so* "$ROM_TOOLS"/usr/lib/libubox.so* "$ROM_TOOLS"/usr/lib/libubus.so*; do
+        [ -e "$ulib" ] && cp -Lf "$ulib" "$RAMROOT/$(basename "$ulib")" 2>/dev/null || true
+    done
+elif [ -x /sbin/upgraded ]; then
     cp -Lf /sbin/upgraded "$RAMROOT/upgraded" 2>/dev/null || true
     for ulib in /lib/libubox.so* /lib/libubus.so* /lib/libblobmsg_json.so* /usr/lib/libubox.so* /usr/lib/libubus.so*; do
         [ -e "$ulib" ] && cp -Lf "$ulib" "$RAMROOT/$(basename "$ulib")" 2>/dev/null || true
     done
 fi
-
-umount "$ROM_TOOLS" 2>/dev/null || umount -l "$ROM_TOOLS" 2>/dev/null || true
-[ -n "$ROM_LOOP" ] && losetup -d "$ROM_LOOP" 2>/dev/null || true
-rmdir "$ROM_TOOLS" 2>/dev/null || true
 
 ram_bb() {
     "$RAMROOT/libc.so" --library-path "$RAMROOT" "$RAMROOT/busybox" "$@"
@@ -661,6 +666,15 @@ ram_bb() {
 ram_mke2fs() {
     "$RAMROOT/libc.so" --library-path "$RAMROOT" "$RAMROOT/mke2fs" "$@"
 }
+
+if ! ram_bb true || ! ram_mke2fs -V >/dev/null 2>&1; then
+    echo "[FATAL] 内存态工具链 (busybox/mke2fs) 动态库自检失败！" >&2
+    exit 1
+fi
+
+umount "$ROM_TOOLS" 2>/dev/null || umount -l "$ROM_TOOLS" 2>/dev/null || true
+[ -n "$ROM_LOOP" ] && losetup -d "$ROM_LOOP" 2>/dev/null || true
+rmdir "$ROM_TOOLS" 2>/dev/null || true
 
 NEED_STAGE2_P43=0
 if [ "$OVERLAY_LIVE_SWAP" = "1" ]; then
