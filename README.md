@@ -52,16 +52,18 @@ curl.exe -fL -H "Accept:application/vnd.github.raw" https://api.github.com/repos
 
 > **提示**：已下载过刷机包的电脑再次执行上述命令会自动秒级校验增量更新，**无需重复下载 210 MB 镜像**；手动解压 ZIP 的用户直接双击目录内的 **`一键刷机_Windows双击运行.bat`**（或 `flash_windows.bat`）即可！
 
-### 方法 A2：日版软银原厂未改机 / 变砖救砖 —— SP Flash Tool V6 (`USB-A` 口) 一步线刷
+### 方法 A2：日版软银原厂未改机 / 变砖救砖 —— SP Flash Tool V6.2124 (`USB-A` 口) 一步线刷
 
-如果是**纯日版原厂未解锁机器**或**变砖不开机**，本仓库已内置完整的 **联发科官方 SP Flash Tool V6 标准线刷包生成器**（免装 Python / 免装 Git，自动输出到 `C:\Air6_SP_Flash` 纯英文路径防中文报错，硬件级锁定 `PROTECTED` 保护原机 `IMEI / 5G 校准 / MAC` 不被覆盖，开机自动展开完整 `512 MB /data + 2.4 GB AirOS Pro`）：
+如果是**纯日版原厂未解锁机器**或**变砖不开机**，本仓库已完整内置配套专版 **[`SPFlashTool.zip`](https://github.com/Angrtoy/air6eg/releases/latest/download/SPFlashTool.zip)**（联发科 Thin-Modem 官方 **`Smart Phone Flash Tool V6.2124.00.000`**，主程序 **`SPFlashToolV6.exe`**，内附 `Driver.exe` 串口驱动 `v17.6.0.6` 与 `VC_redist.x64.exe` 运行库）及标准线刷包生成器（免装 Python / 免装 Git，自动输出到 `C:\Air6_SP_Flash` 纯英文路径防报错，硬件级锁定 `PROTECTED` 保护原机 `IMEI / 5G 校准 / MAC` 不被覆盖，开机自动展开完整 `512 MB /data + 2.4 GB AirOS Pro`）：
 
-1. **一键生成 `C:\Air6_SP_Flash` 标准线刷包**：
-   - 下载解压后直接双击 **`一键生成SP线刷包_Windows双击运行.bat`**（或在 PowerShell 运行上方单行命令并在末尾加上 `-Spft`）。
+1. **一键生成 `C:\Air6_SP_Flash` 标准线刷包（含自动解压刷机工具与驱动）**：
+   - 下载解压后直接双击 **`一键生成SP线刷包_Windows双击运行.bat`**（或在 PowerShell 运行上方单行命令并在末尾加上 `-Spft`）；也可单独下载刷机工具包：
+     - GitHub 直链：[https://github.com/Angrtoy/air6eg/releases/latest/download/SPFlashTool.zip](https://github.com/Angrtoy/air6eg/releases/latest/download/SPFlashTool.zip)（仓库根目录 [`SPFlashTool.zip`](./SPFlashTool.zip) 同步提供）
+     - 国内加速镜像：[https://ghfast.top/https://github.com/Angrtoy/air6eg/releases/latest/download/SPFlashTool.zip](https://ghfast.top/https://github.com/Angrtoy/air6eg/releases/latest/download/SPFlashTool.zip)
 2. **加载并一步刷入**：
-   - 打开 **SP Flash Tool V6** (`flash_tool.exe`，全系列 `V6.21xx ~ V6.2448` 均已原生兼容 `CMD:SET-RUNTIME-PARAMETER` `v1.0/v1.1`；若提示 `LIB DA not match`，在 `Option -> Option -> General` 取消勾选 `Check LIB DA match` 与 `Storage Life Cycle Check`，生成脚本已自动预写注册表关闭该项)；
-   - 第一行 `Download-XML` 选择自动弹窗定位的 **`C:\Air6_SP_Flash\download_agent\flash.xml`**（*注：若此前用旧包报过 `Unsupported command.`，运行 `curl.exe -fL https://gitee.com/macyuo/air6eg/raw/main/tools/brom/DA_BR_patched.bin -o C:\Air6_SP_Flash\download_agent\DA_BR.bin` 秒级覆盖后，重新在 `Download-XML` 选一次 `flash.xml` 即可刷新内存缓存*）；
-   - 保持默认 **`Download Only`**（**严禁选 `Format All`！**）-> 点击左上角 **`Download`**；
+   - 首次刷机先双击运行 `C:\Air6_SP_Flash\SPFlashTool\Driver.exe` 安装 MTK USB 驱动（若缺 VC 运行库可双击同目录 `VC_redist.x64.exe`）；
+   - 双击打开 **`C:\Air6_SP_Flash\SPFlashTool\SPFlashToolV6.exe`**（版本 **`V6.2124.00.000`**，生成脚本已自动在 `history.ini` 预填好 **`C:\Air6_SP_Flash\download_agent\flash.xml`**，并在 `option.ini` 自动隐藏危险的 `Format All` 选项以防误擦串号；若第一行为空，点右侧 `choose` 选一次 `flash.xml` 即可）；
+   - 保持默认 **`Download Only`** -> 点击左上角 **`Download`**；
    - **同时拔掉 Air6 的 12V 电源线与背面 USB-A 线静置 5 秒断残电 -> 插好背面 USB-A 双公头数据线 -> 卡针顶住底部 `RESET` 小孔插上 12V 电源 3 秒松开**，弹出绿色对勾 `√` 后拔掉 USB-A 线重插电开机即一步完成！
 
 ### 方法 A3：macOS / Linux（或已安装 Git + Python 3 的电脑）一行命令远程刷入

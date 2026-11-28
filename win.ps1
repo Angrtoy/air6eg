@@ -131,9 +131,9 @@ foreach ($spCand in @("C:\Air6_SP_Flash", "D:\Air6_SP_Flash", "E:\Air6_SP_Flash"
 
 if (($args -contains "-Spft") -and (-not ($args -contains "-Force")) -and $PatchedSpftFlashXml) {
     Write-Host "`n====================================================================" -ForegroundColor Green
-    Write-Host " [秒级修复完成] 无需重下镜像！SP Flash Tool V6 线刷包已热更就绪！" -ForegroundColor Green
-    Write-Host " 1. 若 SP Flash Tool V6 正打开着，请点击 Download-XML 右侧 Choose" -ForegroundColor Cyan
-    Write-Host "    重新选一次以下文件（刷新软件内存缓存的旧 DA）：" -ForegroundColor Cyan
+    Write-Host " [秒级修复完成] 无需重下镜像！SP Flash Tool V6.2124 线刷包已热更就绪！" -ForegroundColor Green
+    Write-Host " 1. 打开 SPFlashToolV6.exe (V6.2124.00.000)，点击 Download-XML 右侧 choose" -ForegroundColor Cyan
+    Write-Host "    重新选一次以下文件（刷新软件内存缓存的旧 DA 与分区表）：" -ForegroundColor Cyan
     Write-Host "      $PatchedSpftFlashXml" -ForegroundColor Yellow
     Write-Host " 2. 保持【Download Only】模式 -> 点击左上角绿色【Download】" -ForegroundColor Cyan
     Write-Host " 3. 同时拔掉 12V 电源和背面 USB-A 线等 5 秒 -> 插好背面 USB-A 线 ->" -ForegroundColor Cyan

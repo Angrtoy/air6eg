@@ -220,33 +220,76 @@ Copy-Item -Force (Join-Path $RepoDir "tools\spft\flash.xml") (Join-Path $DaDir "
 Copy-Item -Force (Join-Path $RepoDir "tools\spft\flash.xsd") (Join-Path $DaDir "flash.xsd")
 Copy-Item -Force (Join-Path $RepoDir "tools\spft\MT6990_AirOS_scatter.xml") (Join-Path $OutDir "MT6990_AirOS_scatter.xml")
 
-# Pre-configure SP Flash Tool V6 Windows Registry settings so older V6 versions never fail on Check LIB DA match
-try {
-    $RegPaths = @(
-        "HKCU:\Software\Mediatek\SP Flash Tool",
-        "HKCU:\Software\MediaTek\SP Flash Tool"
-    )
-    foreach ($rp in $RegPaths) {
-        if (-not (Test-Path $rp)) { New-Item -Path $rp -Force | Out-Null }
-        New-ItemProperty -Path $rp -Name "CheckLIBDAMatch" -Value "false" -PropertyType String -Force | Out-Null
-        New-ItemProperty -Path $rp -Name "StorageLifeCycleCheck" -Value "false" -PropertyType String -Force | Out-Null
-    }
-} catch {}
-
 $FlashXml = Join-Path $DaDir "flash.xml"
+
+# Unpack bundled SPFlashTool.zip (Smart Phone Flash Tool V6.2124.00.000: SPFlashToolV6.exe + Driver.exe)
+$SpToolDir = Join-Path $OutDir "SPFlashTool"
+$SpZipSrc = ""
+foreach ($zc in @(
+    (Join-Path $RepoDir "SPFlashTool.zip"),
+    (Join-Path (Split-Path -Parent $OrigRepoDir) "SPFlashTool.zip"),
+    (Join-Path $SafePublic ".air6-tools\SPFlashTool.zip")
+)) {
+    if ($zc -and (Test-Path $zc) -and (Get-Item $zc).Length -gt 30000000) { $SpZipSrc = $zc; break }
+}
+if (-not $SpZipSrc) {
+    $CurlExe2 = if (Test-Path "$WinDir\Sysnative\curl.exe") { "$WinDir\Sysnative\curl.exe" } elseif (Test-Path "$WinDir\System32\curl.exe") { "$WinDir\System32\curl.exe" } else { "curl.exe" }
+    $DlZip = Join-Path $WorkRoot "SPFlashTool.zip"
+    Write-Host "`n[工具部署] 正在获取配套 Smart Phone Flash Tool V6.2124 (SPFlashToolV6.exe + 驱动) ..." -ForegroundColor Yellow
+    foreach ($su in @(
+        "https://gitee.com/macyuo/air6eg/raw/main/SPFlashTool.zip",
+        "https://ghfast.top/https://github.com/Angrtoy/air6eg/releases/latest/download/SPFlashTool.zip",
+        "https://gh-proxy.com/https://github.com/Angrtoy/air6eg/releases/latest/download/SPFlashTool.zip",
+        "https://github.com/Angrtoy/air6eg/releases/latest/download/SPFlashTool.zip"
+    )) {
+        Remove-Item -Force $DlZip -ErrorAction SilentlyContinue
+        & $CurlExe2 -fL --retry 1 --connect-timeout 8 $su -o $DlZip 2>$null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $DlZip) -and (Get-Item $DlZip).Length -gt 30000000) {
+            $SpZipSrc = $DlZip
+            break
+        }
+    }
+}
+$SpToolExe = Join-Path $SpToolDir "SPFlashToolV6.exe"
+if ($SpZipSrc -and (Test-Path $SpZipSrc)) {
+    New-Item -ItemType Directory -Force -Path $SpToolDir | Out-Null
+    & $TarExe -xf $SpZipSrc -C $SpToolDir 2>$null
+    if (-not (Test-Path $SpToolExe)) {
+        Expand-Archive -Path $SpZipSrc -DestinationPath $SpToolDir -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $SpToolExe) {
+        # Lock DownloadScene to Download_Only=true (hide Format_All_Download so IMEI can never be wiped!) & pre-load flash.xml
+        $OptIni = Join-Path $SpToolDir "option.ini"
+        if (Test-Path $OptIni) {
+            $optTxt = [IO.File]::ReadAllText($OptIni, [System.Text.Encoding]::ASCII)
+            $optTxt = $optTxt -replace 'Format_All_Download\s*=\s*true', 'Format_All_Download=false'
+            $optTxt = $optTxt -replace 'Firmware_Upgrade\s*=\s*true', 'Firmware_Upgrade=false'
+            $optTxt = $optTxt -replace 'Update\s*=\s*true', 'Update=false'
+            [IO.File]::WriteAllText($OptIni, $optTxt, [System.Text.Encoding]::ASCII)
+        }
+        $FlashXmlFwd = $FlashXml -replace '\\', '/'
+        $DaDirFwd = $DaDir -replace '\\', '/'
+        $HistIni = "[RecentOpenFile]`r`nflashxmlHistory=$FlashXmlFwd`r`nlastFlashXMLDir=$DaDirFwd`r`n"
+        [IO.File]::WriteAllText((Join-Path $SpToolDir "history.ini"), $HistIni, [System.Text.Encoding]::ASCII)
+        [IO.File]::WriteAllText((Join-Path $OutDir "1_Install_MTK_Driver.bat"), "@echo off`r`nstart `"`" `"%~dp0SPFlashTool\Driver.exe`"`r`n", [System.Text.Encoding]::ASCII)
+        [IO.File]::WriteAllText((Join-Path $OutDir "2_Start_SPFlashToolV6.bat"), "@echo off`r`nstart `"`" `"%~dp0SPFlashTool\SPFlashToolV6.exe`"`r`n", [System.Text.Encoding]::ASCII)
+        Write-Host ("  [OK] 已内置解压 SPFlashToolV6.exe (V6.2124.00.000) -> $SpToolExe (已自动预填 flash.xml 并锁定 Download Only)") -ForegroundColor Green
+    }
+}
+
 $GuideTxt = @"
 ====================================================================
- SoftBank Air6 — SP Flash Tool V6 (USB-A 口) 100% 必成三步线刷说明
+ SoftBank Air6 — SP Flash Tool V6.2124 (USB-A 口) 一步线刷说明
 ====================================================================
-1. 打开 SP Flash Tool V6 (强烈推荐 V6.2420 ~ V6.2448 Win64 版 flash_tool.exe)
-   * 若使用旧版 V6 提示 LIB DA not match:
-     点击顶部菜单 Option -> Option -> General ->
-     取消勾选 [Check LIB DA match] 与 [Storage Life Cycle Check]！
+1. 首次线刷请先安装联发科 USB 驱动 (已装过可跳过):
+   双击运行: $OutDir\SPFlashTool\Driver.exe
+   * 若打开刷机工具提示缺少 VCRUNTIME140.dll，双击同目录 VC_redist.x64.exe 即可。
 
-2. 点击第一行 [Download-XML] 右侧 Choose，选择本纯英文路径文件:
-     $FlashXml
-   * 切勿把 $OutDir 文件夹移回「桌面」或中文目录，否则官方工具会报错！
-   * 确认模式保持默认【Download Only】(严禁选 Format All！本包已硬件保护原机 IMEI/MAC 不被擦写！)
+2. 双击打开配套刷机工具 (切勿移回中文路径或桌面！):
+     $OutDir\SPFlashTool\SPFlashToolV6.exe   (版本: V6.2124.00.000)
+   * 工具启动后已自动为您加载好: $FlashXml
+     (若第一行 Download-XML 为空，点击右侧 choose 手动选一次上述 flash.xml)
+   * 模式保持默认【Download Only】(已自动隐藏危险 Format All 选项，硬件级保护原机 IMEI/MAC！)
    * 点击左上角绿色【Download】按钮。
 
 3. 关键进刷机模式三步手法 (防止电脑 USB 5V 倒灌进不去 BROM):
@@ -264,7 +307,8 @@ $GuideTxt = @"
 Write-Host "`n$GuideTxt" -ForegroundColor Cyan
 
 if (-not $NoOpen) {
-    try { Start-Process explorer.exe -ArgumentList "/select,`"$FlashXml`"" } catch {}
+    $SelectTarget = if (Test-Path (Join-Path $OutDir "2_Start_SPFlashToolV6.bat")) { Join-Path $OutDir "2_Start_SPFlashToolV6.bat" } else { $FlashXml }
+    try { Start-Process explorer.exe -ArgumentList "/select,`"$SelectTarget`"" } catch {}
 }
 Write-Host ""
 try { [void](Read-Host "按回车键关闭窗口") } catch {}

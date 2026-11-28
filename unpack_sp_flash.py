@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -146,10 +147,26 @@ def main() -> None:
     shutil.copy2(REPO_DIR / "tools/spft/MT6990_AirOS_scatter.xml", out_dir / "MT6990_AirOS_scatter.xml")
 
     flash_xml = da_dir / "flash.xml"
+    sp_zip = REPO_DIR / "SPFlashTool.zip"
+    if sp_zip.exists():
+        sp_dir = out_dir / "SPFlashTool"
+        sp_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(sp_zip, "r") as zf:
+            zf.extractall(sp_dir)
+        opt_ini = sp_dir / "option.ini"
+        if opt_ini.exists():
+            txt = opt_ini.read_text(encoding="ascii", errors="ignore")
+            txt = txt.replace("Format_All_Download=true", "Format_All_Download=false").replace("Firmware_Upgrade=true", "Firmware_Upgrade=false").replace("Update=true", "Update=false")
+            opt_ini.write_text(txt, encoding="ascii")
+        fxml_fwd = str(flash_xml).replace("\\", "/")
+        dadir_fwd = str(da_dir).replace("\\", "/")
+        (sp_dir / "history.ini").write_text(f"[RecentOpenFile]\r\nflashxmlHistory={fxml_fwd}\r\nlastFlashXMLDir={dadir_fwd}\r\n", encoding="ascii")
+        print(f"  [OK] SPFlashToolV6.exe  (V6.2124.00.000 已解压至 {sp_dir})")
+
     print("\n====================================================================")
-    print(f" [完成] SP Flash Tool V6 线刷包已就绪: {flash_xml}")
-    print("  1. 使用 SP Flash Tool V6.2420+ 加载该 flash.xml (旧版取消勾选 Check LIB DA match)")
-    print("  2. 保持【Download Only】模式 (严禁选 Format All!) -> 点击 Download")
+    print(f" [完成] SP Flash Tool V6.2124 线刷包已就绪: {flash_xml}")
+    print(f"  1. 首次刷机先运行 {out_dir / 'SPFlashTool' / 'Driver.exe'} 安装驱动，再打开 SPFlashToolV6.exe (V6.2124.00.000)")
+    print("  2. 确认 Download-XML 已加载 flash.xml，保持【Download Only】模式 -> 点击 Download")
     print("  3. 同时拔掉 12V 电源与背面 USB-A 线等 5 秒 -> 插背面 USB-A 双公头线 ->")
     print("     顶住底部 RESET 小孔插 12V 电源 3 秒松开 -> 绿勾完成后拔 USB 线重插电开机！")
     print("====================================================================")
