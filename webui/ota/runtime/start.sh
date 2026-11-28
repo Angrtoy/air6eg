@@ -376,6 +376,7 @@ fi
 
 saved_erat=$(at "AT+ERAT?" 5 | awk -F, '/^\+ERAT:/ {gsub(/ /,"",$3);gsub(/ /,"",$4);print $3 "," $4}')
 printf '%s\n' "$saved_erat" | grep -Eq '^[0-9]+,[0-9]+$' || saved_erat="21,128"
+[ "$saved_erat" = "3,0" ] && saved_erat="21,128"
 
 # 2. Write modem RAM tables (n41 2496-2690 MHz + calibration + FullBand + CA-232 + MML1) if not yet active in modem RAM
 n41_status_file="/tmp/air6_n41_status"
@@ -580,8 +581,17 @@ if [ "$user_roam" = "0" ] && mipc_wan_cli --show_register_status 2>/dev/null | g
     ifdown wan >/dev/null 2>&1 || true
 else
     ifup wan >/dev/null 2>&1 || true
+    for _wi in 1 2 3 4 5 6; do
+        sleep 2
+        if ip addr show 2>/dev/null | grep -qE 'inet6? .*ccmni[1-9]'; then
+            break
+        fi
+        if [ "$_wi" = "3" ]; then
+            ql_datacall --check_ia "${apn:-}" 3 3 "${user:-}" "${pass:-}" "${auth:-0}" "0xfffdffff" "$user_roam" >/dev/null 2>&1 || true
+            ifup wan >/dev/null 2>&1 || true
+        fi
+    done
 fi
-sleep 2
 if [ -f /data/NLCA_001_2cc ] && [ -d /mnt/vendor/nvdata/md/NVRAM/NVD_DATA ]; then
     cp -f /data/NLCA_001_2cc /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001
     chmod 644 /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001

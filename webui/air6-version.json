@@ -1,7 +1,7 @@
 {
-  "version": "2.6.7",
-  "buildCode": 2026112902,
+  "version": "2.6.8",
+  "buildCode": 2026112903,
   "releasedAt": "2026-11-29",
-  "title": "AirOS Pro v2.6.7 修复 V86.P56 频段注入 -273 兼容、消除掉卡离线循环与诊断增强版",
+  "title": "AirOS Pro v2.6.8 紧急修复后台 502 Bad Gateway 与热更后 WAN 拨号自愈版",
   "channel": "stable"
 }

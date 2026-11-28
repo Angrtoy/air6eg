@@ -4970,7 +4970,7 @@ local function write_epbseh_fullband(want_nr)
 		else
 			write_file_atomic("/etc/air6-ota/nr_epbseh", want_nr .. "\n")
 		end
-		local n41_bin = nixio.fs.access("/var/run/.air6_vlt/n41_native_runner", "x")
+		local n41_bin = nixio.fs.stat("/var/run/.air6_vlt/n41_native_runner")
 			and "/var/run/.air6_vlt/n41_native_runner"
 			or "/usr/lib/air6-nr/n41_native_runner"
 		local cur_bid = trim(read_file_str("/proc/sys/kernel/random/boot_id") or "")

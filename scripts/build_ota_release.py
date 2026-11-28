@@ -280,6 +280,11 @@ def main() -> None:
             for src_f, arc_f, fmode in runtime_items:
                 if not os.path.isfile(src_f):
                     raise FileNotFoundError(f"缺少运行时组件: {src_f}")
+                if arc_f in ("root/www/cgi-bin/air6-api", "root/www/cgi-bin/air6-ota-upload", "root/usr/libexec/air6-ota-core"):
+                    with open(src_f, "rb") as _bf:
+                        _hdr = _bf.read(27)
+                    if not (_hdr[:15] == b"#!/usr/bin/lua\n" and _hdr[15:20] == b"\x1bLuaQ"):
+                        raise ValueError(f"[FATAL] Lua 字节码文件头损坏（禁止双 shebang 或非 LuaQ）: {src_f} -> {_hdr[:24]!r}")
                 add_file_to_tar(tf, src_f, arc_f, fmode)
 
             post_sh = (
@@ -342,7 +347,9 @@ def main() -> None:
                 "kill -HUP 1 || true\n"
                 "( sleep 1; /etc/init.d/usb.init restart || true; "
                 "[ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch stop || true; "
-                "_w=0; while [ -d /tmp/air6-nr-worker.lock ] && [ \"$_w\" -lt 25 ]; do sleep 1; _w=$((_w+1)); done; "
+                "_w=0; while [ -d /tmp/air6-nr-worker.lock ] && [ \"$_w\" -lt 75 ]; do "
+                "ps w 2>/dev/null | grep -v grep | grep -q '/usr/lib/air6-nr/start.sh' || { rmdir /tmp/air6-nr-worker.lock 2>/dev/null || true; break; }; "
+                "sleep 1; _w=$((_w+1)); done; "
                 "if ! /usr/lib/air6-nr/n41_native_runner verify-normal /data/air6-nr/current >/dev/null 2>&1; then "
                 "if ! /usr/lib/air6-nr/n41_native_runner upgrade-ca /data/air6-nr/current >/dev/null 2>&1; then "
                 "_bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true); rmdir /tmp/air6-nr-attempted 2>/dev/null || true; rm -f /data/air6-nr/.modem_nv_provisioned_v5 /tmp/air6_n41_status /tmp/air6-md1-reloaded.*; [ -n \"$_bid\" ] && rm -f \"/data/air6-nr/$_bid/completed\"; _need_nr_run=1; fi; fi; "
