@@ -695,23 +695,21 @@ elif [ "$DEFER_P43_FORMAT" = "1" ]; then
        ram_mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "$STAGE_DATA" /dev/mmcblk0p43 65536 2>/dev/null; then
         P43_DONE=1
     else
-        # Bypass e2fsprogs EXT2_MF_MOUNTED check on /dev/mmcblk0p43 via dedicated loop device (no O_EXCL on backing dev)
-        for lnum in 6 5 4 3 2; do
-            LP="/dev/loop$lnum"
-            [ -b "$LP" ] || ram_bb mknod "$LP" b 7 "$lnum" 2>/dev/null || true
-            ram_bb losetup -d "$LP" 2>/dev/null || true
-            if ram_bb losetup -o 268435456 "$LP" /dev/mmcblk0p43 2>/dev/null; then
-                if ram_mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L rootfs_data -d "$STAGE_OV" "$LP" "$WANT_OV_BLOCKS" 2>/dev/null; then
-                    ram_bb losetup -d "$LP" 2>/dev/null || true
-                    if ram_bb losetup "$LP" /dev/mmcblk0p43 2>/dev/null && \
-                       ram_mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "$STAGE_DATA" "$LP" 65536 2>/dev/null; then
-                        P43_DONE=1
-                    fi
+        # Format sparse ext4 images in /tmp RAM and dd directly to /dev/mmcblk0p43 (zero losetup & zero O_EXCL needed)
+        ram_bb rm -f /tmp/_d_p43.img /tmp/_o_p43.img
+        if ram_bb dd if=/dev/zero of=/tmp/_d_p43.img bs=1048576 seek=256 count=0 2>/dev/null && \
+           ram_mke2fs -t ext4 -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "$STAGE_DATA" /tmp/_d_p43.img 65536 2>/dev/null && \
+           ram_bb dd if=/tmp/_d_p43.img of=/dev/mmcblk0p43 bs=1048576 count=256 conv=fsync 2>/dev/null; then
+            ram_bb rm -rf /tmp/_d_p43.img "$STAGE_DATA"
+            if ram_bb dd if=/dev/zero of=/tmp/_o_p43.img bs=4096 seek="$WANT_OV_BLOCKS" count=0 2>/dev/null && \
+               ram_mke2fs -t ext4 -F -q -b 4096 -O ^orphan_file -E nodiscard -L rootfs_data -d "$STAGE_OV" /tmp/_o_p43.img "$WANT_OV_BLOCKS" 2>/dev/null; then
+                ram_bb rm -rf "$STAGE_OV"
+                if ram_bb dd if=/tmp/_o_p43.img of=/dev/mmcblk0p43 bs=1048576 seek=256 conv=fsync 2>/dev/null; then
+                    P43_DONE=1
                 fi
-                ram_bb losetup -d "$LP" 2>/dev/null || true
-                [ "$P43_DONE" = "1" ] && break
             fi
-        done
+        fi
+        ram_bb rm -f /tmp/_d_p43.img /tmp/_o_p43.img
     fi
     if [ "$P43_DONE" = "1" ]; then
         ram_bb rm -rf "$STAGE_DATA" "$STAGE_OV"

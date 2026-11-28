@@ -14,7 +14,6 @@ RR=""
 for d in /tmp/_ramroot_*; do
     if [ -x "`$d/busybox" ] && [ -e "`$d/libpam.so.0" ]; then RR="`$d"; fi
 done
-[ -z "`$RR" ] && for d in /tmp/_ramroot_*; do [ -x "`$d/busybox" ] && RR="`$d"; done
 SOV=""; for d in /tmp/_stage_ov_*; do [ -d "`$d/upper" ] && SOV="`$d"; done
 SDA=""; for d in /tmp/_stage_data_*; do [ -f "`$d/NL06_001_patched" ] && SDA="`$d"; done
 MSC=""; for f in /tmp/_golden_misc_*.raw; do [ -f "`$f" ] && MSC="`$f"; done
@@ -23,22 +22,30 @@ if [ -z "`$RR" ] || [ -z "`$SOV" ] || [ -z "`$SDA" ] || [ -z "`$MSC" ]; then
     echo NEED_FULL_FLASH
     exit 42
 fi
-BB="`$RR/libc.so --library-path `$RR:/usr/lib:/lib `$RR/busybox"
-MKE="`$RR/libc.so --library-path `$RR:/usr/lib:/lib `$RR/mke2fs"
+BB="`$RR/libc.so --library-path `$RR `$RR/busybox"
+MKE="`$RR/libc.so --library-path `$RR `$RR/mke2fs"
+for x in /tmp/_ramroot_* /tmp/_stage_ov_* /tmp/_stage_data_* /tmp/_golden_misc_* /tmp/air6_golden_pkg; do
+    if [ "`$x" != "`$RR" ] && [ "`$x" != "`$SOV" ] && [ "`$x" != "`$SDA" ] && [ "`$x" != "`$MSC" ]; then
+        `$BB rm -rf "`$x" 2>/dev/null || true
+    fi
+done
 read P43S < /sys/class/block/mmcblk0p43/size
 WBLK=`$(( (P43S - 524288) / 8 ))
-`$BB mknod /dev/loop6 b 7 6 2>/dev/null || true
-`$BB losetup -d /dev/loop6 2>/dev/null || true
-`$BB losetup -o 268435456 /dev/loop6 /dev/mmcblk0p43 || exit 11
-`$MKE -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L rootfs_data -d "`$SOV" /dev/loop6 "`$WBLK" || exit 12
-echo "[OK] 2.6GB /overlay written"
-`$BB losetup -d /dev/loop6 2>/dev/null || true
-`$BB losetup /dev/loop6 /dev/mmcblk0p43 || exit 13
-`$MKE -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "`$SDA" /dev/loop6 65536 || exit 14
-echo "[OK] 256MB /data written"
-`$BB losetup -d /dev/loop6 2>/dev/null || true
-`$BB dd if="`$MSC" of=/dev/mmcblk0p1 bs=524288 conv=fsync || exit 15
-echo "[OK] misc written -> REBOOTING NOW!"
+echo "[1/3] Formatting 256MB /data in RAM & writing to mmcblk0p43 ..."
+`$BB rm -f /tmp/_d.img /tmp/_o.img
+`$BB dd if=/dev/zero of=/tmp/_d.img bs=1048576 seek=256 count=0 2>/dev/null || exit 11
+`$MKE -t ext4 -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "`$SDA" /tmp/_d.img 65536 || exit 12
+`$BB dd if=/tmp/_d.img of=/dev/mmcblk0p43 bs=1048576 count=256 conv=fsync 2>/dev/null || exit 13
+`$BB rm -rf /tmp/_d.img "`$SDA"
+echo "[2/3] Formatting 2.6GB /overlay in RAM & writing to mmcblk0p43 (~20s) ..."
+`$BB dd if=/dev/zero of=/tmp/_o.img bs=4096 seek="`$WBLK" count=0 2>/dev/null || exit 14
+`$MKE -t ext4 -F -q -b 4096 -O ^orphan_file -E nodiscard -L rootfs_data -d "`$SOV" /tmp/_o.img "`$WBLK" || exit 15
+`$BB rm -rf "`$SOV"
+`$BB dd if=/tmp/_o.img of=/dev/mmcblk0p43 bs=1048576 seek=256 conv=fsync 2>/dev/null || exit 16
+`$BB rm -f /tmp/_o.img
+echo "[3/3] Writing misc boot control & rebooting ..."
+`$BB dd if="`$MSC" of=/dev/mmcblk0p1 bs=524288 conv=fsync 2>/dev/null || exit 17
+echo "===ALL_FLASH_COMPLETE_REBOOTING==="
 `$BB sync
 `$BB sleep 1
 `$BB reboot -f
@@ -52,7 +59,7 @@ $RunBatPath = Join-Path $PSScriptRoot "_run_fin.bat"
 $BatLine = "@ssh.exe -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -i `"$KeyFile`" root@$TargetIp sh < `"$FinShPath`"`r`n"
 [IO.File]::WriteAllText($RunBatPath, $BatLine, [Text.Encoding]::ASCII)
 
-Write-Host "-> 正在连接 root@$TargetIp 执行最后 5 秒原子收尾与重启 ..." -ForegroundColor Cyan
+Write-Host "-> 正在连接 root@$TargetIp 执行最后原子写入与硬重启 (约 20 秒) ..." -ForegroundColor Cyan
 & $RunBatPath
 $rc = $LASTEXITCODE
 Remove-Item -Force $FinShPath, $RunBatPath -ErrorAction SilentlyContinue
