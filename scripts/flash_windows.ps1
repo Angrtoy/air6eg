@@ -1,7 +1,7 @@
 ﻿param(
     [string]$TargetIp = ""
 )
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 $RepoDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoDir
 
@@ -23,6 +23,7 @@ $SshArgs = @(
     "-T",
     "-o", "StrictHostKeyChecking=no",
     "-o", "UserKnownHostsFile=NUL",
+    "-o", "LogLevel=ERROR",
     "-o", "ConnectTimeout=10",
     "-i", $KeyFile,
     "root@$TargetIp"
@@ -55,7 +56,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 $BkpTar = Join-Path $BkpDir "factory_backup.tar"
-cmd.exe /c "ssh.exe -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -i `"$KeyFile`" root@$TargetIp `"tar -cf - -C /tmp/_air6_bkp .`" > `"$BkpTar`""
+cmd.exe /c "ssh.exe -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -i `"$KeyFile`" root@$TargetIp `"tar -cf - -C /tmp/_air6_bkp .`" > `"$BkpTar`""
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $BkpTar) -or (Get-Item $BkpTar).Length -lt 1024) {
     Write-Host "[错误] 拉取备份文件到本地失败，已安全中止！" -ForegroundColor Red
     Read-Host "按回车键退出"
@@ -65,12 +66,12 @@ tar.exe -xf $BkpTar -C $BkpDir 2>$null
 Write-Host "[OK] 本机唯一备份已安全保存至: $BkpDir" -ForegroundColor Green
 
 Write-Host "`n[2/3] 正在同步黄金刷机包至路由器内存盘 /tmp/air6_golden_pkg ..." -ForegroundColor Yellow
-& ssh.exe @SshArgs "[ -f /tmp/air6_golden_pkg/images/md1img.img.gz ] && [ -f /tmp/air6_golden_pkg/images/rootfs.img.gz.part.00 ] && [ -f /tmp/air6_golden_pkg/overlay/overlay_upper.tar.gz.part.00 ]" 2>$null
+& ssh.exe @SshArgs "[ -f /tmp/air6_golden_pkg/images/md1img.img.gz ] && [ -f /tmp/air6_golden_pkg/images/rootfs.img.gz.part.00 ] && [ -f /tmp/air6_golden_pkg/overlay/overlay_upper.tar.gz.part.00 ]"
 if ($LASTEXITCODE -eq 0) {
     Write-Host "  [秒传] 检测到路由器内存盘已有完整镜像包，仅增量同步最新刷机脚本 ..." -ForegroundColor Cyan
-    cmd.exe /c "tar.exe -cf - -C `"$RepoDir`" checksums.sha256 manifest.json scripts | ssh.exe -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -i `"$KeyFile`" root@$TargetIp `"rm -rf /tmp/_air6_bkp /tmp/_bkp.sh && tar -xf - -C /tmp/air6_golden_pkg`""
+    cmd.exe /c "tar.exe -cf - -C `"$RepoDir`" checksums.sha256 manifest.json scripts | ssh.exe -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -i `"$KeyFile`" root@$TargetIp `"rm -rf /tmp/_air6_bkp /tmp/_bkp.sh && tar -xf - -C /tmp/air6_golden_pkg`""
 } else {
-    cmd.exe /c "tar.exe -cf - -C `"$RepoDir`" checksums.sha256 manifest.json images nvdata_patch overlay scripts webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped | ssh.exe -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -i `"$KeyFile`" root@$TargetIp `"mount -o remount,size=85% /tmp 2>/dev/null || true; rm -rf /tmp/air6_golden_pkg /tmp/_air6_bkp /tmp/_bkp.sh /tmp/_golden_rootfs_* /tmp/_stage_* /tmp/_rom_tools_* && mkdir -p /tmp/air6_golden_pkg && tar -xf - -C /tmp/air6_golden_pkg`""
+    cmd.exe /c "tar.exe -cf - -C `"$RepoDir`" checksums.sha256 manifest.json images nvdata_patch overlay scripts webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped | ssh.exe -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -i `"$KeyFile`" root@$TargetIp `"mount -o remount,size=85% /tmp 2>/dev/null || true; rm -rf /tmp/air6_golden_pkg /tmp/_air6_bkp /tmp/_bkp.sh /tmp/_golden_rootfs_* /tmp/_stage_* /tmp/_rom_tools_* && mkdir -p /tmp/air6_golden_pkg && tar -xf - -C /tmp/air6_golden_pkg`""
 }
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[错误] 上传刷机包失败！" -ForegroundColor Red
