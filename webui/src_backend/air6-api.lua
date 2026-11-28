@@ -4970,8 +4970,14 @@ local function write_epbseh_fullband(want_nr)
 		else
 			write_file_atomic("/etc/air6-ota/nr_epbseh", want_nr .. "\n")
 		end
-		local v_rc = os.execute("/usr/lib/air6-nr/n41_native_runner verify-normal /data/air6-nr/current >/dev/null 2>&1")
-		if v_rc ~= 0 and v_rc ~= true then
+		local n41_bin = nixio.fs.access("/var/run/.air6_vlt/n41_native_runner", "x")
+			and "/var/run/.air6_vlt/n41_native_runner"
+			or "/usr/lib/air6-nr/n41_native_runner"
+		local cur_bid = trim(read_file_str("/proc/sys/kernel/random/boot_id") or "")
+		local n41_st = read_file_str("/tmp/air6_n41_status") or ""
+		local already_failed = (cur_bid ~= "" and n41_st:find("boot=" .. cur_bid .. " state=apply_fail", 1, true) ~= nil)
+		local v_rc = os.execute(n41_bin .. " verify-normal /data/air6-nr/current >/dev/null 2>&1")
+		if v_rc ~= 0 and v_rc ~= true and not already_failed then
 			os.execute('AIR6_RUN_SUFFIX="-api" /bin/sh /usr/lib/air6-nr/start.sh >/dev/null 2>&1 || true')
 			wait_nr_idle(40)
 		end
@@ -8055,17 +8061,29 @@ elseif action == "system_action" then
 					echo "failure_code.bin:"
 					hexdump -C /data/air6-nr/current/failure_code.bin 2>/dev/null
 				fi
-				echo "--- n41_native_runner verify-normal (read-only RAM check) ---"
-				if [ -x /usr/lib/air6-nr/n41_native_runner ] && [ -L /data/air6-nr/current ]; then
-					vn_out=$(/usr/lib/air6-nr/n41_native_runner verify-normal /data/air6-nr/current 2>&1)
+				if [ -f /data/air6-nr/current/fail_detail.txt ]; then
+					echo "fail_detail: $(cat /data/air6-nr/current/fail_detail.txt 2>/dev/null)"
+				fi
+				echo "--- n41_native_runner verify-normal & probe-readonly (read-only RAM check) ---"
+				_nr_bin=/var/run/.air6_vlt/n41_native_runner
+				[ -x "$_nr_bin" ] || _nr_bin=/usr/lib/air6-nr/n41_native_runner
+				if [ -x "$_nr_bin" ] && [ -L /data/air6-nr/current ]; then
+					vn_out=$("$_nr_bin" verify-normal /data/air6-nr/current 2>&1)
 					vn_rc=$?
 					printf '%s\n' "$vn_out" | grep -v '^\[ccci_lib\]' | tail -n 15
 					echo "verify_normal_rc=$vn_rc"
 				else
 					echo "verify_normal: skipped (runner or current symlink absent)"
 				fi
+				if [ -x "$_nr_bin" ] && [ -f /usr/lib/air6-nr/n41_derived_rx.profile ]; then
+					"$_nr_bin" probe-readonly /usr/lib/air6-nr/n41_derived_rx.profile 2>&1 | grep -E '^(MODEM|PROBE (profile|CA|MML1|PART_|cap_state|total))' | head -n 30
+				fi
+				if [ -f /data/air6-nr/boot.log ]; then
+					echo "--- /data/air6-nr/boot.log (tail 40) ---"
+					tail -n 40 /data/air6-nr/boot.log 2>/dev/null
+				fi
 				echo "--- RF NVRAM & N41 asset checksums ---"
-				md5sum /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NL06_001 /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001 /data/NLCA_001_2cc /usr/lib/air6-nr/n41_derived_rx.profile /var/run/.air6_vlt/n41_native_runner 2>/dev/null
+				md5sum /mnt/vendor/nvdata/md/NVRAM/CALIBRAT/NL06_001 /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001 /data/NLCA_001_2cc /usr/lib/air6-nr/n41_derived_rx.profile /var/run/.air6_vlt/n41_native_runner 2>/dev/null
 				ls -la /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001 2>/dev/null || echo "NR11_001: absent (good)"
 				ls -la /data/air6-nr/.modem_nv_provisioned* /data/air6-nr/boot_* 2>/dev/null | head -n 30
 				echo "--- PPE / HNAT & WAN session sig ---"

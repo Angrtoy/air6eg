@@ -379,6 +379,7 @@ printf '%s\n' "$saved_erat" | grep -Eq '^[0-9]+,[0-9]+$' || saved_erat="21,128"
 
 # 2. Write modem RAM tables (n41 2496-2690 MHz + calibration + FullBand + CA-232 + MML1) if not yet active in modem RAM
 n41_status_file="/tmp/air6_n41_status"
+apply_fallback=0
 if [ -L "$state/current" ] && "$n41_bin" verify-normal "$state/current" >/dev/null 2>&1; then
     md_prof=$(tr -d '\000\r\n' <"$state/current/md_profile" 2>/dev/null || echo "auto")
     log "modem RAM tables already verified active ($md_prof, FullBand + CA-232 + MML1)"
@@ -421,6 +422,7 @@ else
         sleep 1
     done
     apply_rc=1
+    md1_reload_flag="/tmp/air6-md1-reloaded.$boot"
     for _try in 1 2 3; do
         [ ! -f "$run/native/modem_restart_required" ] && rm -rf "$run/native"
         apply_rc=0
@@ -428,15 +430,17 @@ else
         if [ "$apply_rc" = "0" ]; then
             break
         fi
-        log "apply-rf-off attempt $_try failed (rc=$apply_rc cfun_settled=$cfun_settled)"
+        fail_code=$(hexdump -e '1/4 "%d"' "$run/native/failure_code.bin" 2>/dev/null || true)
+        log "apply-rf-off attempt $_try failed (rc=$apply_rc fail_code=${fail_code:-none} cfun_settled=$cfun_settled)"
         if [ "$_try" = "1" ] && [ "$cfun_settled" = "0" ]; then
             at "AT+CFUN=0" 20 >/dev/null
             sleep 2
             if at "AT+CFUN?" 5 | grep -Eq '^\+CFUN: *0([^0-9]|$)'; then
                 cfun_settled=1
             fi
-        elif [ "$_try" -lt 3 ]; then
-            log "MD1 RAM dirty or pre-FullBand state detected; reloading clean MD1 via AT+CFUN=1,1"
+        elif [ "$_try" -lt 3 ] && [ ! -f "$md1_reload_flag" ]; then
+            touch "$md1_reload_flag"
+            log "MD1 RAM dirty or pre-FullBand state detected; reloading clean MD1 once via AT+CFUN=1,1"
             at "AT+EMETACFG=0" 6 >/dev/null || true
             at "AT+CFUN=1,1" 8 >/dev/null || true
             _mi=0
@@ -473,38 +477,41 @@ else
                 log "apply-rf-off succeeded after clean MD1 reload"
                 break
             fi
-            log "apply-rf-off after clean MD1 reload failed (rc=$apply_rc cfun_settled=$cfun_settled)"
+            fail_code=$(hexdump -e '1/4 "%d"' "$run/native/failure_code.bin" 2>/dev/null || true)
+            log "apply-rf-off after clean MD1 reload failed (rc=$apply_rc fail_code=${fail_code:-none} cfun_settled=$cfun_settled)"
+            break
+        else
             break
         fi
     done
     if [ "$apply_rc" != "0" ]; then
-        printf 'boot=%s state=apply_fail arch=CA232_FULLBAND apply_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$apply_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
-        log "apply-rf-off warning; restoring stock radio"
-        at "AT+EMETACFG=0" 10 >/dev/null
+        apply_fallback=1
+        fail_code=$(hexdump -e '1/4 "%d"' "$run/native/failure_code.bin" 2>/dev/null || true)
+        printf 'boot=%s state=apply_fail arch=CA232_FULLBAND apply_rc=%s fail_code=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$apply_rc" "${fail_code:-unknown}" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
+        log "apply-rf-off fallback (rc=$apply_rc fail_code=${fail_code:-unknown}); restoring stock radio & WAN without retry loop"
+        at "AT+EMETACFG=0" 10 >/dev/null || true
+        at "AT+CFUN=1" 30 >/dev/null || true
+        wait_sim 30 || true
+    else
         at "AT+CFUN=1" 30 >/dev/null
-        [ -n "$apn" ] && mipc_wan_cli --apn_ia_set "$apn" >/dev/null 2>&1 || true
-        at "AT+COPS=0" 20 >/dev/null
-        ifup wan >/dev/null 2>&1 || true
-        exit 1
+        wait_sim 30 || true
+        at "AT+COPS=2" 20 >/dev/null
+        at 'AT+ECASW=1' 5 >/dev/null
+        at 'AT+ECAINFO=1' 5 >/dev/null
+        post_nr_epbseh=$(resolve_post_nr_epbseh)
+        if ! at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$post_nr_epbseh\"" 10 | grep -q "OK"; then
+            at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$target_nr_epbseh\"" 10 >/dev/null || true
+        fi
+        at "AT+ERAT=3,0" 10 >/dev/null
+        "$n41_bin" refresh-ca "$run/native" >/dev/null 2>&1 || log "refresh-ca warning"
+        at "AT+ERAT=$saved_erat" 10 >/dev/null
+        at "AT+ESBP=1,1533,1,1" 10 >/dev/null
+        verify_rc=0
+        "$n41_bin" verify-normal "$run/native" >/dev/null 2>&1 || { verify_rc=$?; log "verify-normal warning (rc=$verify_rc)"; }
+        "$n41_bin" release-lifetime "$run/native" >/dev/null 2>&1 || true
+        md_prof=$(tr -d '\000\r\n' <"$run/native/md_profile" 2>/dev/null || echo "auto")
+        printf 'boot=%s state=applied arch=CA232_FULLBAND profile=%s verify_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$md_prof" "$verify_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
     fi
-    at "AT+CFUN=1" 30 >/dev/null
-    wait_sim 30 || true
-    at "AT+COPS=2" 20 >/dev/null
-    at 'AT+ECASW=1' 5 >/dev/null
-    at 'AT+ECAINFO=1' 5 >/dev/null
-    post_nr_epbseh=$(resolve_post_nr_epbseh)
-    if ! at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$post_nr_epbseh\"" 10 | grep -q "OK"; then
-        at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$target_nr_epbseh\"" 10 >/dev/null || true
-    fi
-    at "AT+ERAT=3,0" 10 >/dev/null
-    "$n41_bin" refresh-ca "$run/native" >/dev/null 2>&1 || log "refresh-ca warning"
-    at "AT+ERAT=$saved_erat" 10 >/dev/null
-    at "AT+ESBP=1,1533,1,1" 10 >/dev/null
-    verify_rc=0
-    "$n41_bin" verify-normal "$run/native" >/dev/null 2>&1 || { verify_rc=$?; log "verify-normal warning (rc=$verify_rc)"; }
-    "$n41_bin" release-lifetime "$run/native" >/dev/null 2>&1 || true
-    md_prof=$(tr -d '\000\r\n' <"$run/native/md_profile" 2>/dev/null || echo "auto")
-    printf 'boot=%s state=applied arch=CA232_FULLBAND profile=%s verify_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$md_prof" "$verify_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
 fi
 
 # 3. Restore user's persistent cell lock (if enabled for this exact SIM, with 20s unreachable auto-failsafe),
@@ -582,8 +589,13 @@ fi
 rm -f /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001 /tmp/air6_modem_cache.json
 
 mkdir -p "$boot_dir" "$run"
-printf "ok\n" >"$boot_dir/completed"
-printf "ok\n" >"$run/completed"
+if [ "$apply_fallback" = "1" ]; then
+    printf "fallback\n" >"$boot_dir/completed"
+    printf "fallback\n" >"$run/completed"
+else
+    printf "ok\n" >"$boot_dir/completed"
+    printf "ok\n" >"$run/completed"
+fi
 for _old_d in "$state"/*; do
     [ -d "$_old_d" ] || continue
     [ -L "$_old_d" ] && continue
@@ -594,4 +606,4 @@ for _old_d in "$state"/*; do
     rm -rf "$_old_d" 2>/dev/null || true
 done
 sync
-log "flow completed boot=$boot carrier=$carrier"
+log "flow completed boot=$boot carrier=$carrier fallback=$apply_fallback"

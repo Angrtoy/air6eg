@@ -239,6 +239,7 @@ sim_tick=0
 esim_checked=0
 sim_guard() {
     local sim_st cpin imsi last_imsi boot_id now
+    [ -d /tmp/air6-nr-worker.lock ] && return 0
     if [ "$esim_checked" = "0" ]; then
         qslot=$(at "AT+QUIMSLOT?" 5)
         if printf '%s\n' "$qslot" | grep -q '+QUIMSLOT: *1'; then
@@ -252,11 +253,13 @@ sim_guard() {
             fi
         fi
     fi
+    [ -d /tmp/air6-nr-worker.lock ] && return 0
     sim_st=$(mipc_wan_cli --show_sim_status 2>/dev/null || true)
     boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
 
     # Fast path via binary MIPC IPC (0 AT channel load when SIM is absent)
     if printf '%s' "$sim_st" | grep -q "NOT_INSERT"; then
+        [ -d /tmp/air6-nr-worker.lock ] && return 0
         rm -f /var/run/.air6_sim_pin
         last_seen_sim_state="NOT_READY"
         return 1
@@ -289,6 +292,7 @@ sim_guard() {
         return 0
     fi
     if ! printf '%s\n' "$cpin" | grep -q "READY"; then
+        [ -d /tmp/air6-nr-worker.lock ] && return 0
         last_seen_sim_state="NOT_READY"
         return 1
     fi
@@ -296,6 +300,11 @@ sim_guard() {
     [ -n "$imsi" ] || return 1
     last_imsi=$(cat /data/air6-nr/last_imsi 2>/dev/null || true)
     if [ "$imsi" != "$last_imsi" ] || [ ! -f "/data/air6-nr/$boot_id/completed" ] || [ "$last_seen_sim_state" = "NOT_READY" ]; then
+        if [ "$imsi" = "$last_imsi" ] && [ -n "$boot_id" ] \
+           && grep -q "boot=$boot_id state=apply_fail" /tmp/air6_n41_status 2>/dev/null; then
+            last_seen_sim_state="READY"
+            return 0
+        fi
         last_seen_sim_state="READY"
         log "SIM guard: active SIM ready/changed (${last_imsi:-none} -> $imsi) -> provisioning carrier APN & SBP"
         rmdir /tmp/air6-nr-attempted 2>/dev/null || true
@@ -313,7 +322,7 @@ tick=0; vfail=0; reapplied=0; last_reapply=0
 modem_guard() {
     local cur now n41_bin
     cur=$(readlink /data/air6-nr/current 2>/dev/null) || return
-    [ -f "${cur%/native}/completed" ] || return
+    grep -qx "ok" "${cur%/native}/completed" 2>/dev/null || return
     n41_bin=/var/run/.air6_vlt/n41_native_runner
     [ -x "$n41_bin" ] || n41_bin=/usr/lib/air6-nr/n41_native_runner
     if "$n41_bin" verify-normal /data/air6-nr/current >/dev/null 2>&1; then

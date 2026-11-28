@@ -88,6 +88,28 @@ static int probe_readonly(const char *profile_path){
   r32(uhead+48U),r16(uhead+52U),r32(uhead+56U),r16(uhead+60U),r32(uhead+64U),r16(uhead+68U),
   r16(oa_cnts+0U),r16(oa_cnts+2U),r16(oa_cnts+4U),r16(oa_cnts+6U),r16(oa_cnts+8U),r16(oa_cnts+10U));
 
+ U p_oldpart=0,p_descptr=0,p_oldroute=0,p_oldpa=0;
+ if(!readword(ADDR_PART_BAND,&p_oldpart)&&!readword(ADDR_CDF_COMMON,&p_oldroute)&&!readword(ADDR_CDF_PA,&p_oldpa)){
+  printf("PROBE PART_ROOTS: part=0x%08x cdf_common=0x%08x cdf_pa=0x%08x\n",p_oldpart,p_oldroute,p_oldpa);
+  if(valid_ptr(p_oldpart)&&!readword(p_oldpart,&p_descptr)&&valid_ptr(p_descptr)){
+   unsigned char pdesc[24],pcap[36],pca[12],pb[48];
+   if(!readmem(p_descptr,pdesc,24U)){
+    printf("PROBE PART_DESC: ptr=0x%08x w0=%u w1=%u w2=%u ptrs=0x%08x captrs=0x%08x\n",
+     p_descptr,r32(pdesc),r32(pdesc+4),r32(pdesc+8),r32(pdesc+12),r32(pdesc+16));
+    if(r32(pdesc+4)==8U&&valid_ptr(r32(pdesc+16))&&!readmem(r32(pdesc+16),pcap,36U)){
+     for(U ci=0;ci<8U;ci++){
+      U cap_a=r32(pcap+4U*ci);
+      if(valid_ptr(cap_a)&&!readmem(cap_a,pca,12U)&&valid_ptr(r32(pca+4))&&!readmem(r32(pca+4),pb,48U)){
+       printf("PROBE PART_CA[%u]: n=%u b0=(h=0x%x,b=%u,%u..%u,%u..%u,t=%u) b1=(h=0x%x,b=%u,%u..%u,%u..%u,t=%u)\n",
+        ci,r32(pca),r16(pb),r16(pb+2),r32(pb+4),r32(pb+8),r32(pb+12),r32(pb+16),r32(pb+20),
+        r16(pb+24),r16(pb+26),r32(pb+28),r32(pb+32),r32(pb+36),r32(pb+40),r32(pb+44));
+      }
+     }
+    }
+   }
+  }
+ }
+
  unsigned char cs[24],bl[12],cstate[320];
  TRY(readmem(g_md->probe_cap_source,cs,24U));
  TRY(readmem(g_md->probe_band_list,bl,12U));
@@ -122,6 +144,7 @@ static int apply(const char *profile_path,const char *dir){
  TRY(boot_save());TRY(record("md_profile",g_md->name,8U));TRY(lifetime_arm());
  memset(&ac,0,sizeof(ac));ac.magic=0x3141344eU;ac.version=3U;ac.oldcookie=lifetime_old;ac.ntx=pr.ntx;
 
+ memset(fail_detail,0,sizeof(fail_detail));
  if((rc=capture_sources_and_lte_nv()))goto fail;
  poc_saved=1;
  if((rc=record("poc_56832_1.bin",poc_nv_56832,sizeof(poc_nv_56832))))goto fail;
@@ -157,10 +180,11 @@ static int apply(const char *profile_path,const char *dir){
   g_md->name,FULL_CA_TOTAL_NUM,used,ca_used,pr.ntx);
  return 0;
 fail:
- printf("FullBand failure (%s) rc=%d dirty=%d MDlost=%u; restoring POC NV if needed\n",g_md?g_md->name:"unknown",rc,dirty,lifetime_lost);
+ printf("FullBand failure (%s) rc=%d dirty=%d MDlost=%u detail=[%s]; restoring POC NV if needed\n",g_md?g_md->name:"unknown",rc,dirty,lifetime_lost,fail_detail);
  if(meta&&!lifetime_lost)meta_mode(0);
  if(poc_saved&&!lifetime_lost)restore_poc_nv();
  record("failure_code.bin",&rc,sizeof(rc));
+ if(fail_detail[0]){U flen=0;while(flen<sizeof(fail_detail)-1U&&fail_detail[flen])flen++;record("fail_detail.txt",fail_detail,flen);}
  if(dirty||lifetime_lost){const char msg[]="ordinary reboot required; inhibit automatic replay\n";record("modem_restart_required",msg,sizeof(msg)-1U);}
  else lifetime_release();
  return rc;

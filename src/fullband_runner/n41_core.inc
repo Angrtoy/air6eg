@@ -77,6 +77,8 @@ static const U nl1_tpc_strides[7] = { 0x5c8U, 0xe88U, 0x408U, 0x3e8U, 0x1b8U, 0x
 static const U nl1_tpc_offs[7]    = { 0U, 14800U, 52000U, 62320U, 72320U, 76720U, 80720U };
 static unsigned char nl1_tpc_old_snap[82520];
 static U nl1_tpc_old_ptrs[7],nl1_tpc_new_ptrs[7];
+static char fail_detail[320];
+#define FAIL_DETAIL(...) snprintf(fail_detail,sizeof(fail_detail),__VA_ARGS__)
 
 static int readmem(U addr,unsigned char *out,U n){
  U first=addr&~3U,last=(addr+n+3)&~3U;
@@ -300,49 +302,89 @@ static void sort_fe_ant(unsigned char fe[][12],unsigned char ant[][2],U n){
 static int prepare_shadow(void){
  unsigned char desc[24],ptrs[12],row[20],root[16],db[32],counts_b[16],headers[512],units[256],txunits[256];U descptr,counts[8];
  used=0;memset(shadow,0,sizeof(shadow));TRY(readword(ADDR_PART_BAND,&oldpart));TRY(readword(ADDR_CDF_COMMON,&oldroute));TRY(readword(ADDR_CDF_PA,&oldpa));
- TRY(readword(oldpart,&descptr));TRY(readmem(descptr,desc,24));if(r32(desc)!=2)return -209;
+ TRY(readword(oldpart,&descptr));TRY(readmem(descptr,desc,24));if(r32(desc)!=2){FAIL_DETAIL("rc=-209 oldpart=0x%08x desc=0x%08x w0=%u",oldpart,descptr,r32(desc));return -209;}
  TRY(readmem(r32(desc+12),ptrs,12));unsigned char nil[4]={0};newpart=add(nil,4);U nd=add(desc,24),np=add(ptrs,12);
+ if(!newpart||!nd||!np)return -217;
  TRY(fix(newpart,0,nd));TRY(fix(nd,12,np));
- for(U i=0;i<2;i++){TRY(readmem(r32(ptrs+4*i),row,20));if(r16(row)!=41)return -210;
-  w32(row+4,pr.minarfcn);w32(row+8,pr.maxarfcn);w32(row+12,pr.minkhz);w32(row+16,pr.maxkhz);TRY(fix(np,4*i,add(row,20)));}
+ for(U i=0;i<2;i++){TRY(readmem(r32(ptrs+4*i),row,20));if(r16(row)!=41){FAIL_DETAIL("rc=-210 i=%u band=%u",i,r16(row));return -210;}
+  w32(row+4,pr.minarfcn);w32(row+8,pr.maxarfcn);w32(row+12,pr.minkhz);w32(row+16,pr.maxkhz);U ra=add(row,20);if(!ra)return -217;TRY(fix(np,4*i,ra));}
  TRY(readmem(oldroute,root,16));TRY(readmem(r32(root+8),db,32));TRY(readmem(r32(root+12),counts_b,16));for(U i=0;i<8;i++)counts[i]=r16(counts_b+2*i);
- if(counts[3]<17||counts[3]>=64||counts[1]<16||counts[1]>=64||counts[4]<18||counts[4]>64||counts[0]<16||counts[0]>64)return -211;
- newroute=add(root,16);U ndb=add(db,32);TRY(fix(newroute,8,ndb));
- TRY(readmem(r32(db+12),headers,counts[3]*8));U nh=add(headers,counts[3]*8);TRY(fix(ndb,12,nh));
+ if(counts[3]<17||counts[3]>=64||counts[1]<16||counts[1]>=64||counts[4]<18||counts[4]>64||counts[0]<16||counts[0]>64){FAIL_DETAIL("rc=-211 c0=%u c1=%u c3=%u c4=%u",counts[0],counts[1],counts[3],counts[4]);return -211;}
+ newroute=add(root,16);U ndb=add(db,32);if(!newroute||!ndb)return -217;TRY(fix(newroute,8,ndb));
+ TRY(readmem(r32(db+12),headers,counts[3]*8));U nh=add(headers,counts[3]*8);if(!nh)return -217;TRY(fix(ndb,12,nh));
  TRY(readmem(r32(db+16),units,counts[4]*4));
  for(U i=0;i<2;i++){U idx=15+i;unsigned char u[2];TRY(readmem(r32(units+(16+i)*4),u,2));if(r16(u)!=idx||r32(headers+idx*8)!=1)return -212;
-  TRY(readmem(r32(headers+idx*8+4),row,20));if(!((r32(row)==2535000&&r32(row+4)==2655000)||(r32(row)==pr.minkhz&&r32(row+4)==pr.maxkhz)))return -213;
-  w32(row,pr.minkhz);w32(row+4,pr.maxkhz);TRY(fix(nh,idx*8+4,add(row,20)));}
+  TRY(readmem(r32(headers+idx*8+4),row,20));
+  if(!((r32(row)==2535000U&&r32(row+4)==2655000U)||(r32(row)==pr.minkhz&&r32(row+4)==pr.maxkhz)||(r32(row)>=2490000U&&r32(row+4)<=2700000U&&r32(row)<r32(row+4)))){
+   FAIL_DETAIL("rc=-213 i=%u r0=%u r1=%u",i,r32(row),r32(row+4));
+   return -213;
+  }
+  w32(row,pr.minkhz);w32(row+4,pr.maxkhz);U ra=add(row,20);if(!ra)return -217;TRY(fix(nh,idx*8+4,ra));}
  TRY(readmem(r32(db+4),txunits,counts[1]*4));unsigned char target[8],donor[8],tb[20],donorbase[20];
  TRY(readmem(r32(txunits+60),target,8));TRY(readmem(r32(txunits+24),donor,8));
  if(r16(donor)!=6||r16(donor+2)!=6||r16(donor+4)!=3||r16(donor+6)||r16(target)!=15||r16(target+6))return -214;
  if(!((r16(target+2)==15&&r16(target+4)==9)||(r16(target+2)==6&&r16(target+4)==3)))return -214;
  TRY(readmem(r32(db),headers,counts[0]*8));if(r32(headers+120)!=1||r32(headers+48)!=1)return -215;
  TRY(readmem(r32(headers+124),tb,20));TRY(readmem(r32(headers+52),donorbase,20));
- if(memcmp(tb+8,donorbase+8,8)||r32(tb)!=2535000||r32(tb+4)!=2655000)return -216;
- U nt=add(txunits,counts[1]*4);TRY(fix(ndb,4,nt));w16(target,15);w16(target+2,6);w16(target+4,3);w16(target+6,0);TRY(fix(nt,60,add(target,8)));
+ if(memcmp(tb+8,donorbase+8,8)
+    ||!(r32(tb)>=2490000U&&r32(tb+4)<=2700000U&&r32(tb)<r32(tb+4))
+    ||!(r32(donorbase)>=2490000U&&r32(donorbase+4)<=2700000U&&r32(donorbase)<r32(donorbase+4))){
+  FAIL_DETAIL("rc=-216 tb=%u..%u db6=%u..%u",r32(tb),r32(tb+4),r32(donorbase),r32(donorbase+4));
+  return -216;
+ }
+ U nth=add(headers,counts[0]*8);if(!nth)return -217;TRY(fix(ndb,0,nth));
+ w32(tb,pr.minkhz);w32(tb+4,pr.maxkhz);U ntb=add(tb,20);if(!ntb)return -217;TRY(fix(nth,124,ntb));
+ w32(donorbase,pr.minkhz);w32(donorbase+4,pr.maxkhz);U ndb6=add(donorbase,20);if(!ndb6)return -217;TRY(fix(nth,52,ndb6));
+ U nt=add(txunits,counts[1]*4);if(!nt)return -217;TRY(fix(ndb,4,nt));w16(target,15);w16(target+2,6);w16(target+4,3);w16(target+6,0);
+ U ntgt=add(target,8);if(!ntgt)return -217;TRY(fix(nt,60,ntgt));
  unsigned char captrs[36],ca[12],bands[48],cc[4];
- if(r32(desc+4)!=8||r32(desc+8)!=0)return -270;
+ if(r32(desc+4)!=8||r32(desc+8)!=0){FAIL_DETAIL("rc=-270 w1=%u w2=%u",r32(desc+4),r32(desc+8));return -270;}
  TRY(readmem(r32(desc+16),captrs,sizeof(captrs)));if(r32(captrs+32))return -271;
- U ncap=add(captrs,sizeof(captrs));TRY(fix(nd,16,ncap));
+ U ncap=add(captrs,sizeof(captrs));if(!ncap)return -217;TRY(fix(nd,16,ncap));
  for(U i=0;i<8;i++){
-  TRY(readmem(r32(captrs+4*i),ca,sizeof(ca)));if(r32(ca)!=2)return -272;
+  TRY(readmem(r32(captrs+4*i),ca,sizeof(ca)));if(r32(ca)!=2){FAIL_DETAIL("rc=-272 i=%u ca_n=%u",i,r32(ca));return -272;}
   TRY(readmem(r32(ca+4),bands,sizeof(bands)));TRY(readmem(r32(ca+8),cc,sizeof(cc)));
   for(U j=0;j<2;j++){
    unsigned char *b=bands+24*j;U band=r16(b+2);
    if(band==41){
-    if(r32(b+4)!=507000||r32(b+8)!=531000||r32(b+12)!=2535000||r32(b+16)!=2655000)return -273;
+    U h0=r16(b),a1=r32(b+4),a2=r32(b+8),k1=r32(b+12),k2=r32(b+16),tl=r32(b+20);
+    int ok_range=((a1==507000U&&a2==531000U&&k1==2535000U&&k2==2655000U)||
+                  (a1==pr.minarfcn&&a2==pr.maxarfcn&&k1==pr.minkhz&&k2==pr.maxkhz)||
+                  (h0==32U&&a1>=499000U&&a2<=540000U&&a1<a2&&k1>=2490000U&&k2<=2700000U&&k1<k2)||
+                  (h0==32U&&a1==0U&&a2==0U&&k1==0U&&k2==0U&&tl<=1U));
+    if(!ok_range){
+     FAIL_DETAIL("rc=-273 i=%u j=%u oldpart=0x%08x desc=0x%08x ca=0x%08x bands=0x%08x h0=0x%x band=%u a1=%u a2=%u k1=%u k2=%u tl=0x%x",
+                 i,j,oldpart,descptr,r32(captrs+4*i),r32(ca+4),h0,band,a1,a2,k1,k2,tl);
+     return -273;
+    }
     w32(b+4,pr.minarfcn);w32(b+8,pr.maxarfcn);w32(b+12,pr.minkhz);w32(b+16,pr.maxkhz);
-   }else if(band!=79)return -274;
+   }else if(band!=79){
+    FAIL_DETAIL("rc=-274 i=%u j=%u h0=0x%x band=%u",i,j,r16(b),band);
+    return -274;
+   }
   }
-  U nb=add(bands,sizeof(bands)),nc=add(cc,sizeof(cc));w32(ca+4,nb);w32(ca+8,nc);TRY(fix(ncap,4*i,add(ca,sizeof(ca))));
+  U nb=add(bands,sizeof(bands)),nc=add(cc,sizeof(cc));if(!nb||!nc)return -217;
+  w32(ca+4,nb);w32(ca+8,nc);
+  U nca_i=add(ca,sizeof(ca));if(!nca_i)return -217;
+  TRY(fix(ncap,4*i,nca_i));
  }
- unsigned char paroot[12],paptrs[72],pa6[48];
- TRY(readmem(oldpa,paroot,12));if(r32(paroot+4)!=18)return -275;
+ unsigned char paroot[12],paptrs[72],pa6[48],padb[16];
+ TRY(readmem(oldpa,paroot,12));if(r32(paroot+4)!=18){FAIL_DETAIL("rc=-275 cnt=%u",r32(paroot+4));return -275;}
  TRY(readmem(r32(paroot),paptrs,72));TRY(readmem(r32(paptrs+24),pa6,48));
- if(r32(pa6)!=0||(r32(pa6+4)!=0x202&&r32(pa6+4)!=0x203)||r32(pa6+8)!=20000||r32(pa6+16)!=60000||r32(pa6+12)!=r32(pa6+20))return -276;
- w32(pa6+4,0x203);w32(pa6+24,100000);w32(pa6+28,r32(pa6+12));
+ if(r32(pa6)!=0||(r32(pa6+4)!=0x202&&r32(pa6+4)!=0x203)||r32(pa6+8)!=20000||r32(pa6+16)!=60000||r32(pa6+12)!=r32(pa6+20)){
+  FAIL_DETAIL("rc=-276 w0=%u w1=0x%x w2=%u w4=%u p12=0x%08x p20=0x%08x",r32(pa6),r32(pa6+4),r32(pa6+8),r32(pa6+16),r32(pa6+12),r32(pa6+20));
+  return -276;
+ }
+ TRY(readmem(r32(pa6+12),padb,16));
+ if(((r32(padb)==2535000U&&r32(padb+8)==2655000U)||(r32(padb)==pr.minkhz&&r32(padb+8)==pr.maxkhz))&&r32(padb+4)==5U&&r32(padb+12)==5U){
+  w32(padb,pr.minkhz);w32(padb+8,pr.maxkhz);
+  U npadb=add(padb,16);if(!npadb)return -217;
+  w32(pa6+4,0x203);w32(pa6+12,npadb);w32(pa6+20,npadb);w32(pa6+24,100000);w32(pa6+28,npadb);
+ }else{
+  w32(pa6+4,0x203);w32(pa6+24,100000);w32(pa6+28,r32(pa6+12));
+ }
  newpa=add(paroot,12);U npap=add(paptrs,72),npa6=add(pa6,48);
+ if(!newpa||!npap||!npa6)return -217;
  TRY(fix(newpa,0,npap));TRY(fix(npap,24,npa6));
  return 0;
 }

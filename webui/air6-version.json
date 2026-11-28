@@ -1,7 +1,7 @@
 {
-  "version": "2.6.6",
-  "buildCode": 2026112901,
+  "version": "2.6.7",
+  "buildCode": 2026112902,
   "releasedAt": "2026-11-29",
-  "title": "AirOS Pro v2.6.6 全频段 n1/n8 热更干净重载与频段掩码自愈修复版",
+  "title": "AirOS Pro v2.6.7 修复 V86.P56 频段注入 -273 兼容、消除掉卡离线循环与诊断增强版",
   "channel": "stable"
 }
