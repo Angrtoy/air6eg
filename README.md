@@ -10,7 +10,7 @@
 
 | 模块 | 版本 / 状态 | 说明 |
 | :--- | :--- | :--- |
-| **Linux 内核与系统** | `OpenWrt 23.05.0` (`Linux 5.15.167` `v202409231234`) | 双槽位 (`Slot A` + `Slot B`) 同步刷入最新 `v202409231234` 底层包，集成网口交换机 VLAN 修复、TCP BBR 拥塞控制、双槽位自愈看门狗与 `2.6 GB` 大容量 `/overlay` |
+| **Linux 内核与系统** | `OpenWrt 23.05.0` (`Linux 5.15.167` `v202409231234`) | 双槽位 (`Slot A` + `Slot B`) 同步刷入最新 `v202409231234` 底层包，集成网口交换机 VLAN 修复、TCP BBR 拥塞控制、双槽位自愈看门狗与 `512 MB /data + 2.4 GB /overlay` 大容量分区布局 |
 | **5G R16 基带固件** | `MOLY.NR16.R2.MD800.MP.V109.P23` | 100% 原厂 RSA 签名完整镜像（零二进制硬改，不触发 LK `sec_img_auth` 安全校验停机） |
 | **射频前端与校准继承** | `DRDI Set 8` + `NL06_001_patched` | 原生驱动板载 `SKY58281` 功放与 `CAN1122N`/`VC1899H` 双刀双掷开关；完整保留目标机本机出厂 `NL05_003` 与 `B41` 校准数据 |
 | **国内四网 + 国际卡全自动上网** | 移动 / 联通 / 电信 / 广电 + 全球 `1020+` 运营商 | 插卡即用、换卡免重启：自动识别 `IMSI/PLMN` 匹配 `EDSBP` 与 `APN/双栈鉴权`（`cmnet` / `3gnet` / `ctnet` / `cbnet` 及港澳台日韩欧美卡），内置软银原厂网络锁 (`PH-NET PIN`) 全自动永久官解与 `3/4/5G` 自动回落保护 |
@@ -33,37 +33,39 @@
 
 ---
 
-## 三、一键刷机教程
+## 三、一键全自动刷机教程（全环境自适应 · 零门槛自愈）
 
-### 方法 A1：Windows 电脑（免安装 Git / 免安装 Python）PowerShell 一键下载并开刷
+> **内置全场景自愈保护**：刷机程序自动识别任意过渡系统 / QWRT / ImmortalWrt / 旧版封闭 SSH AirOS Pro，自动扫描全网段网关（`192.168.3.1` / `192.168.1.100` / `192.168.1.1` 等）与 USB-A ADB 通道（自动校验 `PARTNAME=qraw` 跳过光猫/主路由），自动兼容中文电脑用户名与向日葵/ToDesk 远程粘贴，遇到刷写中断重新运行即可 20 秒断点续刷自愈。
 
-如果 Windows 电脑没有安装 `git` 或 `python`，直接打开 **PowerShell** 复制粘贴以下命令即可自动下载解压并启动刷机（假设待刷路由器 IP 为 `192.168.3.1`，如为 `192.168.1.100` 或 `192.168.1.1` 请按提示输入）：
+### 方法 A1：Windows 电脑（免安装 Git / 免安装 Python）单行一键全自动开刷
 
+无需安装 Git 或 Python，用网线将电脑连接待刷 Air6 背面黄色 LAN 口，打开 **Windows PowerShell** 复制粘贴以下**单行命令**回车即可全自动下载、校验、备份本机校准并刷入（单行设计，100% 兼容向日葵 / ToDesk 远程桌面粘贴）：
+
+- **国内高速引导源（Gitee 优先 + 多镜像自动回退，推荐）**：
 ```powershell
-cd $HOME
-curl.exe -fL https://github.com/Angrtoy/air6eg/archive/refs/heads/main.zip -o air6eg.zip
-tar.exe -xf air6eg.zip
-Remove-Item -Recurse -Force air6eg -ErrorAction SilentlyContinue
-Rename-Item air6eg-main air6eg
-cd air6eg
-.\flash_windows.bat
+curl.exe -fL https://gitee.com/macyuo/air6eg/raw/main/win.ps1 -o $env:PUBLIC\win.ps1; powershell -ep Bypass -f $env:PUBLIC\win.ps1
 ```
+
+- **海外 / GitHub API 备用单行命令**：
+```powershell
+curl.exe -fL -H "Accept:application/vnd.github.raw" https://api.github.com/repos/Angrtoy/air6eg/contents/win.ps1 -o $env:PUBLIC\win.ps1; powershell -ep Bypass -f $env:PUBLIC\win.ps1
+```
+
+> **浏览器手动下载 ZIP 用户**：解压完整压缩包后，直接双击目录内的 **`一键刷机_Windows双击运行.bat`**（或 `flash_windows.bat`）即可全自动扫描设备并开刷！
 
 ### 方法 A2：macOS / Linux（或已安装 Git + Python 3 的电脑）一行命令远程刷入
 
-电脑通过网线或 Wi-Fi 连接待刷的 Air6（假设待刷机当前 IP 为 `192.168.3.1`）：
+电脑通过网线（或背面 USB-A 线）连接待刷的 Air6（无需手动查 IP，脚本自动扫描全网段网关并识别 Air6）：
 
 ```bash
-git clone https://github.com/Angrtoy/air6eg.git
-cd air6eg
-python3 scripts/flash_remote.py 192.168.3.1
+git clone --depth=1 https://github.com/Angrtoy/air6eg.git && python3 air6eg/scripts/flash_remote.py -y
 ```
 
-**自动化执行流程：**
-1. 自动在目标路由器提取本机唯一 `NVD_IMEI`、`nvdata`、`nvcfg (MAC)`、`nvram`、`qraw`、`misc` 并拉回电脑本地 `device_backups/<IP>_<时间>/` 目录永久留档。
-2. 将刷机包流式传入目标机内存盘 `/tmp/air6_golden_pkg`，执行全量 `SHA-256` 校验。
-3. 安全注入 `NL06_001` 射频继承表与 `NLCA_001` 2CC 表（**绝不触碰目标机本机 IMEI 与原厂 `NL05_003` 校准**）。
-4. 自动初始化 `/data` + `/overlay`，同步刷写 `Slot A` 与 `Slot B` 全部 17 个固件/基带镜像，逐一回读校验 `SHA-256` 后自动重启。
+**全自动执行流程：**
+1. **自动寻址与免密配对**：自动探测 `192.168.3.1` / `192.168.1.100` / `192.168.1.1` 等多网段 `:22`/`:2222`、USB ADB 及旧版封闭 SSH 固件。
+2. **本机唯一校准备份**：自动提取目标机唯一 `NVD_IMEI`、`nvdata`、`nvcfg (MAC)`、`nvram`、`qraw`、`misc` 并拉回电脑本地 `device_backups/` 目录永久留档。
+3. **全量 SHA-256 校验与射频解锁**：流式传入目标机内存盘 `/tmp/air6_golden_pkg` 执行 SHA-256 校验，安全注入 `NL06_001` 射频继承表与 `NLCA_001` 2CC 表（**绝不触碰目标机本机 IMEI 与原厂 `NL05_003` 校准**）。
+4. **双槽位原子刷写与上线验收**：自动初始化 `512 MB /data + 2.4 GB /overlay`，刷写 `Slot A` 与 `Slot B` 全部固件与签名基带并回读校验 `SHA-256`，硬重启后自动等待新后台上线验收。
 
 ---
 

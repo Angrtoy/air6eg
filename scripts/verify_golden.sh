@@ -16,7 +16,24 @@ fail() { FAIL=$((FAIL + 1)); printf "  [FAIL] %s\n" "$*"; }
 
 at_query() {
     if command -v mipc_wan_cli >/dev/null 2>&1; then
-        mipc_wan_cli --at_cmd "$1" 2>/dev/null | tr -d '\r'
+        at_tmp="/tmp/_vq_at_$$"
+        rm -f "$at_tmp"
+        ( mipc_wan_cli --at_cmd "$1" >"$at_tmp" 2>/dev/null ) &
+        at_p=$!
+        at_w=0
+        while kill -0 "$at_p" 2>/dev/null; do
+            if [ "$at_w" -ge 5 ]; then
+                kill -9 "$at_p" 2>/dev/null || true
+                killall -9 mipc_wan_cli 2>/dev/null || true
+                wait "$at_p" 2>/dev/null || true
+                rm -f "$at_tmp"
+                return 1
+            fi
+            sleep 1
+            at_w=$((at_w + 1))
+        done
+        wait "$at_p" 2>/dev/null || true
+        [ -f "$at_tmp" ] && tr -d '\r' < "$at_tmp" && rm -f "$at_tmp"
     fi
 }
 
