@@ -58,14 +58,32 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
-# 1. 硬件分区表安全校验（确保目标机型为 SoftBank Air6 / RG620T MT6990 eMMC 43 分区布局）
-if ! grep -qx "PARTNAME=qraw" /sys/class/block/mmcblk0p42/uevent 2>/dev/null || \
-   ! grep -qx "PARTNAME=user_data" /sys/class/block/mmcblk0p43/uevent 2>/dev/null; then
-    echo "[FATAL] 分区表校验不匹配：mmcblk0p42!=qraw 或 mmcblk0p43!=user_data！" >&2
+# 1. 硬件分区表安全校验（兼容原厂 43 分区 p43=user_data 与 39Wrt 等第三方 44 分区 p44=user_data）
+if ! grep -qx "PARTNAME=qraw" /sys/class/block/mmcblk0p42/uevent 2>/dev/null; then
+    echo "[FATAL] 分区表校验不匹配：mmcblk0p42 != qraw！" >&2
     echo "        请确认目标设备为 SoftBank Air Terminal 6 (MT6990 / RG620T)！" >&2
     exit 1
 fi
-echo "[OK] 硬件分区表确认通过: MediaTek T830 (MT6990) 43 分区布局"
+DATA_PART_NUM=""
+for cand_p in 43 44; do
+    if grep -qx "PARTNAME=user_data" "/sys/class/block/mmcblk0p${cand_p}/uevent" 2>/dev/null; then
+        DATA_PART_NUM="$cand_p"
+        break
+    fi
+done
+if [ -z "$DATA_PART_NUM" ]; then
+    echo "[FATAL] 未找到 PARTNAME=user_data 分区 (p43/p44 均不匹配)，已安全拒绝刷机！" >&2
+    exit 1
+fi
+USER_DATA_PART="mmcblk0p${DATA_PART_NUM}"
+USER_DATA_DEV="/dev/${USER_DATA_PART}"
+NEED_GPT_44_TO_43=0
+if [ "$DATA_PART_NUM" = "44" ]; then
+    NEED_GPT_44_TO_43=1
+    echo "[OK] 硬件分区表确认通过: MediaTek T830 (MT6990) 44 分区布局 (qraw=p42, user_data=p44 -> 将自动备份 p43 并无损归并为标准 p43)"
+else
+    echo "[OK] 硬件分区表确认通过: MediaTek T830 (MT6990) 43 分区布局 (qraw=p42, user_data=p43)"
+fi
 
 # 2. 刷机包全量 SHA-256 完整性校验
 if [ ! -f "$PKG_DIR/checksums.sha256" ]; then
@@ -438,6 +456,13 @@ exit 0
 EOF_EXPAND_OV
     chmod 755 "$ov_dst/etc/uci-defaults/99-air6-expand-overlay"
 
+    mkdir -p "$ov_dst/lib"
+    for pam_so in libpam.so.0 libpam_misc.so.0 libpamc.so.0; do
+        if [ -e "$ROM_TOOLS/usr/lib/$pam_so" ] && [ ! -e "$ROM_TOOLS/lib/$pam_so" ]; then
+            ln -sfn "/usr/lib/$pam_so" "$ov_dst/lib/$pam_so"
+        fi
+    done
+
     if [ -n "$CUSTOM_LAN_IP" ] && [ -f "$ov_dst/etc/config/network" ]; then
         sed -i "/config interface 'lan'/,/^$/s/option ipaddr '[^']*'/option ipaddr '$CUSTOM_LAN_IP'/" "$ov_dst/etc/config/network"
         echo "  [OK] 已按参数指定新机管理 IP: $CUSTOM_LAN_IP"
@@ -540,11 +565,15 @@ DEFER_P43_FORMAT=0
 STAGE_DATA=""
 STAGE_OV=""
 OFF=536870912
-P43_SECT="$(cat /sys/class/block/mmcblk0p43/size)"
+P43_SECT="$(cat "/sys/class/block/${USER_DATA_PART}/size")"
+if [ "$P43_SECT" -lt 1572864 ]; then
+    echo "[FATAL] ${USER_DATA_DEV} 容量过小 (${P43_SECT} 扇区 < 768MB)，拒绝刷机！" >&2
+    exit 1
+fi
 TAIL_SECT=$((P43_SECT - OFF / 512))
 WANT_OV_BLOCKS=$((TAIL_SECT * 512 / 4096))
 
-if [ "$OV_FS_TYPE" = "ext4" ] && [ "$OV_BACKING" = "/dev/mmcblk0p43" ] && [ "$OV_OFFSET" = "536870912" ] && \
+if [ "$NEED_GPT_44_TO_43" = "0" ] && [ "$OV_FS_TYPE" = "ext4" ] && [ "$OV_BACKING" = "/dev/mmcblk0p43" ] && [ "$OV_OFFSET" = "536870912" ] && \
    grep -q "^/dev/mmcblk0p43 /data ext4 " /proc/mounts && [ -d /overlay/upper ] && [ "$OV_FREE_KB" -gt 204800 ]; then
     echo "-> 检测到当前已运行 512MB /data + 2.4GB /overlay 布局，使用原子目录预解压模式 ..."
     install_data_files "/data"
@@ -556,7 +585,7 @@ if [ "$OV_FS_TYPE" = "ext4" ] && [ "$OV_BACKING" = "/dev/mmcblk0p43" ] && [ "$OV
     OVERLAY_LIVE_SWAP=1
     echo "  [OK] /overlay/upper_new 预解压完成（将在最终原子阶段切换）"
 else
-    echo "-> 正在内存盘构建全新 512MB /data + 2.4GB /overlay 满容量分区镜像 ..."
+    echo "-> 正在内存盘构建全新 512MB /data + /overlay 满容量分区镜像 (${USER_DATA_DEV}) ..."
     STAGE_DATA="/tmp/_stage_data_$$"
     rm -rf "$STAGE_DATA"
     mkdir -p "$STAGE_DATA"
@@ -570,23 +599,23 @@ else
     [ "$IS_TMP_PKG" = "1" ] && rm -rf "$PKG_DIR/overlay"
     sync_overlay_runtime "$STAGE_OV/upper"
 
-    for mp in $(awk '$1 == "/dev/mmcblk0p43" && $2 != "/" && $2 != "/overlay" {print $2}' /proc/mounts); do
+    for mp in $(awk -v udev="$USER_DATA_DEV" '($1 == udev || $1 == "/dev/mmcblk0p43") && $2 != "/" && $2 != "/overlay" {print $2}' /proc/mounts); do
         umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
     done
 
     DEFER_P43_FORMAT=1
-    if ! awk '$1 == "/dev/mmcblk0p43" && ($2 == "/" || $2 == "/overlay") {f=1} END {exit !f}' /proc/mounts && \
-       [ "$OV_BACKING" != "/dev/mmcblk0p43" ]; then
-        if rom_exec usr/sbin/mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E offset=536870912,nodiscard -L rootfs_data -d "$STAGE_OV" /dev/mmcblk0p43 "$WANT_OV_BLOCKS" 2>/dev/null && \
-           rom_exec usr/sbin/mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "$STAGE_DATA" /dev/mmcblk0p43 131072 2>/dev/null; then
+    if ! awk -v udev="$USER_DATA_DEV" '$1 == udev && ($2 == "/" || $2 == "/overlay") {f=1} END {exit !f}' /proc/mounts && \
+       [ "$OV_BACKING" != "$USER_DATA_DEV" ]; then
+        if rom_exec usr/sbin/mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E offset=536870912,nodiscard -L rootfs_data -d "$STAGE_OV" "$USER_DATA_DEV" "$WANT_OV_BLOCKS" 2>/dev/null && \
+           rom_exec usr/sbin/mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "$STAGE_DATA" "$USER_DATA_DEV" 131072 2>/dev/null; then
             rm -rf "$STAGE_DATA" "$STAGE_OV"
             DEFER_P43_FORMAT=0
             sync
-            echo "  [OK] 已使用内置 mke2fs 完成 mmcblk0p43 (/data 512MB + /overlay 2.4GB) 格式化与配置写入！"
+            echo "  [OK] 已使用内置 mke2fs 完成 ${USER_DATA_DEV} (/data 512MB + /overlay) 格式化与配置写入！"
         fi
     fi
     if [ "$DEFER_P43_FORMAT" = "1" ]; then
-        echo "  [INFO] mmcblk0p43 当前被旧固件根挂载占用，已暂存数据，将于阶段 5 原子写入"
+        echo "  [INFO] ${USER_DATA_DEV} 当前被旧固件根挂载占用，已暂存数据，将于阶段 5 原子写入"
     fi
 fi
 
@@ -602,19 +631,29 @@ done
 
 CMDLINE_STR="$(cat /proc/cmdline 2>/dev/null || true)"
 ACTIVE_ROM_DEV="$(printf '%s\n' "$CMDLINE_STR" | sed -n 's/.*root=\(\/dev\/mmcblk0p[0-9][0-9]*\).*/\1/p' | head -n 1)"
-if [ -z "$ACTIVE_ROM_DEV" ]; then
+if [ -z "$ACTIVE_ROM_DEV" ] || [ ! -b "$ACTIVE_ROM_DEV" ]; then
     ACTIVE_ROM_DEV="$(awk '$2 == "/rom" && $1 ~ /^\/dev\/mmcblk0p/ {print $1; exit}' /proc/mounts)"
 fi
-if [ -z "$ACTIVE_ROM_DEV" ]; then
+if [ -z "$ACTIVE_ROM_DEV" ] || [ ! -b "$ACTIVE_ROM_DEV" ]; then
     ACTIVE_ROM_DEV="$(awk '$2 == "/" && $1 ~ /^\/dev\/mmcblk0p/ {print $1; exit}' /proc/mounts)"
 fi
-if [ -z "$ACTIVE_ROM_DEV" ]; then
+if [ -z "$ACTIVE_ROM_DEV" ] || [ ! -b "$ACTIVE_ROM_DEV" ]; then
+    rl_root="$(readlink -f /dev/root 2>/dev/null || true)"
+    case "$rl_root" in
+        /dev/mmcblk0p*) [ -b "$rl_root" ] && ACTIVE_ROM_DEV="$rl_root" ;;
+    esac
+fi
+if [ -z "$ACTIVE_ROM_DEV" ] || [ ! -b "$ACTIVE_ROM_DEV" ]; then
     case "$CMDLINE_STR" in
         *bootslot=b*) ACTIVE_ROM_DEV="/dev/mmcblk0p39" ;;
         *bootslot=a*) ACTIVE_ROM_DEV="/dev/mmcblk0p26" ;;
     esac
 fi
-[ -n "$ACTIVE_ROM_DEV" ] && echo "-> 当前运行中 rootfs 分区: $ACTIVE_ROM_DEV (将安排至最后内存态原子写入)"
+if [ -z "$ACTIVE_ROM_DEV" ] || [ ! -b "$ACTIVE_ROM_DEV" ]; then
+    echo "[FATAL] 无法确定当前运行的 rootfs 块设备，安全中止（避免误覆盖运行中分区）！" >&2
+    exit 1
+fi
+echo "-> 当前运行中 rootfs 分区: $ACTIVE_ROM_DEV (将安排至最后内存态原子写入并回读校验)"
 
 fast_read_bytes() {
     dev="$1"
@@ -702,7 +741,7 @@ if [ "$got_misc_pre" != "$MISC_EXP_SHA" ]; then
     exit 1
 fi
 [ "$IS_TMP_PKG" = "1" ] && rm -rf "$PKG_DIR/images" "$PKG_DIR/nvdata_patch" "$PKG_DIR/webui" 2>/dev/null || true
-for rpart in mmcblk0p1 mmcblk0p26 mmcblk0p39 mmcblk0p43; do
+for rpart in mmcblk0 mmcblk0p1 mmcblk0p26 mmcblk0p39 mmcblk0p43 "$USER_DATA_PART"; do
     echo 0 > "/sys/class/block/$rpart/force_ro" 2>/dev/null || true
 done
 
@@ -755,6 +794,122 @@ umount "$ROM_TOOLS" 2>/dev/null || umount -l "$ROM_TOOLS" 2>/dev/null || true
 [ -n "$ROM_LOOP" ] && losetup -d "$ROM_LOOP" 2>/dev/null || true
 rmdir "$ROM_TOOLS" 2>/dev/null || true
 
+cat > "$RAMROOT/verify_rom.sh" <<'EOF_VROM'
+#!/bin/sh
+set -eu
+SRC_IMG="$1"
+DST_DEV="$2"
+TOT_BYTES="$3"
+EXP_SHA="$4"
+BB_CMD="$5"
+mb=$((TOT_BYTES / 1048576))
+rem=$((TOT_BYTES % 1048576))
+for try_i in 1 2 3; do
+    if ! $BB_CMD dd if="$SRC_IMG" of="$DST_DEV" bs=1048576 conv=fsync 2>/dev/null; then
+        exit 2
+    fi
+    $BB_CMD sync
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    got_sha="$(
+        {
+            [ "$mb" -gt 0 ] && $BB_CMD dd if="$DST_DEV" bs=1048576 count="$mb" 2>/dev/null
+            [ "$rem" -gt 0 ] && $BB_CMD dd if="$DST_DEV" bs=1048576 skip="$mb" count=1 2>/dev/null | $BB_CMD head -c "$rem"
+        } | $BB_CMD sha256sum | $BB_CMD awk '{print $1}'
+    )"
+    if [ "$got_sha" = "$EXP_SHA" ]; then
+        echo "$got_sha"
+        exit 0
+    fi
+done
+echo "${got_sha:-read_err}"
+exit 1
+EOF_VROM
+chmod 755 "$RAMROOT/verify_rom.sh"
+
+cat > "$RAMROOT/norm_gpt.sh" <<'EOF_NGPT'
+#!/bin/sh
+set -eu
+DISK_DEV="${1:-/dev/mmcblk0}"
+BB_CMD="${2:-busybox}"
+DISK_NAME="${DISK_DEV#/dev/}"
+TOTAL_SECT="$(cat "/sys/class/block/$DISK_NAME/size" 2>/dev/null || echo 0)"
+TMPG="/tmp/_gpt44_$$"
+$BB_CMD mkdir -p "$TMPG"
+
+crc32_le4() {
+    $BB_CMD gzip -1 -c < "$1" > "$TMPG/_gz"
+    gz_sz=$($BB_CMD wc -c < "$TMPG/_gz" | $BB_CMD tr -d ' \n')
+    $BB_CMD dd if="$TMPG/_gz" of="$2" bs=1 skip=$((gz_sz - 8)) count=4 2>/dev/null
+}
+
+read_u32_le() {
+    hx=$($BB_CMD dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | $BB_CMD hexdump -v -e '1/1 "%02X"')
+    b0=${hx%??????}; r=${hx#??}; b1=${r%????}; r=${r#??}; b2=${r%??}; b3=${r#??}
+    echo $((0x${b3}${b2}${b1}${b0}))
+}
+
+read_u64_le() {
+    lo=$(read_u32_le "$1" "$2")
+    hi=$(read_u32_le "$1" $(($2 + 4)))
+    echo $((hi * 4294967296 + lo))
+}
+
+$BB_CMD dd if="$DISK_DEV" of="$TMPG/phdr.bin" bs=512 skip=1 count=1 2>/dev/null
+magic=$($BB_CMD dd if="$TMPG/phdr.bin" bs=1 count=8 2>/dev/null)
+[ "$magic" = "EFI PART" ] || { $BB_CMD rm -rf "$TMPG"; exit 1; }
+
+phsize=$(read_u32_le "$TMPG/phdr.bin" 12)
+alt_lba=$(read_u64_le "$TMPG/phdr.bin" 32)
+pe_lba=$(read_u64_le "$TMPG/phdr.bin" 72)
+num_ent=$(read_u32_le "$TMPG/phdr.bin" 80)
+ent_sz=$(read_u32_le "$TMPG/phdr.bin" 84)
+[ "$ent_sz" = "128" ] && [ "$num_ent" -ge 44 ] || { $BB_CMD rm -rf "$TMPG"; exit 1; }
+pe_sects=$((num_ent * ent_sz / 512))
+
+$BB_CMD dd if="$DISK_DEV" of="$TMPG/pents.bin" bs=512 skip="$pe_lba" count="$pe_sects" 2>/dev/null
+$BB_CMD dd if="$TMPG/pents.bin" of="$TMPG/e43.bin" bs=128 skip=43 count=1 2>/dev/null
+e43_chk=$($BB_CMD hexdump -v -e '1/1 "%02X"' "$TMPG/e43.bin" | $BB_CMD tr -d '0\n')
+[ -n "$e43_chk" ] || { $BB_CMD rm -rf "$TMPG"; exit 0; }
+$BB_CMD dd if="$TMPG/e43.bin" of="$TMPG/pents.bin" bs=128 seek=42 count=1 conv=notrunc 2>/dev/null
+$BB_CMD dd if=/dev/zero of="$TMPG/pents.bin" bs=128 seek=43 count=1 conv=notrunc 2>/dev/null
+
+crc32_le4 "$TMPG/pents.bin" "$TMPG/pecrc.bin"
+$BB_CMD dd if="$TMPG/pecrc.bin" of="$TMPG/phdr.bin" bs=1 seek=88 count=4 conv=notrunc 2>/dev/null
+$BB_CMD dd if=/dev/zero of="$TMPG/phdr.bin" bs=1 seek=16 count=4 conv=notrunc 2>/dev/null
+$BB_CMD dd if="$TMPG/phdr.bin" of="$TMPG/phdr_sub.bin" bs=1 count="$phsize" 2>/dev/null
+crc32_le4 "$TMPG/phdr_sub.bin" "$TMPG/phcrc.bin"
+$BB_CMD dd if="$TMPG/phcrc.bin" of="$TMPG/phdr.bin" bs=1 seek=16 count=4 conv=notrunc 2>/dev/null
+
+HAVE_SHDR=0
+if [ "$alt_lba" -gt 34 ] && { [ "$TOTAL_SECT" = "0" ] || [ "$alt_lba" -lt "$TOTAL_SECT" ]; }; then
+    if $BB_CMD dd if="$DISK_DEV" of="$TMPG/shdr.bin" bs=512 skip="$alt_lba" count=1 2>/dev/null; then
+        smagic=$($BB_CMD dd if="$TMPG/shdr.bin" bs=1 count=8 2>/dev/null || true)
+        if [ "$smagic" = "EFI PART" ]; then
+            shsize=$(read_u32_le "$TMPG/shdr.bin" 12)
+            spe_lba=$(read_u64_le "$TMPG/shdr.bin" 72)
+            $BB_CMD dd if="$TMPG/pecrc.bin" of="$TMPG/shdr.bin" bs=1 seek=88 count=4 conv=notrunc 2>/dev/null
+            $BB_CMD dd if=/dev/zero of="$TMPG/shdr.bin" bs=1 seek=16 count=4 conv=notrunc 2>/dev/null
+            $BB_CMD dd if="$TMPG/shdr.bin" of="$TMPG/shdr_sub.bin" bs=1 count="$shsize" 2>/dev/null
+            crc32_le4 "$TMPG/shdr_sub.bin" "$TMPG/shcrc.bin"
+            $BB_CMD dd if="$TMPG/shcrc.bin" of="$TMPG/shdr.bin" bs=1 seek=16 count=4 conv=notrunc 2>/dev/null
+            HAVE_SHDR=1
+        fi
+    fi
+fi
+
+$BB_CMD dd if="$TMPG/pents.bin" of="$DISK_DEV" bs=512 seek="$pe_lba" count="$pe_sects" conv=notrunc,fsync 2>/dev/null
+$BB_CMD dd if="$TMPG/phdr.bin" of="$DISK_DEV" bs=512 seek=1 count=1 conv=notrunc,fsync 2>/dev/null
+if [ "$HAVE_SHDR" = "1" ]; then
+    $BB_CMD dd if="$TMPG/pents.bin" of="$DISK_DEV" bs=512 seek="$spe_lba" count="$pe_sects" conv=notrunc,fsync 2>/dev/null
+    $BB_CMD dd if="$TMPG/shdr.bin" of="$DISK_DEV" bs=512 seek="$alt_lba" count=1 conv=notrunc,fsync 2>/dev/null
+fi
+$BB_CMD sync
+$BB_CMD dd if="$DISK_DEV" of="$TMPG/vhdr.bin" bs=512 skip=1 count=1 2>/dev/null
+[ "$(read_u32_le "$TMPG/vhdr.bin" 16)" = "$(read_u32_le "$TMPG/phdr.bin" 16)" ] || { $BB_CMD rm -rf "$TMPG"; exit 1; }
+$BB_CMD rm -rf "$TMPG"
+EOF_NGPT
+chmod 755 "$RAMROOT/norm_gpt.sh"
+
 NEED_STAGE2_P43=0
 if [ "$OVERLAY_LIVE_SWAP" = "1" ]; then
     echo "-> 正在原子切换 /overlay/upper_new -> /overlay/upper ..."
@@ -766,24 +921,24 @@ if [ "$OVERLAY_LIVE_SWAP" = "1" ]; then
     ram_bb mkdir -p /overlay/work
     ram_bb ln -sfn 2 /overlay/.fs_state
 elif [ "$DEFER_P43_FORMAT" = "1" ]; then
-    echo "  -> 正在原子写入 /dev/mmcblk0p43 (/data + /overlay) ..."
+    echo "  -> 正在原子写入 ${USER_DATA_DEV} (/data + /overlay) ..."
     ram_bb umount /data 2>/dev/null || ram_bb umount -l /data 2>/dev/null || true
     ram_bb mount -o remount,ro /overlay 2>/dev/null || true
     P43_DONE=0
-    if ram_mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E offset=536870912,nodiscard -L rootfs_data -d "$STAGE_OV" /dev/mmcblk0p43 "$WANT_OV_BLOCKS" 2>/dev/null && \
-       ram_mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "$STAGE_DATA" /dev/mmcblk0p43 131072 2>/dev/null; then
+    if ram_mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E offset=536870912,nodiscard -L rootfs_data -d "$STAGE_OV" "$USER_DATA_DEV" "$WANT_OV_BLOCKS" 2>/dev/null && \
+       ram_mke2fs -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "$STAGE_DATA" "$USER_DATA_DEV" 131072 2>/dev/null; then
         P43_DONE=1
     else
-        # Format sparse ext4 images in /tmp RAM and dd directly to /dev/mmcblk0p43 (zero losetup & zero O_EXCL needed)
+        # Format sparse ext4 images in /tmp RAM and dd directly to USER_DATA_DEV (zero losetup & zero O_EXCL needed)
         ram_bb rm -f /tmp/_d_p43.img /tmp/_o_p43.img
         if ram_bb dd if=/dev/zero of=/tmp/_d_p43.img bs=1048576 seek=512 count=0 2>/dev/null && \
            ram_mke2fs -t ext4 -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "$STAGE_DATA" /tmp/_d_p43.img 131072 2>/dev/null && \
-           ram_bb dd if=/tmp/_d_p43.img of=/dev/mmcblk0p43 bs=1048576 count=512 conv=fsync 2>/dev/null; then
+           ram_bb dd if=/tmp/_d_p43.img of="$USER_DATA_DEV" bs=1048576 count=512 conv=fsync 2>/dev/null; then
             ram_bb rm -rf /tmp/_d_p43.img "$STAGE_DATA"
             if ram_bb dd if=/dev/zero of=/tmp/_o_p43.img bs=4096 seek="$WANT_OV_BLOCKS" count=0 2>/dev/null && \
                ram_mke2fs -t ext4 -F -q -b 4096 -O ^orphan_file -E nodiscard -L rootfs_data -d "$STAGE_OV" /tmp/_o_p43.img "$WANT_OV_BLOCKS" 2>/dev/null; then
                 ram_bb rm -rf "$STAGE_OV"
-                if ram_bb dd if=/tmp/_o_p43.img of=/dev/mmcblk0p43 bs=1048576 seek=512 conv=fsync 2>/dev/null; then
+                if ram_bb dd if=/tmp/_o_p43.img of="$USER_DATA_DEV" bs=1048576 seek=512 conv=fsync 2>/dev/null; then
                     P43_DONE=1
                 fi
             fi
@@ -792,12 +947,13 @@ elif [ "$DEFER_P43_FORMAT" = "1" ]; then
     fi
     if [ "$P43_DONE" = "1" ]; then
         ram_bb rm -rf "$STAGE_DATA" "$STAGE_OV"
-        echo "  [OK] /dev/mmcblk0p43 (/data + /overlay) 原子格式化与部署完成"
+        echo "  [OK] ${USER_DATA_DEV} (/data + /overlay) 原子格式化与部署完成"
     else
         NEED_STAGE2_P43=1
     fi
 fi
 
+RAM_BB_STR="$RAMROOT/libc.so --library-path $RAMROOT $RAMROOT/busybox"
 NEED_STAGE2_ROM=0
 if [ -n "$DEFERRED_ROM_DEV" ]; then
     if [ "$NEED_STAGE2_P43" = "1" ]; then
@@ -805,12 +961,27 @@ if [ -n "$DEFERRED_ROM_DEV" ]; then
         NEED_STAGE2_ROM=1
     else
         printf "  [WRITE] %-14s -> %-16s ... " "rootfs(active)" "$DEFERRED_ROM_DEV"
-        if ram_bb dd if="$RAW_ROOTFS_TMP" of="$DEFERRED_ROM_DEV" bs=1048576 conv=fsync 2>/dev/null; then
+        set +e
+        got_active_sha="$(ram_bb sh "$RAMROOT/verify_rom.sh" "$RAW_ROOTFS_TMP" "$DEFERRED_ROM_DEV" "$ROOTFS_SIZE" "$ROOTFS_EXP_SHA" "$RAM_BB_STR")"
+        vrom_rc=$?
+        set -e
+        if [ "$vrom_rc" = "0" ]; then
             ram_bb rm -f "$RAW_ROOTFS_TMP"
-            echo "OK"
-        else
+            echo "OK (${got_active_sha%"${got_active_sha#????????????}"}...)"
+        elif [ "$vrom_rc" = "2" ]; then
             echo "DEFER_STAGE2"
             NEED_STAGE2_ROM=1
+        else
+            echo "FAILED!"
+            echo "[FATAL] 活动 rootfs ($DEFERRED_ROM_DEV) 连续 3 次写入回读 SHA-256 校验不一致！" >&2
+            echo "        期望: $ROOTFS_EXP_SHA  实际: $got_active_sha" >&2
+            if [ "$DEFERRED_ROM_DEV" = "/dev/mmcblk0p26" ] && [ -f "/data/misc_slot_b.bin" ]; then
+                echo "[WARN] Slot B (/dev/mmcblk0p39) 已通过校验，将继续引导至完好的 Slot B。" >&2
+            else
+                echo "[FATAL] 请勿断电，建议改用另一完好槽位或重新执行刷机！" >&2
+                exit 1
+            fi
+            ram_bb rm -f "$RAW_ROOTFS_TMP"
         fi
     fi
 else
@@ -832,27 +1003,31 @@ if [ "$NEED_STAGE2_P43" = "1" ] || [ "$NEED_STAGE2_ROM" = "1" ]; then
         RAW_MISC_REL="${RAW_MISC_TMP#/tmp/}"
         cat > "$RAMROOT/stage2_dd.sh" <<EOF_S2
 #!/bin/sh
-BB="/busybox"; MKE="/mke2fs"; TMPD="/tmp"
-[ -x "$RAMROOT/busybox" ] && BB="$RAMROOT/libc.so --library-path $RAMROOT $RAMROOT/busybox" && MKE="$RAMROOT/libc.so --library-path $RAMROOT $RAMROOT/mke2fs"
+BB="/busybox"; MKE="/mke2fs"; TMPD="/tmp"; RDIR=""
+[ -x "$RAMROOT/busybox" ] && BB="$RAMROOT/libc.so --library-path $RAMROOT $RAMROOT/busybox" && MKE="$RAMROOT/libc.so --library-path $RAMROOT $RAMROOT/mke2fs" && RDIR="$RAMROOT"
 \$BB sleep 2
 \$BB umount /overlay /rom /data 2>/dev/null || \$BB umount -l /overlay /rom /data 2>/dev/null || true
 if [ "$NEED_STAGE2_P43" = "1" ]; then
-    if ! ( \$MKE -t ext4 -F -F -q -b 4096 -O ^orphan_file -E offset=536870912,nodiscard -L rootfs_data -d "\$TMPD/$STAGE_OV_REL" /dev/mmcblk0p43 "$WANT_OV_BLOCKS" 2>/dev/null && \
-           \$MKE -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "\$TMPD/$STAGE_DATA_REL" /dev/mmcblk0p43 131072 2>/dev/null ); then
+    if ! ( \$MKE -t ext4 -F -F -q -b 4096 -O ^orphan_file -E offset=536870912,nodiscard -L rootfs_data -d "\$TMPD/$STAGE_OV_REL" "$USER_DATA_DEV" "$WANT_OV_BLOCKS" 2>/dev/null && \
+           \$MKE -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "\$TMPD/$STAGE_DATA_REL" "$USER_DATA_DEV" 131072 2>/dev/null ); then
         \$BB dd if=/dev/zero of="\$TMPD/_d_p43.img" bs=1048576 seek=512 count=0 2>/dev/null
         \$MKE -t ext4 -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "\$TMPD/$STAGE_DATA_REL" "\$TMPD/_d_p43.img" 131072 2>/dev/null
-        \$BB dd if="\$TMPD/_d_p43.img" of=/dev/mmcblk0p43 bs=1048576 count=512 conv=fsync 2>/dev/null
+        \$BB dd if="\$TMPD/_d_p43.img" of="$USER_DATA_DEV" bs=1048576 count=512 conv=fsync 2>/dev/null
         \$BB rm -rf "\$TMPD/_d_p43.img" "\$TMPD/$STAGE_DATA_REL"
         \$BB dd if=/dev/zero of="\$TMPD/_o_p43.img" bs=4096 seek="$WANT_OV_BLOCKS" count=0 2>/dev/null
         \$MKE -t ext4 -F -q -b 4096 -O ^orphan_file -E nodiscard -L rootfs_data -d "\$TMPD/$STAGE_OV_REL" "\$TMPD/_o_p43.img" "$WANT_OV_BLOCKS" 2>/dev/null
         \$BB rm -rf "\$TMPD/$STAGE_OV_REL"
-        \$BB dd if="\$TMPD/_o_p43.img" of=/dev/mmcblk0p43 bs=1048576 seek=512 conv=fsync 2>/dev/null
+        \$BB dd if="\$TMPD/_o_p43.img" of="$USER_DATA_DEV" bs=1048576 seek=512 conv=fsync 2>/dev/null
         \$BB rm -f "\$TMPD/_o_p43.img"
     fi
     \$BB rm -rf "\$TMPD/$STAGE_DATA_REL" "\$TMPD/$STAGE_OV_REL"
 fi
 if [ "$NEED_STAGE2_ROM" = "1" ]; then
-    \$BB dd if="\$TMPD/$RAW_ROOTFS_REL" of="$DEFERRED_ROM_DEV" bs=1048576 conv=fsync 2>/dev/null
+    \$BB sh "\$RDIR/verify_rom.sh" "\$TMPD/$RAW_ROOTFS_REL" "$DEFERRED_ROM_DEV" "$ROOTFS_SIZE" "$ROOTFS_EXP_SHA" "\$BB" >/dev/null 2>&1 || \
+        \$BB dd if="\$TMPD/$RAW_ROOTFS_REL" of="$DEFERRED_ROM_DEV" bs=1048576 conv=fsync 2>/dev/null
+fi
+if [ "$NEED_GPT_44_TO_43" = "1" ]; then
+    \$BB sh "\$RDIR/norm_gpt.sh" /dev/mmcblk0 "\$BB"
 fi
 \$BB dd if="\$TMPD/$RAW_MISC_REL" of=/dev/mmcblk0p1 bs=524288 conv=fsync 2>/dev/null
 \$BB rm -f "\$TMPD/$RAW_ROOTFS_REL" "\$TMPD/$RAW_MISC_REL"
@@ -866,8 +1041,14 @@ EOF_S2
         ram_bb sleep 10
         exit 0
     fi
-    echo "[FATAL] 无法写入占用的根分区或 /dev/mmcblk0p43，且当前固件不支持 procd sysupgrade" >&2
+    echo "[FATAL] 无法写入占用的根分区或 ${USER_DATA_DEV}，且当前固件不支持 procd sysupgrade" >&2
     exit 1
+fi
+
+if [ "$NEED_GPT_44_TO_43" = "1" ]; then
+    printf "  [GPT]   %-14s -> %-16s ... " "p44->p43" "/dev/mmcblk0"
+    ram_bb sh "$RAMROOT/norm_gpt.sh" /dev/mmcblk0 "$RAM_BB_STR"
+    echo "OK"
 fi
 
 printf "  [WRITE] %-14s -> %-16s ... " "misc" "/dev/mmcblk0p1"

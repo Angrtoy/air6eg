@@ -518,7 +518,9 @@ MSC=""; for f in /tmp/_golden_misc_*.raw; do [ -f "`$f" ] && MSC="`$f"; done
 RFS=""; for f in /tmp/_golden_rootfs_*.raw; do [ -f "`$f" ] && RFS="`$f"; done
 BB="`$RR/libc.so --library-path `$RR `$RR/busybox"
 MKE="`$RR/libc.so --library-path `$RR `$RR/mke2fs"
-for rpart in mmcblk0p1 mmcblk0p26 mmcblk0p39 mmcblk0p43; do
+UD_PART="mmcblk0p43"
+grep -qx "PARTNAME=user_data" /sys/class/block/mmcblk0p44/uevent 2>/dev/null && UD_PART="mmcblk0p44"
+for rpart in mmcblk0 mmcblk0p1 mmcblk0p26 mmcblk0p39 "`$UD_PART"; do
     echo 0 > "/sys/class/block/`$rpart/force_ro" 2>/dev/null || true
 done
 for x in /tmp/_ramroot_* /tmp/_stage_ov_* /tmp/_stage_data_* /tmp/_golden_misc_* /tmp/air6_golden_pkg; do
@@ -526,20 +528,21 @@ for x in /tmp/_ramroot_* /tmp/_stage_ov_* /tmp/_stage_data_* /tmp/_golden_misc_*
         `$BB rm -rf "`$x" 2>/dev/null || true
     fi
 done
-read P43S < /sys/class/block/mmcblk0p43/size
+read P43S < "/sys/class/block/`$UD_PART/size"
 WBLK=`$(( (P43S - 1048576) / 8 ))
 echo "  -> [1/3] 写入 512MB /data 分区 ..."
 `$BB rm -f /tmp/_d.img /tmp/_o.img
 `$BB dd if=/dev/zero of=/tmp/_d.img bs=1048576 seek=512 count=0 2>/dev/null || exit 11
 `$MKE -t ext4 -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "`$SDA" /tmp/_d.img 131072 || exit 12
-`$BB dd if=/tmp/_d.img of=/dev/mmcblk0p43 bs=1048576 count=512 conv=fsync 2>/dev/null || exit 13
+`$BB dd if=/tmp/_d.img of="/dev/`$UD_PART" bs=1048576 count=512 conv=fsync 2>/dev/null || exit 13
 `$BB rm -rf /tmp/_d.img "`$SDA"
-echo "  -> [2/3] 写入 2.4GB /overlay 满容量系统配置 (约 15~20 秒) ..."
+echo "  -> [2/3] 写入 /overlay 满容量系统配置 (约 15~20 秒) ..."
 `$BB dd if=/dev/zero of=/tmp/_o.img bs=4096 seek="`$WBLK" count=0 2>/dev/null || exit 14
 `$MKE -t ext4 -F -q -b 4096 -O ^orphan_file -E nodiscard -L rootfs_data -d "`$SOV" /tmp/_o.img "`$WBLK" || exit 15
 `$BB rm -rf "`$SOV"
-`$BB dd if=/tmp/_o.img of=/dev/mmcblk0p43 bs=1048576 seek=512 conv=fsync 2>/dev/null || exit 16
+`$BB dd if=/tmp/_o.img of="/dev/`$UD_PART" bs=1048576 seek=512 conv=fsync 2>/dev/null || exit 16
 `$BB rm -f /tmp/_o.img
+if [ "`$UD_PART" = "mmcblk0p44" ] && [ -f "`$RR/norm_gpt.sh" ]; then `$BB sh "`$RR/norm_gpt.sh" /dev/mmcblk0 "`$BB"; fi
 if [ -n "`$RFS" ] && [ -f "`$RFS" ]; then
     for rdev in /dev/mmcblk0p26 /dev/mmcblk0p39; do
         `$BB dd if="`$RFS" of="`$rdev" bs=1048576 conv=fsync 2>/dev/null || true

@@ -120,6 +120,14 @@ dump_gz "$(find_part_dev protect2 /dev/mmcblk0p6)"  protect2_orig.img.gz
 dump_gz "$(find_part_dev nvram /dev/mmcblk0p13)"    nvram_orig.img.gz
 dump_gz "$(find_part_dev qraw /dev/mmcblk0p42)"     qraw_orig.img.gz
 
+if [ -b /dev/mmcblk0 ]; then
+    echo "-> 正在备份主 GPT 分区表头 -> gpt_primary_orig.bin.gz ..."
+    dd if=/dev/mmcblk0 bs=512 count=34 2>/dev/null | gzip -c > "$BACKUP_DIR/gpt_primary_orig.bin.gz" || true
+fi
+if [ -f /sys/class/block/mmcblk0p43/uevent ] && ! grep -qx "PARTNAME=user_data" /sys/class/block/mmcblk0p43/uevent 2>/dev/null; then
+    dump_gz /dev/mmcblk0p43 p43_extra_orig.img.gz
+fi
+
 NVDATA_MNT="$(awk -v d="$NVDATA_DEV" '$1 == d {print $2; exit}' /proc/mounts 2>/dev/null || true)"
 TMP_NV_BKP=""
 if [ -z "$NVDATA_MNT" ] && [ -b "$NVDATA_DEV" ]; then
