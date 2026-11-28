@@ -115,6 +115,21 @@ if ((Test-Path (Join-Path $DestDir "images\md1img.img.gz")) -and (Test-Path (Joi
     )) {
         [void](Fetch-SmallFile $rel (Join-Path $DestDir ($rel -replace '/', '\')))
     }
+    if (-not (Test-Path (Join-Path $DestDir "tools\adb\adb.exe"))) {
+        $PtZip = Join-Path $ToolsRoot "pt_adb.zip"
+        & $CurlExe -fsSL --connect-timeout 8 --max-time 30 "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -o $PtZip 2>$null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $PtZip)) {
+            $PtTmp = Join-Path $ToolsRoot "_pt_tmp"
+            Remove-Item -Recurse -Force $PtTmp -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $PtTmp, (Join-Path $DestDir "tools\adb") | Out-Null
+            & $TarExe -xf $PtZip -C $PtTmp 2>$null
+            foreach ($af in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")) {
+                $srcAf = Join-Path $PtTmp "platform-tools\$af"
+                if (Test-Path $srcAf) { Copy-Item -Force $srcAf (Join-Path $DestDir "tools\adb\$af") }
+            }
+            Remove-Item -Recurse -Force $PtTmp, $PtZip -ErrorAction SilentlyContinue
+        }
+    }
     if (Test-RepoChecksumsAll $DestDir) {
         Write-Host "[OK] 本地镜像包与最新脚本 SHA-256 校验一致，免重复下载直接启动！" -ForegroundColor Green
         $Ready = $true

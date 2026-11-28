@@ -657,6 +657,7 @@ Write-Host "`n[4/4] 路由器正在硬重启进入新固件，自动等待上线
 Start-Sleep -Seconds 25
 $VerifyDeadline = (Get-Date).AddSeconds(85)
 $OnlineIp = ""
+$OnlineViaAdb = $false
 while ((Get-Date) -lt $VerifyDeadline) {
     foreach ($vip in @("192.168.1.100", "192.168.3.1")) {
         if (Test-TcpPort $vip 80 1200) {
@@ -672,10 +673,19 @@ while ((Get-Date) -lt $VerifyDeadline) {
         }
     }
     if ($OnlineIp) { break }
+    if ($TargetIp -eq "127.0.0.1") {
+        $adbPost = Try-DiscoverUsbAdb
+        if ($null -ne $adbPost) {
+            $OnlineIp = "127.0.0.1"
+            $OnlineViaAdb = $true
+            break
+        }
+    }
     Start-Sleep -Seconds 3
 }
 
-if ($OnlineIp -and (Test-TcpPort $OnlineIp 22 1500)) {
+$HealPort = if ($OnlineViaAdb) { 2223 } else { 22 }
+if ($OnlineIp -and (Test-TcpPort $OnlineIp $HealPort 1500)) {
     $PostHealSh = @"
 rm -f /data/air6-nr/disabled /etc/air6-nr.disabled 2>/dev/null || true
 if uci -q get network.lan_compat >/dev/null 2>&1; then
@@ -693,14 +703,15 @@ if uci -q get network.lan_compat >/dev/null 2>&1; then
 fi
 echo "KVER=`$(uname -r) SET=`$(rawdata-item get 5 2>/dev/null | tr -dc '0-9')"
 "@
-    [void](Invoke-Air6Sh -Ip $OnlineIp -SshPort 22 -ShScript $PostHealSh -BatchMode -CaptureOutput -ConnectTimeout 5)
+    [void](Invoke-Air6Sh -Ip $OnlineIp -SshPort $HealPort -ShScript $PostHealSh -BatchMode -CaptureOutput -ConnectTimeout 5)
 }
 
 Write-Host "`n====================================================================" -ForegroundColor Green
 if ($OnlineIp) {
+    $ShowIp = if ($OnlineViaAdb) { "192.168.1.100 (USB ADB 已就绪)" } else { $OnlineIp }
     Write-Host " [PASS] 黄金成品固件刷入并自动重启上线验收成功！" -ForegroundColor Green
-    Write-Host "  - 管理控制台 : http://$OnlineIp  (主地址 http://192.168.1.100 )" -ForegroundColor Green
-    Write-Host "  - SSH 终端   : ssh root@$OnlineIp  (端口 22 默认免密)" -ForegroundColor Green
+    Write-Host "  - 管理控制台 : http://$ShowIp  (主地址 http://192.168.1.100 )" -ForegroundColor Green
+    Write-Host "  - SSH 终端   : ssh root@192.168.1.100  (端口 22 默认免密)" -ForegroundColor Green
 } else {
     Write-Host " [完成] 黄金成品固件已全部刷入并触发重启！" -ForegroundColor Green
     Write-Host "  - 请重新拔插一次网线（或连接下方 Wi-Fi）后浏览器打开: http://192.168.1.100" -ForegroundColor Green
