@@ -126,6 +126,8 @@ def main() -> None:
                 "scripts/spft_firstboot_deploy.sh",
                 "webui/cgi-bin",
                 "webui/ota",
+                "webui/webui_out.tar.gz",
+                "webui/air6-version.json",
                 "webui/src_backend/n41_native_runner.stripped",
             ]:
                 tf.add(str(REPO_DIR / rel), arcname=rel)
@@ -156,7 +158,7 @@ def main() -> None:
         opt_ini = sp_dir / "option.ini"
         if opt_ini.exists():
             txt = opt_ini.read_text(encoding="ascii", errors="ignore")
-            txt = txt.replace("Format_All_Download=true", "Format_All_Download=false").replace("Firmware_Upgrade=true", "Firmware_Upgrade=false").replace("Update=true", "Update=false")
+            txt = txt.replace("Format_All_Download=true", "Format_All_Download=false").replace("Firmware_Upgrade=false", "Firmware_Upgrade=true").replace("Update=true", "Update=false")
             opt_ini.write_text(txt, encoding="ascii")
         fxml_fwd = str(flash_xml).replace("\\", "/")
         dadir_fwd = str(da_dir).replace("\\", "/")
@@ -167,7 +169,8 @@ def main() -> None:
     print(f" [完成] SP Flash Tool V6.2124 线刷包已就绪: {flash_xml}")
     print(f"  1. 首次刷机先运行 {out_dir / 'SPFlashTool' / 'Driver.exe'} 安装驱动，再打开 SPFlashToolV6.exe (V6.2124.00.000)")
     print("     * [Win11 提示] Win11 下必须关闭 “Windows安全中心 > 设备安全 > 核心隔离详细信息 > 内存完整性”，不然无法加载驱动！")
-    print("  2. 确认 Download-XML 已加载 flash.xml，保持【Download Only】模式 -> 点击 Download")
+    print("  2. 确认 Download-XML 已加载 flash.xml，默认选【Download Only】-> 点击 Download")
+    print("     * 若曾刷 39Wrt(44分区) 提示 GPT layout change，下拉框改选【Firmware Upgrade】再点 Download 即可(保留串号，严禁点 Format 页签！)")
     print("  3. 同时拔掉 12V 电源与背面 USB-A 线等 5 秒 -> 插背面 USB-A 双公头线 ->")
     print("     顶住底部 RESET 小孔插 12V 电源 3 秒松开 -> 绿勾完成后拔 USB 线重插电开机！")
     print("====================================================================")

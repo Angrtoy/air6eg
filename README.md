@@ -14,7 +14,7 @@
 | **5G R16 基带固件** | `MOLY.NR16.R2.MD800.MP.V109.P23` | 100% 原厂 RSA 签名完整镜像（零二进制硬改，不触发 LK `sec_img_auth` 安全校验停机） |
 | **射频前端与校准继承** | `DRDI Set 8` + `NL06_001_patched` | 原生驱动板载 `SKY58281` 功放与 `CAN1122N`/`VC1899H` 双刀双掷开关；完整保留目标机本机出厂 `NL05_003` 与 `B41` 校准数据 |
 | **国内四网 + 国际卡全自动上网** | 移动 / 联通 / 电信 / 广电 + 全球 `1020+` 运营商 | 插卡即用、换卡免重启：自动识别 `IMSI/PLMN` 匹配 `EDSBP` 与 `APN/双栈鉴权`（`cmnet` / `3gnet` / `ctnet` / `cbnet` 及港澳台日韩欧美卡），内置软银原厂网络锁 (`PH-NET PIN`) 全自动永久官解与 `3/4/5G` 自动回落保护 |
-| **国内全频段与 5G CA** | `n41` (`2496–2690 MHz`) + `n78` + `n28` + `n79` + `n77` + `n3` | 开机与热插拔全自动同步射频参数，支持联通/电信 `n78+n78` `200MHz` 双百兆 2CC CA、移动/广电 `n41` `504990+533070` `160MHz` 2CC CA（共 81 组 NR CA 组合） |
+| **国内全频段与 5G CA** | 5G NR 8 频 (`n1` / `n3` / `n8` / `n28` / `n41` `2496–2690 MHz` / `n77` / `n78` / `n79`) + 4G 6 频 (`B1/B3/B8/B28/B41/B42`) | 开机与热插拔全自动同步射频参数，`CA-232` 双基带引擎支持电联 `n78+n78` `200MHz`、`n1+n78`、`n3+n78`、`n8+n78` 及移动/广电 `n41` `160MHz`、`n28+n41`、`n8+n41` 等 **232 组 NR SA 载波聚合** |
 | **Wi-Fi 7 (BE19000)** | `MT7990` (`ra0` 2.4G + `rai0` 5G MLO + `rax0` 6G) | 自动绑定 `nvmem_11_1.bin`，内置新版 `mt7990/mt7991` CPU 多核中断亲和性与 NAPI 吞吐优化，完成 iOS 18 MLO 防断流及关闭 PPE 硬件 NAT 上行防断流调优 |
 | **全闭源前台与语音/分流** | `AirOS Pro 2.4` + `/www/cgi-bin/air6-api` + `Mihomo` | 关闭 OpenWrt LuCI 后台入口（`/cgi-bin/luci` 自动 302 跳转前台），统一由全闭源前台直连固件底层：支持右上角实时 0–5 格动态信号指示、**周边基站与邻区详细扫描 + 三网数据卡 5G 载波聚合全景图与一键可视化寻优**、蜂窝与短信 **VoNR/VoLTE 语音通话中心**（拨号/接听/DTMF/16kHz PCM 测试音）、同步实测验证的 Clash 节点订阅拉取与开关切换（`memconservative` 低内存模式，关闭自动清理 DNS 劫持） |
 
@@ -64,7 +64,8 @@ curl.exe -fL -H "Accept:application/vnd.github.raw" https://api.github.com/repos
    - 首次刷机先双击运行 `C:\Air6_SP_Flash\SPFlashTool\Driver.exe` 安装 MTK USB 驱动（若缺 VC 运行库可双击同目录 `VC_redist.x64.exe`）；
      > **⚠️ Win11 必看提示**：**Win11 下必须关闭「`Windows安全中心 > 设备安全 > 核心隔离详细信息 > 内存完整性`」（关闭后按提示重启一次电脑），否则系统会拦截联发科串口驱动导致无法加载驱动！**
    - 双击打开 **`C:\Air6_SP_Flash\SPFlashTool\SPFlashToolV6.exe`**（版本 **`V6.2124.00.000`**，生成脚本已自动在 `history.ini` 预填好 **`C:\Air6_SP_Flash\download_agent\flash.xml`**，并在 `option.ini` 自动隐藏危险的 `Format All` 选项以防误擦串号；若第一行为空，点右侧 `choose` 选一次 `flash.xml` 即可）；
-   - 保持默认 **`Download Only`** -> 点击左上角 **`Download`**；
+   - 默认保持 **`Download Only`** -> 点击左上角 **`Download`**；
+     > **💡 改分区过渡包兼容提示**：若目标机此前刷过 **`39Wrt`（44 分区布局）** 等修改过分区表的固件，在 `Download Only` 下弹窗提示 **`GPT layout change. FW upgrade or Format all first.`**，直接将下拉框切换为 **`Firmware Upgrade`** 再点 **`Download`** 即可安全重建标准 43 分区表（`nvdata` 串号/5G 校准与 `nvcfg` MAC 已锁定 `PROTECTED` 100% 原样保留；**严禁点击顶栏 `Format` 页签执行整盘格式化**！）；
    - **同时拔掉 Air6 的 12V 电源线与背面 USB-A 线静置 5 秒断残电 -> 插好背面 USB-A 双公头数据线 -> 卡针顶住底部 `RESET` 小孔插上 12V 电源 3 秒松开**，弹出绿色对勾 `√` 后拔掉 USB-A 线重插电开机即一步完成！
 
 ### 方法 A3：macOS / Linux（或已安装 Git + Python 3 的电脑）一行命令远程刷入

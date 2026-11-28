@@ -169,7 +169,7 @@ Expand-GzToRaw "tools\spft\spft_seed_hdr.bin.gz" $UdImg
 
 $SeedTar = Join-Path $WorkRoot "_spft_seed_payload.tar"
 Remove-Item -Force $SeedTar -ErrorAction SilentlyContinue
-& $TarExe --format=ustar -cf $SeedTar -C $RepoDir nvdata_patch overlay scripts/spft_firstboot_deploy.sh webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped
+& $TarExe --format=ustar -cf $SeedTar -C $RepoDir nvdata_patch overlay scripts/spft_firstboot_deploy.sh webui/cgi-bin webui/ota webui/webui_out.tar.gz webui/air6-version.json webui/src_backend/n41_native_runner.stripped
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $SeedTar)) {
     throw "生成 SPFT 种子归档失败！"
 }
@@ -263,7 +263,7 @@ if ($SpZipSrc -and (Test-Path $SpZipSrc)) {
         if (Test-Path $OptIni) {
             $optTxt = [IO.File]::ReadAllText($OptIni, [System.Text.Encoding]::ASCII)
             $optTxt = $optTxt -replace 'Format_All_Download\s*=\s*true', 'Format_All_Download=false'
-            $optTxt = $optTxt -replace 'Firmware_Upgrade\s*=\s*true', 'Firmware_Upgrade=false'
+            $optTxt = $optTxt -replace 'Firmware_Upgrade\s*=\s*false', 'Firmware_Upgrade=true'
             $optTxt = $optTxt -replace 'Update\s*=\s*true', 'Update=false'
             [IO.File]::WriteAllText($OptIni, $optTxt, [System.Text.Encoding]::ASCII)
         }
@@ -290,7 +290,8 @@ $GuideTxt = @"
      $OutDir\SPFlashTool\SPFlashToolV6.exe   (版本: V6.2124.00.000)
    * 工具启动后已自动为您加载好: $FlashXml
      (若第一行 Download-XML 为空，点击右侧 choose 手动选一次上述 flash.xml)
-   * 模式保持默认【Download Only】(已自动隐藏危险 Format All 选项，硬件级保护原机 IMEI/MAC！)
+   * 模式默认选【Download Only】(已隐藏危险 Format All，保护原机 IMEI/MAC！)
+   * 若机器曾刷 39Wrt(44分区) 弹窗提示 GPT layout change，下拉框改选【Firmware Upgrade】即可无损对齐分区表 (严禁点顶栏 Format 页签！)
    * 点击左上角绿色【Download】按钮。
 
 3. 关键进刷机模式三步手法 (防止电脑 USB 5V 倒灌进不去 BROM):

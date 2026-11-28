@@ -112,7 +112,7 @@ else
 fi
 
 if [ -x /usr/lib/air6-nr/n41_native_runner ] && [ -f /usr/lib/air6-nr/n41_derived_rx.profile ]; then
-    ok "n41 全频段 (2496-2690MHz) + CA-81 运行时引擎已就绪"
+    ok "FullBand 5G八频(n1/n3/n8/n28/n41/n77/n78/n79)+4G六频(B1/B3/B8/B28/B41/B42) + CA-232 运行时引擎已就绪"
 else
     fail "缺少 /usr/lib/air6-nr/n41_native_runner 或 profile！"
 fi

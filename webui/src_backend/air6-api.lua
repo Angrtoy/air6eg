@@ -306,7 +306,7 @@ local function infer_nr_bw_mhz(band_num, arfcn, bw_code)
 	elseif b == 28 then
 		return 30
 	elseif b == 1 then
-		return 40
+		return 20
 	elseif b == 3 or b == 5 then
 		return 20
 	elseif b == 8 then
@@ -344,9 +344,11 @@ local function nr_band_freq_label(band_num, arfcn)
 	return "n" .. tostring(b)
 end
 
--- Hardware-supported NR SA bands on DRDI Set 8 (080000040000010000007000)
+-- Hardware-supported NR SA Full-Band set on DRDI Set 8 (080000850000010000007000)
 local NR_BAND_DEFS = {
+	{ code = "N1", num = 1, word = 0, bit = 0 },
 	{ code = "N3", num = 3, word = 0, bit = 2 },
+	{ code = "N8", num = 8, word = 0, bit = 7 },
 	{ code = "N28", num = 28, word = 0, bit = 27 },
 	{ code = "N41", num = 41, word = 1, bit = 8 },
 	{ code = "N77", num = 77, word = 2, bit = 12 },
@@ -357,7 +359,7 @@ local NR_BAND_DEFS = {
 local function decode_nr_sa_epbseh(hex24)
 	local s = trim(hex24 or ""):lower():gsub("^0x", "")
 	if #s == 0 or not s:match("^[0-9a-f]+$") then
-		return { "N3", "N28", "N41", "N78", "N79" }
+		return { "N1", "N3", "N8", "N28", "N41", "N78", "N79" }
 	end
 	-- MD800 omits trailing all-zero 32-bit words in AT+EPBSEH? (e.g. N41-only returns 16 chars "0000000000000100",
 	-- N28-only returns 8 chars "08000000"). Right-pad with zeros to 24 hex chars (Word 0..2).
@@ -392,8 +394,8 @@ local function encode_nr_sa_epbseh(codes_tbl)
 		end
 	end
 	if w[1] == 0 and w[2] == 0 and w[3] == 0 then
-		-- Prevent empty mask lock-out: fallback to n41 + n78 + n28 + n3 + n79
-		w = { 0x08000004, 0x00000100, 0x00006000 }
+		-- Prevent empty mask lock-out: fallback to FullBand n1+n3+n8+n28+n41+n78+n79
+		w = { 0x08000085, 0x00000100, 0x00006000 }
 	end
 	return string.format("%08x%08x%08x", w[1], w[2], w[3])
 end
@@ -406,9 +408,9 @@ end
 -- causes MD800 EMMCHLCK to map 3.3-3.8GHz ARFCNs (627264/633984) to Band 77 instead of Band 78.
 local function default_nr_bands_for_sim(mccmnc)
 	if is_mainland_cn_plmn(mccmnc) then
-		return { "N3", "N28", "N41", "N78", "N79" }
+		return { "N1", "N3", "N8", "N28", "N41", "N78", "N79" }
 	end
-	return { "N3", "N28", "N41", "N77", "N78", "N79" }
+	return { "N1", "N3", "N8", "N28", "N41", "N77", "N78", "N79" }
 end
 
 local function default_nr_sa_epbseh_for_sim(mccmnc)
@@ -526,7 +528,9 @@ function RF_LOCK.parse_ecell_serving(ecell_raw)
 						elseif arfcn >= 620000 and arfcn <= 653333 then bn = 78
 						elseif arfcn >= 653334 and arfcn <= 680000 then bn = 77
 						elseif arfcn >= 693334 and arfcn <= 733333 then bn = 79
+						elseif arfcn >= 422000 and arfcn <= 434000 then bn = 1
 						elseif arfcn >= 361000 and arfcn <= 376000 then bn = 3
+						elseif arfcn >= 185000 and arfcn <= 192000 then bn = 8
 						end
 					end
 					if bn > 0 then
@@ -4556,7 +4560,7 @@ local function build_carrier_ca_matrix(modem)
 						{ band = "n41 百兆主载波", detail = "2524.95 MHz · 频点 504990", bwMhz = 100, tone = "indigo" },
 						{ band = "n41 扩容辅载波", detail = "2665.35 MHz · 频点 533070", bwMhz = 60, tone = "emerald" },
 					},
-					desc = "强制仅用 2.6GHz（彻底防掉 30MHz n28）；CA-203 引擎已完整打通 n41C 双载波 (160MHz) 与 n41 三载波聚合，并发下载时自动叠加辅载波。",
+					desc = "强制仅用 2.6GHz（彻底防掉 30MHz n28）；CA-232 引擎已完整打通 n41C 双载波 (160MHz) 与 n41 三载波聚合，并发下载时自动叠加辅载波。",
 				},
 				{
 					id = "cmcc_n41_n28",
@@ -4576,7 +4580,7 @@ local function build_carrier_ca_matrix(modem)
 						{ band = "n41 扩容层", detail = "2.6GHz TDD · 60MHz", bwMhz = 60, tone = "emerald" },
 						{ band = "n28 穿墙层", detail = "700MHz FDD · 30MHz", bwMhz = 30, tone = "amber" },
 					},
-					desc = "CA-203 + MML1 架构新增解锁：硬件原生支持 CA_n28A-n41A (130MHz) 与 CA_n28A-n41C (190MHz 3CC) 高低频真并发，兼顾高速下行与隔墙稳上行。",
+					desc = "CA-232 + MML1 架构新增解锁：硬件原生支持 CA_n28A-n41A (130MHz) 与 CA_n28A-n41C (190MHz 3CC) 高低频真并发，兼顾高速下行与隔墙稳上行。",
 				},
 				{
 					id = "cmcc_n41_n79",
@@ -4596,6 +4600,25 @@ local function build_carrier_ca_matrix(modem)
 						{ band = "n79 热点层", detail = "4.9GHz TDD · 100MHz", bwMhz = 100, tone = "sky" },
 					},
 					desc = "精准锁定 n41 + n79，支持 CA_n41A-n79A (200MHz) 及 CA_n41C-n79A (260MHz 3CC) 跨频并发，适合商圈、高校与核心城区。",
+				},
+				{
+					id = "cmcc_n41_n8",
+					title = "n41 + n8 (2.6G + 900M 穿墙 2CC/3CC)",
+					subtitle = "2.6GHz 百兆高速 + 900MHz 深度穿墙聚合",
+					ccLabel = "真 2CC/3CC 并发",
+					caSupportType = "hw_ca",
+					totalBwMhz = 170,
+					peakGbps = "2.45 Gbps",
+					preferredArfcn = 504990,
+					requiredBands = { "N41", "N8" },
+					bandsReady = check_bands_ready({ "N41", "N8" }),
+					exactActive = check_exact_active({ "N41", "N8" }),
+					recommended = false,
+					segments = {
+						{ band = "n41 高速层", detail = "2.6GHz TDD · 160MHz", bwMhz = 160, tone = "indigo" },
+						{ band = "n8 穿墙层", detail = "900MHz FDD · 10MHz", bwMhz = 10, tone = "amber" },
+					},
+					desc = "CA-232 满血扩频新增：原生支持 CA_n8A-n41A 及 CA_n8A-n41C 双向高低频聚合，兼顾百兆下行与 900MHz 深度穿墙保上行。",
 				},
 			},
 		},
@@ -4626,6 +4649,25 @@ local function build_carrier_ca_matrix(modem)
 					desc = "电联共建共享旗舰方案：精准锁定仅允许 n78，单站叠加两段连续 100MHz 达 200MHz（3CC/4CC 覆盖区最高支持 300~400MHz）。",
 				},
 				{
+					id = "cu_n78_n1",
+					title = "n78 + n1 (3.5G + 2.1G 双向 2CC/3CC)",
+					subtitle = "电联主力 FDD 2.1GHz + 3.5GHz 双百兆并发",
+					ccLabel = "真 2CC/3CC 并发",
+					caSupportType = "hw_ca",
+					totalBwMhz = 220,
+					peakGbps = "3.15 Gbps",
+					preferredArfcn = 633984,
+					requiredBands = { "N78", "N1" },
+					bandsReady = check_bands_ready({ "N78", "N1" }),
+					exactActive = check_exact_active({ "N78", "N1" }),
+					recommended = false,
+					segments = {
+						{ band = "n78 高速层", detail = "3.5GHz TDD · 200MHz", bwMhz = 200, tone = "indigo" },
+						{ band = "n1 主力 FDD", detail = "2.1GHz FDD · 20MHz", bwMhz = 20, tone = "emerald" },
+					},
+					desc = "CA-232 满血扩频新增：完整解锁 n1 (2100MHz) 与 n78 双向主辅载波聚合 (CA_n1A-n78A / CA_n1A-n78C)，全国电联 5G 最广泛高低频组合！",
+				},
+				{
 					id = "cu_n78_n3",
 					title = "n78 + n3 (3.5G + 1.8G 2CC/3CC)",
 					subtitle = "3.5GHz 双百兆 + 1.8GHz FDD 跨频聚合",
@@ -4643,6 +4685,25 @@ local function build_carrier_ca_matrix(modem)
 						{ band = "n3 覆盖层", detail = "1.8GHz FDD · 40MHz", bwMhz = 40, tone = "amber" },
 					},
 					desc = "支持 CA_n3A-n78A (140MHz) 及 CA_n3A-n78C (240MHz 3CC) 跨频并发，兼顾 3.5GHz 高速下行与 1.8GHz 低时延上行。",
+				},
+				{
+					id = "cu_n78_n8",
+					title = "n78 + n8 (3.5G + 900M 穿墙 2CC/3CC)",
+					subtitle = "3.5GHz 高速百兆 + 900MHz 联通穿墙频段",
+					ccLabel = "真 2CC/3CC 并发",
+					caSupportType = "hw_ca",
+					totalBwMhz = 210,
+					peakGbps = "3.00 Gbps",
+					preferredArfcn = 633984,
+					requiredBands = { "N78", "N8" },
+					bandsReady = check_bands_ready({ "N78", "N8" }),
+					exactActive = check_exact_active({ "N78", "N8" }),
+					recommended = false,
+					segments = {
+						{ band = "n78 高速层", detail = "3.5GHz TDD · 200MHz", bwMhz = 200, tone = "indigo" },
+						{ band = "n8 穿墙层", detail = "900MHz FDD · 10MHz", bwMhz = 10, tone = "sky" },
+					},
+					desc = "CA-232 满血扩频新增：支持联通 900MHz n8 与 3.5GHz n78 双向聚合 (CA_n8A-n78A / CA_n8A-n78C)，偏远及深室内稳上行利器。",
 				},
 				{
 					id = "cu_n78_n28",
@@ -4690,6 +4751,25 @@ local function build_carrier_ca_matrix(modem)
 						{ band = "n78 共享辅载波", detail = "3509.76 MHz · 频点 633984", bwMhz = 100, tone = "emerald" },
 					},
 					desc = "电信 5G SA 主力高速方案：精准锁定仅允许 n78，锚定 627264 (100MHz) 并叠加共享百兆达 200MHz（3CC/4CC 区最高 300~400MHz）。",
+				},
+				{
+					id = "ct_n78_n1",
+					title = "n78 + n1 (3.4G + 2.1G 双向 2CC/3CC)",
+					subtitle = "电信主力 FDD 2.1GHz + 3.4GHz 双百兆并发",
+					ccLabel = "真 2CC/3CC 并发",
+					caSupportType = "hw_ca",
+					totalBwMhz = 220,
+					peakGbps = "3.15 Gbps",
+					preferredArfcn = 627264,
+					requiredBands = { "N78", "N1" },
+					bandsReady = check_bands_ready({ "N78", "N1" }),
+					exactActive = check_exact_active({ "N78", "N1" }),
+					recommended = false,
+					segments = {
+						{ band = "n78 主载波", detail = "3.4GHz TDD · 200MHz", bwMhz = 200, tone = "indigo" },
+						{ band = "n1 主力 FDD", detail = "2.1GHz FDD · 20MHz", bwMhz = 20, tone = "emerald" },
+					},
+					desc = "CA-232 满血扩频新增：完整解锁电信 2.1GHz n1 与 3.4GHz n78 双向聚合 (CA_n1A-n78A / CA_n1A-n78C)，城区与城郊覆盖最佳搭档！",
 				},
 				{
 					id = "ct_n78_n3",
@@ -4835,6 +4915,22 @@ end
 
 -- Idempotent EPBSEH writer: skips AT+EPBSEH when mask already matches (0 ms RRC interruption!)
 -- and waits for full RRC + WAN recovery whenever the mask actually changes.
+local function write_epbseh_fullband(want_nr)
+	local resp = at_cmd(string.format('AT+EPBSEH="00000002","00000080","0800008500000300","%s"', want_nr))
+	if resp:find("ERROR", 1, true) then
+		resp = at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', want_nr))
+	end
+	if not resp:find("ERROR", 1, true) then
+		os.execute("mkdir -p /etc/air6-ota && chmod 700 /etc/air6-ota")
+		if want_nr == "080000850000010000006000" or want_nr == "080000850000010000007000" then
+			os.remove("/etc/air6-ota/nr_epbseh")
+		else
+			write_file_atomic("/etc/air6-ota/nr_epbseh", want_nr .. "\n")
+		end
+	end
+	return resp
+end
+
 local function apply_epbseh_idempotent(target_nr_hex, sim_ready, radio_on, skip_wan_wait)
 	local want_nr = trim(target_nr_hex or ""):lower()
 	if #want_nr > 0 and #want_nr < 24 then
@@ -4848,12 +4944,14 @@ local function apply_epbseh_idempotent(target_nr_hex, sim_ready, radio_on, skip_
 	end
 	if lte1 and lte1:lower() == "00000002"
 		and lte2 and lte2:lower() == "00000080"
-		and nr_nsa and nr_nsa:lower() == "0000008100000300"
+		and nr_nsa and (nr_nsa:lower() == "0800008500000300" or nr_nsa:lower() == "0000008100000300")
 		and nr_sa_norm == want_nr
 	then
-		return true, false, nr_sa_norm
+		if nr_nsa:lower() == "0800008500000300" then
+			return true, false, nr_sa_norm
+		end
 	end
-	local resp = at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', want_nr))
+	local resp = write_epbseh_fullband(want_nr)
 	if resp:find("ERROR", 1, true) then
 		return false, false, nr_sa_norm
 	end
@@ -5271,7 +5369,7 @@ function RF_LOCK.apply_band_restriction(req_codes, cur_m)
 
 		if not ok_band then
 			local rb_nr = (prev_nr and #prev_nr >= 24 and prev_nr:lower() ~= nr_hex:lower()) and prev_nr or default_nr
-			at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', rb_nr))
+			write_epbseh_fullband(rb_nr)
 			at_cmd("AT+CFUN=4")
 			sleep_ms(600)
 			at_cmd("AT+CFUN=1")
@@ -5487,7 +5585,7 @@ function RF_LOCK.apply_profile(body, cur_m)
 		at_cmd("AT+EMMCHLCK=0")
 		if changed_ep then
 			local rb = (prev_nr and #prev_nr >= 24) and prev_nr or default_nr
-			at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', rb))
+			write_epbseh_fullband(rb)
 		end
 		return 500, { ok = false, error = "小区锁定失败：基带不支持该频点或参数无效" }
 	end
@@ -5544,7 +5642,7 @@ function RF_LOCK.apply_profile(body, cur_m)
 	RF_LOCK.clear_cell_uci()
 	if changed_ep then
 		local rb = (prev_nr and #prev_nr >= 24 and prev_nr:lower() ~= target_nr_hex:lower()) and prev_nr or default_nr
-		at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', rb))
+		write_epbseh_fullband(rb)
 	end
 	at_cmd("AT+CFUN=4")
 	sleep_ms(600)

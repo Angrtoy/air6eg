@@ -275,10 +275,17 @@ sync_overlay_runtime() {
     if [ -f "$PKG_DIR/webui_out/index.html" ]; then
         mkdir -p "$ov_dst/www"
         cp -rf "$PKG_DIR/webui_out/"* "$ov_dst/www/"
+    elif [ -f "$PKG_DIR/webui/webui_out.tar.gz" ]; then
+        mkdir -p "$ov_dst/www"
+        gzip -dc "$PKG_DIR/webui/webui_out.tar.gz" | tar -xf - -C "$ov_dst/www"
     fi
     if [ -f "$PKG_DIR/air6-version.json" ]; then
         mkdir -p "$ov_dst/etc"
         cp -f "$PKG_DIR/air6-version.json" "$ov_dst/etc/air6-version.json"
+        chmod 644 "$ov_dst/etc/air6-version.json"
+    elif [ -f "$PKG_DIR/webui/air6-version.json" ]; then
+        mkdir -p "$ov_dst/etc"
+        cp -f "$PKG_DIR/webui/air6-version.json" "$ov_dst/etc/air6-version.json"
         chmod 644 "$ov_dst/etc/air6-version.json"
     fi
     if [ -f "$PKG_DIR/webui/ota/runtime_vault.enc" ]; then

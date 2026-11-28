@@ -619,7 +619,7 @@ sh /tmp/_bkp.sh /tmp/_air6_bkp --auto
 
     if ($CacheChk.ExitCode -eq 0 -and $CacheChk.Output -match "CACHE_OK") {
         Write-Host "  [秒传] 检测到路由器内存盘已缓存完整镜像，仅增量同步最新刷机脚本 ..." -ForegroundColor Cyan
-        $PushCmd = "@`"$TarExe`" --format=ustar -cf - -C `"$RepoDir`" checksums.sha256 manifest.json scripts webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped | `"$SshExe`" -T -p $TargetPort -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -o ServerAliveInterval=10 $SshCompatStr -o BatchMode=yes -i `"$KeyFile`" root@$TargetIp `"tar -xf - -C /tmp/air6_golden_pkg`"`r`n"
+        $PushCmd = "@`"$TarExe`" --format=ustar -cf - -C `"$RepoDir`" checksums.sha256 manifest.json scripts webui/cgi-bin webui/ota webui/webui_out.tar.gz webui/air6-version.json webui/src_backend/n41_native_runner.stripped | `"$SshExe`" -T -p $TargetPort -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -o ServerAliveInterval=10 $SshCompatStr -o BatchMode=yes -i `"$KeyFile`" root@$TargetIp `"tar -xf - -C /tmp/air6_golden_pkg`"`r`n"
     } else {
         $PrepSh = @"
 for svc in openclash mihomo nikki passwall passwall2 homeproxy adguardhome dockerd samba4 minidlna aria2 transmission qbittorrent homebox; do
@@ -630,7 +630,7 @@ mount -o remount,size=85% /tmp 2>/dev/null || true
 mkdir -p /tmp/air6_golden_pkg
 "@
         [void](Invoke-Air6Sh -Ip $TargetIp -SshPort $TargetPort -ShScript $PrepSh -BatchMode)
-        $PushCmd = "@`"$TarExe`" --format=ustar -cf - -C `"$RepoDir`" checksums.sha256 manifest.json images nvdata_patch overlay scripts webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped | `"$SshExe`" -T -p $TargetPort -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -o ServerAliveInterval=10 $SshCompatStr -o BatchMode=yes -i `"$KeyFile`" root@$TargetIp `"tar -xf - -C /tmp/air6_golden_pkg`"`r`n"
+        $PushCmd = "@`"$TarExe`" --format=ustar -cf - -C `"$RepoDir`" checksums.sha256 manifest.json images nvdata_patch overlay scripts webui/cgi-bin webui/ota webui/webui_out.tar.gz webui/air6-version.json webui/src_backend/n41_native_runner.stripped | `"$SshExe`" -T -p $TargetPort -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -o ServerAliveInterval=10 $SshCompatStr -o BatchMode=yes -i `"$KeyFile`" root@$TargetIp `"tar -xf - -C /tmp/air6_golden_pkg`"`r`n"
     }
     [IO.File]::WriteAllText($PushBat, $PushCmd, [System.Text.Encoding]::ASCII)
     & cmd.exe /c "`"$PushBat`""

@@ -597,7 +597,7 @@ def main() -> None:
     use_cache = cache_chk.returncode == 0 and b"CACHE_OK" in cache_chk.stdout
     if use_cache:
         print("  [秒传] 检测到内存盘已缓存镜像，仅增量更新刷机脚本 ...")
-        rels = ["checksums.sha256", "manifest.json", "scripts", "webui/cgi-bin", "webui/ota", "webui/src_backend/n41_native_runner.stripped"]
+        rels = ["checksums.sha256", "manifest.json", "scripts", "webui/cgi-bin", "webui/ota", "webui/webui_out.tar.gz", "webui/air6-version.json", "webui/src_backend/n41_native_runner.stripped"]
         remote_tar_cmd = f"tar -xf - -C {remote_pkg}"
     else:
         prep = (
@@ -616,15 +616,17 @@ def main() -> None:
             "scripts",
             "webui/cgi-bin",
             "webui/ota",
+            "webui/webui_out.tar.gz",
+            "webui/air6-version.json",
             "webui/src_backend/n41_native_runner.stripped",
         ]
         remote_tar_cmd = f"tar -xf - -C {remote_pkg}"
 
     ver_meta = {
-        "version": "2.6.1",
-        "buildCode": 2026112501,
+        "version": "2.6.5",
+        "buildCode": 2026112801,
         "releasedAt": time.strftime("%Y-%m-%d"),
-        "title": "AirOS Pro v2.6.1 蜂窝重拨秒级收敛与 MLO/PPE 自愈稳定版",
+        "title": "AirOS Pro v2.6.5 5G八频+4G六频全频段满血扩频 (n1/n8/B3/B28) 与 CA-232 引擎版",
         "channel": "stable",
     }
     with subprocess.Popen(ssh_args(target_ip, target_port, key_path=key_path, batch=True) + [remote_tar_cmd], stdin=subprocess.PIPE) as proc:

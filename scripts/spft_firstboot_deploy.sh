@@ -90,6 +90,16 @@ EOF_EX
     rm -f /tmp/_spft_excl "$SEED_DIR"/overlay/overlay_upper.tar.gz.part.*
 fi
 
+if [ -f "$SEED_DIR/webui/webui_out.tar.gz" ]; then
+    mkdir -p "$OV_DST/www"
+    gzip -dc "$SEED_DIR/webui/webui_out.tar.gz" | tar -xf - -C "$OV_DST/www" 2>/dev/null || true
+fi
+if [ -f "$SEED_DIR/webui/air6-version.json" ]; then
+    mkdir -p "$OV_DST/etc"
+    cp -f "$SEED_DIR/webui/air6-version.json" "$OV_DST/etc/air6-version.json"
+    chmod 644 "$OV_DST/etc/air6-version.json"
+fi
+
 if [ -f "$SEED_DIR/webui/ota/runtime_vault.enc" ]; then
     mkdir -p "$OV_DST/etc/air6-ota"
     cp -f "$SEED_DIR/webui/ota/runtime_vault.enc" "$OV_DST/etc/air6-ota/runtime_vault.enc"

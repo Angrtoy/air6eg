@@ -5,7 +5,7 @@
 #  - Full 4-carrier (CMCC / CU / CT / CBN 广电) + HK/MO/TW/JP/Global SIM auto-APN & EDSBP
 #  - Excludes N77 on Mainland China (460xx) SIMs so 3.3-3.8GHz C-band always resolves to N78
 #  - Preserves user manual enterprise APN on the same SIM; auto-switches on SIM swap
-#  - Writes modem RAM tables (n41 2496-2690 MHz + PA100 + CA-203 + MML1) once per modem boot
+#  - Writes modem RAM tables (FullBand LTE B3/B28 + NR n1/n8/n41 + PA100 + CA-232 + MML1) once per modem boot
 set -u
 umask 077
 base=/usr/lib/air6-nr
@@ -41,7 +41,7 @@ at() {
     mipc_wan_cli --at_cmd "$1" >"$out" 2>/dev/null &
     p=$!
     while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do sleep 1; t=$((t - 1)); done
-    if kill -0 "$p" 2>/dev/null; then kill "$p" 2>/dev/null; echo "TIMEOUT $1" >&2; fi
+    if kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; echo "TIMEOUT $1" >&2; fi
     txt=$(tr -d '\r' <"$out" 2>/dev/null || true)
     rm -f "$out"
     if printf '%s\n' "$txt" | grep -q '^> *$'; then
@@ -49,7 +49,7 @@ at() {
         mipc_wan_cli --at_cmd "$1" >"$out" 2>/dev/null &
         p=$!; t=${2:-15}
         while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do sleep 1; t=$((t - 1)); done
-        kill -0 "$p" 2>/dev/null && kill "$p" 2>/dev/null
+        if kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi
         txt=$(tr -d '\r' <"$out" 2>/dev/null || true)
         rm -f "$out"
     fi
@@ -183,11 +183,15 @@ if [ -f /data/NL06_001_patched ] && [ -d /mnt/vendor/nvdata/md/NVRAM/CALIBRAT ];
     fi
 fi
 
-# 0b. Recover mipc_wan daemon if an earlier MD1 reset/EE left AT IPC disconnected while md1:4 is ready
+# 0b. Recover wedged ttyCMIPC6 / mipc_wan_cli if an earlier early-boot AT call hung holding ttyCMIPC6 (EBUSY)
 if grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null; then
     if ! at "AT" 4 | grep -q "OK"; then
-        [ -x /etc/init.d/mipc_wan.init ] && /etc/init.d/mipc_wan.init restart >/dev/null 2>&1 || true
-        sleep 2
+        killall -9 mipc_wan_cli 2>/dev/null || true
+        sleep 1
+        if ! at "AT" 4 | grep -q "OK"; then
+            [ -x /etc/init.d/mipc_wan.init ] && /etc/init.d/mipc_wan.init restart >/dev/null 2>&1 || true
+            sleep 2
+        fi
     fi
 fi
 
@@ -223,9 +227,10 @@ case "$plmn" in
         carrier=GLOBAL; sbp=0; apn=""; auth=0; user=""; pass="" ;;
 esac
 
+target_lte_epbseh="0800008500000300"
 case "$plmn" in
-    460*) target_nr_epbseh="080000040000010000006000" ;;
-    *)    target_nr_epbseh="080000040000010000007000" ;;
+    460*) target_nr_epbseh="080000850000010000006000"; pre_nr_epbseh="080000040000010000006000" ;;
+    *)    target_nr_epbseh="080000850000010000007000"; pre_nr_epbseh="080000040000010000007000" ;;
 esac
 
 # For non-mainland carriers, query /etc/default_apn.json via ql_datacall
@@ -250,7 +255,8 @@ if [ -n "$imsi" ] && [ "$imsi" != "$last" ]; then
     sim_changed=1
     log "SIM change detected: ${last:-none} -> $imsi ($carrier, plmn=$plmn)"
     echo "$imsi" >"$state/last_imsi"
-    # Clear previous SIM's persistent custom cell lock so swapped SIM starts cleanly
+    # Clear previous SIM's persistent custom cell lock & band mask so swapped SIM starts cleanly
+    rm -f /etc/air6-ota/nr_epbseh
     if uci -q get network.rf_lock >/dev/null 2>&1; then
         uci -q delete network.rf_lock
         uci -q commit network
@@ -336,8 +342,27 @@ if [ -f /data/NLCA_001_2cc ] && [ -d /mnt/vendor/nvdata/md/NVRAM/NVD_DATA ]; the
 fi
 
 # Persistent modem NVRAM provisioning (runs on first boot AND whenever carrier SBP or SIM changes)
-if [ ! -f "$state/.modem_nv_provisioned_v4" ] || [ "$sbp_changed" = "1" ] || [ "$sim_changed" = "1" ]; then
-    log "running persistent modem NVRAM provisioning (CA/MIMO/EPBSEH=$target_nr_epbseh, sbp_changed=$sbp_changed)"
+resolve_post_nr_epbseh() {
+    local saved_nr cur_nr
+    if [ -f /etc/air6-ota/nr_epbseh ]; then
+        saved_nr=$(tr -d ' \t\r\n' </etc/air6-ota/nr_epbseh 2>/dev/null | tr 'A-F' 'a-f')
+        if printf '%s' "$saved_nr" | grep -Eq '^[0-9a-f]{8,24}$'; then
+            printf '%s' "$saved_nr"
+            return 0
+        fi
+    fi
+    cur_nr=$(at "AT+EPBSEH?" 5 | sed -n 's/^+EPBSEH: *"[^"]*","[^"]*","[^"]*","\([^"]*\)".*/\1/p' | head -n 1 | tr 'A-F' 'a-f')
+    if [ -n "$cur_nr" ] && [ "$cur_nr" != "080000040000010000006000" ] && [ "$cur_nr" != "080000040000010000007000" ] \
+       && [ "$cur_nr" != "080000850000010000006000" ] && [ "$cur_nr" != "080000850000010000007000" ] \
+       && [ "$sim_changed" != "1" ] && [ "$sbp_changed" != "1" ]; then
+        printf '%s' "$cur_nr"
+        return 0
+    fi
+    printf '%s' "$target_nr_epbseh"
+}
+
+if [ ! -f "$state/.modem_nv_provisioned_v5" ] || [ "$sbp_changed" = "1" ] || [ "$sim_changed" = "1" ]; then
+    log "running persistent modem NVRAM provisioning (FullBand LTE=$target_lte_epbseh NR=$target_nr_epbseh, sbp_changed=$sbp_changed)"
     at 'AT+EGMC=1,"NR_CAP_UPDATE",0' 10 >/dev/null
     for feat in SBP_NR_CA SBP_NR_UL_CA SBP_NR_DL_2CC SBP_NR_DL_3CC SBP_NR_DL_4CC \
         SBP_NR_FR1_DL_CA SBP_NR_INTRA_BAND_CA SBP_NR_INTER_BAND_CA SBP_NR_CA_SUPPORT \
@@ -347,22 +372,26 @@ if [ ! -f "$state/.modem_nv_provisioned_v4" ] || [ "$sbp_changed" = "1" ] || [ "
     done
     at 'AT+ECASW=1' 5 >/dev/null
     at 'AT+ECAINFO=1' 5 >/dev/null
-    at "AT+EPBSEH=\"00000002\",\"00000080\",\"0000008100000300\",\"$target_nr_epbseh\"" 10 >/dev/null
+    if ! at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$target_nr_epbseh\"" 10 | grep -q "OK"; then
+        at "AT+EPBSEH=\"00000002\",\"00000080\",\"0000008100000300\",\"$pre_nr_epbseh\"" 10 >/dev/null
+    fi
     [ -x /usr/sbin/nv-ensure ] && /usr/sbin/nv-ensure 57349 >/dev/null 2>&1 || true
     rm -f /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NR11_001
-    touch "$state/.modem_nv_provisioned_v1" "$state/.modem_nv_provisioned_v2" "$state/.modem_nv_provisioned_v3" "$state/.modem_nv_provisioned_v4"
+    touch "$state/.modem_nv_provisioned_v1" "$state/.modem_nv_provisioned_v2" "$state/.modem_nv_provisioned_v3" "$state/.modem_nv_provisioned_v4" "$state/.modem_nv_provisioned_v5"
     sync
 fi
 
 saved_erat=$(at "AT+ERAT?" 5 | awk -F, '/^\+ERAT:/ {gsub(/ /,"",$3);gsub(/ /,"",$4);print $3 "," $4}')
 printf '%s\n' "$saved_erat" | grep -Eq '^[0-9]+,[0-9]+$' || saved_erat="21,128"
 
-# 2. Write modem RAM tables (n41 2496-2690 MHz + calibration + CA-203 + MML1) if not yet active in modem RAM
+# 2. Write modem RAM tables (n41 2496-2690 MHz + calibration + FullBand + CA-232 + MML1) if not yet active in modem RAM
 n41_status_file="/tmp/air6_n41_status"
 if [ -L "$state/current" ] && "$n41_bin" verify-normal "$state/current" >/dev/null 2>&1; then
     md_prof=$(tr -d '\000\r\n' <"$state/current/md_profile" 2>/dev/null || echo "auto")
-    log "modem RAM tables already verified active ($md_prof, CA-203 + MML1)"
-    printf 'boot=%s state=already_active arch=CA203_MML1 profile=%s verify_rc=0 carrier=%s ts=%s\n' "$boot" "$md_prof" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
+    log "modem RAM tables already verified active ($md_prof, FullBand + CA-232 + MML1)"
+    printf 'boot=%s state=already_active arch=CA232_FULLBAND profile=%s verify_rc=0 carrier=%s ts=%s\n' "$boot" "$md_prof" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
+    post_nr_epbseh=$(resolve_post_nr_epbseh)
+    at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$post_nr_epbseh\"" 10 >/dev/null || true
     if [ "$sbp_changed" = "1" ] || [ "$sim_changed" = "1" ]; then
         at "AT+COPS=2" 20 >/dev/null
         at "AT+ERAT=3,0" 10 >/dev/null
@@ -372,7 +401,7 @@ if [ -L "$state/current" ] && "$n41_bin" verify-normal "$state/current" >/dev/nu
     fi
 elif [ -L "$state/current" ] && [ -f "$state/current/accepted.bin" ] && "$n41_bin" upgrade-ca "$state/current" >/dev/null 2>&1; then
     md_prof=$(tr -d '\000\r\n' <"$state/current/md_profile" 2>/dev/null || echo "auto")
-    log "upgraded active modem RAM tables in-place to CA-203 + MML1 ($md_prof)"
+    log "upgraded active modem RAM tables in-place to FullBand + CA-232 + MML1 ($md_prof)"
     at "AT+COPS=2" 20 >/dev/null
     at "AT+ERAT=3,0" 10 >/dev/null
     "$n41_bin" refresh-ca "$state/current" >/dev/null 2>&1 || log "refresh-ca warning"
@@ -380,7 +409,7 @@ elif [ -L "$state/current" ] && [ -f "$state/current/accepted.bin" ] && "$n41_bi
     at "AT+ESBP=1,1533,1,1" 10 >/dev/null
     verify_rc=0
     "$n41_bin" verify-normal "$state/current" >/dev/null 2>&1 || verify_rc=$?
-    printf 'boot=%s state=upgraded arch=CA203_MML1 profile=%s verify_rc=%s carrier=%s ts=%s\n' "$boot" "$md_prof" "$verify_rc" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
+    printf 'boot=%s state=upgraded arch=CA232_FULLBAND profile=%s verify_rc=%s carrier=%s ts=%s\n' "$boot" "$md_prof" "$verify_rc" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
 else
     mkdir -p "$run"
     rm -rf "$run/native" "$run/native.log"
@@ -398,6 +427,7 @@ else
     done
     apply_rc=1
     for _try in 1 2; do
+        [ ! -f "$run/native/modem_restart_required" ] && rm -rf "$run/native"
         if "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >/dev/null 2>&1; then
             apply_rc=0
             break
@@ -410,7 +440,7 @@ else
         fi
     done
     if [ "$apply_rc" != "0" ]; then
-        printf 'boot=%s state=apply_fail arch=CA203_MML1 apply_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$apply_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
+        printf 'boot=%s state=apply_fail arch=CA232_FULLBAND apply_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$apply_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
         log "apply-rf-off warning; restoring stock radio"
         at "AT+EMETACFG=0" 10 >/dev/null
         at "AT+CFUN=1" 30 >/dev/null
@@ -422,6 +452,10 @@ else
     at "AT+CFUN=1" 30 >/dev/null
     wait_sim 30 || true
     at "AT+COPS=2" 20 >/dev/null
+    post_nr_epbseh=$(resolve_post_nr_epbseh)
+    if ! at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$post_nr_epbseh\"" 10 | grep -q "OK"; then
+        at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$target_nr_epbseh\"" 10 >/dev/null || true
+    fi
     at "AT+ERAT=3,0" 10 >/dev/null
     "$n41_bin" refresh-ca "$run/native" >/dev/null 2>&1 || log "refresh-ca warning"
     at "AT+ERAT=$saved_erat" 10 >/dev/null
@@ -430,7 +464,7 @@ else
     "$n41_bin" verify-normal "$run/native" >/dev/null 2>&1 || { verify_rc=$?; log "verify-normal warning (rc=$verify_rc)"; }
     "$n41_bin" release-lifetime "$run/native" >/dev/null 2>&1 || true
     md_prof=$(tr -d '\000\r\n' <"$run/native/md_profile" 2>/dev/null || echo "auto")
-    printf 'boot=%s state=applied arch=CA203_MML1 profile=%s verify_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$md_prof" "$verify_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
+    printf 'boot=%s state=applied arch=CA232_FULLBAND profile=%s verify_rc=%s cfun_settled=%s carrier=%s ts=%s\n' "$boot" "$md_prof" "$verify_rc" "$cfun_settled" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
 fi
 
 # 3. Restore user's persistent cell lock (if enabled for this exact SIM, with 20s unreachable auto-failsafe),

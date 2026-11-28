@@ -115,6 +115,12 @@ foreach ($spCand in @("C:\Air6_SP_Flash", "D:\Air6_SP_Flash", "E:\Air6_SP_Flash"
     $spXml = Join-Path $spCand "download_agent\flash.xml"
     $spDa  = Join-Path $spCand "download_agent\DA_BR.bin"
     if (Test-Path $spXml) {
+        $spOpt = Join-Path $spCand "SPFlashTool\option.ini"
+        if (Test-Path $spOpt) {
+            $oTxt = [IO.File]::ReadAllText($spOpt, [System.Text.Encoding]::ASCII)
+            $oNew = ($oTxt -replace "Format_All_Download\s*=\s*true", "Format_All_Download=false") -replace "Firmware_Upgrade\s*=\s*false", "Firmware_Upgrade=true"
+            if ($oNew -ne $oTxt) { [IO.File]::WriteAllText($spOpt, $oNew, [System.Text.Encoding]::ASCII) }
+        }
         if ((Get-FileSha256Hex $spDa) -ne $ExpectedDaSha) {
             Write-Host "`n-> 检测到现有 SP 线刷目录 ($spCand)，正在秒级更新 V6 协议兼容版 DA_BR.bin ..." -ForegroundColor Yellow
             [void](Fetch-SmallFile "tools/brom/DA_BR_patched.bin" $spDa)
@@ -135,7 +141,7 @@ if (($args -contains "-Spft") -and (-not ($args -contains "-Force")) -and $Patch
     Write-Host " 1. 打开 SPFlashToolV6.exe (V6.2124.00.000)，点击 Download-XML 右侧 choose" -ForegroundColor Cyan
     Write-Host "    重新选一次以下文件（刷新软件内存缓存的旧 DA 与分区表）：" -ForegroundColor Cyan
     Write-Host "      $PatchedSpftFlashXml" -ForegroundColor Yellow
-    Write-Host " 2. 保持【Download Only】模式 -> 点击左上角绿色【Download】" -ForegroundColor Cyan
+    Write-Host " 2. 默认选【Download Only】-> 点击【Download】(若曾刷 39Wrt 提示 GPT layout change 改选【Firmware Upgrade】，严禁点 Format 页签！)" -ForegroundColor Cyan
     Write-Host " 3. 同时拔掉 12V 电源和背面 USB-A 线等 5 秒 -> 插好背面 USB-A 线 ->" -ForegroundColor Cyan
     Write-Host "    卡针顶住底部 RESET 小孔插 12V 电源 3 秒松开，即可一次走完绿勾！" -ForegroundColor Cyan
     Write-Host "====================================================================" -ForegroundColor Green
@@ -164,7 +170,13 @@ if ((Test-Path (Join-Path $DestDir "images\md1img.img.gz")) -and (Test-Path (Joi
         "tools/spft/MT6990_AirOS_scatter.xml",
         "tools/spft/flash.xml",
         "tools/spft/flash.xsd",
-        "tools/spft/spft_seed_hdr.bin.gz"
+        "tools/spft/spft_seed_hdr.bin.gz",
+        "webui/air6-version.json",
+        "webui/webui_out.tar.gz",
+        "webui/cgi-bin/air6-api",
+        "webui/ota/runtime_vault.enc",
+        "webui/ota/runtime/start.sh",
+        "webui/src_backend/n41_native_runner.stripped"
     )) {
         [void](Fetch-SmallFile $rel (Join-Path $DestDir ($rel -replace '/', '\')))
     }

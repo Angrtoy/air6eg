@@ -41,7 +41,9 @@ const NR_BAND_ITEMS = [
   { code: "N28", title: "n28", freq: "700MHz", desc: "黄金低频 · 可与 n41/n78 聚合" },
   { code: "N79", title: "n79", freq: "4.9GHz", desc: "高密百兆热点 · 可聚合 n41/n28" },
   { code: "N78", title: "n78", freq: "3.5GHz", desc: "联通/电信主力 · 支持 2CC~4CC" },
+  { code: "N1", title: "n1", freq: "2.1GHz", desc: "联通/电信主力 FDD · 双向聚合 n78" },
   { code: "N3", title: "n3", freq: "1.8GHz", desc: "FDD 重耕频段 · 跨频 2CC/3CC" },
+  { code: "N8", title: "n8", freq: "900MHz", desc: "深度穿墙低频 · 可与 n41/n78 聚合" },
   { code: "N77", title: "n77", freq: "3.7GHz", desc: "国际漫游频段 (大陆卡勿混开)" },
 ];
 
@@ -70,7 +72,7 @@ const FALLBACK_MATRIX: Air6CarrierCaProfile[] = [
           { band: "n41 百兆主载波", detail: "2524.95 MHz · 频点 504990", bwMhz: 100, tone: "indigo" },
           { band: "n41 扩容辅载波", detail: "2665.35 MHz · 频点 533070", bwMhz: 60, tone: "emerald" },
         ],
-        desc: "强制仅用 2.6GHz（彻底防掉 30MHz n28）；CA-203 引擎已完整打通 n41C 双载波 (160MHz) 与 n41 三载波聚合，并发下载时自动叠加辅载波。",
+        desc: "强制仅用 2.6GHz（彻底防掉 30MHz n28）；CA-232 引擎已完整打通 n41C 双载波 (160MHz) 与 n41 三载波聚合，并发下载时自动叠加辅载波。",
       },
       {
         id: "cmcc_n41_n28",
@@ -90,7 +92,7 @@ const FALLBACK_MATRIX: Air6CarrierCaProfile[] = [
           { band: "n41 扩容层", detail: "2.6GHz TDD · 60MHz", bwMhz: 60, tone: "emerald" },
           { band: "n28 穿墙层", detail: "700MHz FDD · 30MHz", bwMhz: 30, tone: "amber" },
         ],
-        desc: "CA-203 + MML1 架构新增解锁：硬件原生支持 CA_n28A-n41A (130MHz) 与 CA_n28A-n41C (190MHz 3CC) 高低频真并发，兼顾高速下行与隔墙稳上行。",
+        desc: "CA-232 + MML1 架构新增解锁：硬件原生支持 CA_n28A-n41A (130MHz) 与 CA_n28A-n41C (190MHz 3CC) 高低频真并发，兼顾高速下行与隔墙稳上行。",
       },
       {
         id: "cmcc_n41_n79",
@@ -110,6 +112,25 @@ const FALLBACK_MATRIX: Air6CarrierCaProfile[] = [
           { band: "n79 热点层", detail: "4.9GHz TDD · 100MHz", bwMhz: 100, tone: "sky" },
         ],
         desc: "精准锁定 n41 + n79，支持 CA_n41A-n79A (200MHz) 及 CA_n41C-n79A (260MHz 3CC) 跨频并发，适合商圈、高校与核心城区。",
+      },
+      {
+        id: "cmcc_n41_n8",
+        title: "n41 + n8 (2.6G + 900M 穿墙 2CC/3CC)",
+        subtitle: "2.6GHz 百兆高速 + 900MHz 深度穿墙聚合",
+        ccLabel: "真 2CC/3CC 并发",
+        caSupportType: "hw_ca",
+        totalBwMhz: 170,
+        peakGbps: "2.45 Gbps",
+        preferredArfcn: 504990,
+        requiredBands: ["N41", "N8"],
+        bandsReady: true,
+        exactActive: false,
+        recommended: false,
+        segments: [
+          { band: "n41 高速层", detail: "2.6GHz TDD · 160MHz", bwMhz: 160, tone: "indigo" },
+          { band: "n8 穿墙层", detail: "900MHz FDD · 10MHz", bwMhz: 10, tone: "amber" },
+        ],
+        desc: "CA-232 满血扩频新增：原生支持 CA_n8A-n41A 及 CA_n8A-n41C 双向高低频聚合，兼顾百兆下行与 900MHz 深度穿墙保上行。",
       },
     ],
   },
@@ -140,6 +161,25 @@ const FALLBACK_MATRIX: Air6CarrierCaProfile[] = [
         desc: "电联共建共享旗舰方案：精准锁定仅允许 n78，单站叠加两段连续 100MHz 达 200MHz（3CC/4CC 覆盖区最高支持 300~400MHz）。",
       },
       {
+        id: "cu_n78_n1",
+        title: "n78 + n1 (3.5G + 2.1G 双向 2CC/3CC)",
+        subtitle: "电联主力 FDD 2.1GHz + 3.5GHz 双百兆并发",
+        ccLabel: "真 2CC/3CC 并发",
+        caSupportType: "hw_ca",
+        totalBwMhz: 220,
+        peakGbps: "3.15 Gbps",
+        preferredArfcn: 633984,
+        requiredBands: ["N78", "N1"],
+        bandsReady: true,
+        exactActive: false,
+        recommended: false,
+        segments: [
+          { band: "n78 高速层", detail: "3.5GHz TDD · 200MHz", bwMhz: 200, tone: "indigo" },
+          { band: "n1 主力 FDD", detail: "2.1GHz FDD · 20MHz", bwMhz: 20, tone: "emerald" },
+        ],
+        desc: "CA-232 满血扩频新增：完整解锁 n1 (2100MHz) 与 n78 双向主辅载波聚合 (CA_n1A-n78A / CA_n1A-n78C)。",
+      },
+      {
         id: "cu_n78_n3",
         title: "n78 + n3 (3.5G + 1.8G 2CC/3CC)",
         subtitle: "3.5GHz 双百兆 + 1.8GHz FDD 跨频聚合",
@@ -157,6 +197,25 @@ const FALLBACK_MATRIX: Air6CarrierCaProfile[] = [
           { band: "n3 覆盖层", detail: "1.8GHz FDD · 40MHz", bwMhz: 40, tone: "amber" },
         ],
         desc: "支持 CA_n3A-n78A (140MHz) 及 CA_n3A-n78C (240MHz 3CC) 跨频并发，兼顾 3.5GHz 高速下行与 1.8GHz 低时延上行。",
+      },
+      {
+        id: "cu_n78_n8",
+        title: "n78 + n8 (3.5G + 900M 穿墙 2CC/3CC)",
+        subtitle: "3.5GHz 高速百兆 + 900MHz 联通穿墙频段",
+        ccLabel: "真 2CC/3CC 并发",
+        caSupportType: "hw_ca",
+        totalBwMhz: 210,
+        peakGbps: "3.00 Gbps",
+        preferredArfcn: 633984,
+        requiredBands: ["N78", "N8"],
+        bandsReady: true,
+        exactActive: false,
+        recommended: false,
+        segments: [
+          { band: "n78 高速层", detail: "3.5GHz TDD · 200MHz", bwMhz: 200, tone: "indigo" },
+          { band: "n8 穿墙层", detail: "900MHz FDD · 10MHz", bwMhz: 10, tone: "sky" },
+        ],
+        desc: "CA-232 满血扩频新增：支持联通 900MHz n8 与 3.5GHz n78 双向聚合 (CA_n8A-n78A / CA_n8A-n78C)，偏远及深室内稳上行利器。",
       },
       {
         id: "cu_n78_n28",
@@ -204,6 +263,25 @@ const FALLBACK_MATRIX: Air6CarrierCaProfile[] = [
           { band: "n78 共享辅载波", detail: "3509.76 MHz · 频点 633984", bwMhz: 100, tone: "emerald" },
         ],
         desc: "电信 5G SA 主力高速方案：精准锁定仅允许 n78，锚定 627264 (100MHz) 并叠加共享百兆达 200MHz（3CC/4CC 区最高 300~400MHz）。",
+      },
+      {
+        id: "ct_n78_n1",
+        title: "n78 + n1 (3.4G + 2.1G 双向 2CC/3CC)",
+        subtitle: "电信主力 FDD 2.1GHz + 3.4GHz 双百兆并发",
+        ccLabel: "真 2CC/3CC 并发",
+        caSupportType: "hw_ca",
+        totalBwMhz: 220,
+        peakGbps: "3.15 Gbps",
+        preferredArfcn: 627264,
+        requiredBands: ["N78", "N1"],
+        bandsReady: true,
+        exactActive: false,
+        recommended: false,
+        segments: [
+          { band: "n78 主载波", detail: "3.4GHz TDD · 200MHz", bwMhz: 200, tone: "indigo" },
+          { band: "n1 主力 FDD", detail: "2.1GHz FDD · 20MHz", bwMhz: 20, tone: "emerald" },
+        ],
+        desc: "CA-232 满血扩频新增：完整解锁电信 2.1GHz n1 与 3.4GHz n78 双向聚合 (CA_n1A-n78A / CA_n1A-n78C)。",
       },
       {
         id: "ct_n78_n3",
@@ -335,8 +413,12 @@ function describeArfcnInput(raw: string): string {
     return `识别为 n78 · ${freqMhz} MHz · 联通/电信 3.5GHz 百兆载波`;
   if (n >= 693334 && n <= 733333)
     return `识别为 n79 · ${freqMhz} MHz · 4.9GHz 高密百兆热点`;
+  if (n >= 422000 && n <= 434000)
+    return `识别为 n1 · ${freqMhz} MHz · 2.1GHz 主力 FDD 频段`;
   if (n >= 361000 && n <= 376000)
     return `识别为 n3 · ${freqMhz} MHz · 1.8GHz FDD 频段`;
+  if (n >= 185000 && n <= 192000)
+    return `识别为 n8 · ${freqMhz} MHz · 900MHz 穿墙 FDD 频段`;
   if (n >= 653334 && n <= 680000)
     return `识别为 n77 · ${freqMhz} MHz · 3.7GHz C-Band`;
   return `中心频率约 ${freqMhz} MHz (NR-ARFCN ${n})`;
@@ -405,12 +487,20 @@ function getQuickSingleBandOptions(carrierId: string): QuickSingleBandOption[] {
 function describeActiveBandMask(bands: string[]): string {
   const s = new Set(bands.map((b) => b.toUpperCase()));
   if (s.size === 0) return "正在同步基带频段状态...";
-  if (s.size >= 5) return "全频段自动调度，由基站按实时信号与负载优选";
+  if (s.size >= 7) return "全频段自动调度，由基站按实时信号与负载优选";
   if (s.size === 1 && s.has("N41")) return "已单锁 n41：屏蔽 n28 防掉低速，专注 n41+n41 并发";
   if (s.size === 1 && s.has("N28")) return "已单锁 n28：强制 700MHz 强穿墙稳连（上限 30MHz）";
   if (s.size === 1 && s.has("N79")) return "已单锁 n79：强制 4.9GHz 百兆热点避拥堵";
   if (s.size === 1 && s.has("N78")) return "已单锁 n78：专注 3.4/3.5GHz 双百兆并发聚合";
+  if (s.size === 1 && s.has("N1")) return "已单锁 n1：强制 2.1GHz 主力 FDD 稳定覆盖层";
   if (s.size === 1 && s.has("N3")) return "已单锁 n3：强制 1.8GHz FDD 稳定覆盖层";
+  if (s.size === 1 && s.has("N8")) return "已单锁 n8：强制 900MHz 深度穿墙低频稳连";
+  if (s.size === 2 && s.has("N78") && s.has("N1"))
+    return "已锁 n78 + n1：支持硬件真 2CC/3CC 双向跨频聚合 (CA_n1A-n78A / n1A-n78C)";
+  if (s.size === 2 && s.has("N78") && s.has("N8"))
+    return "已锁 n78 + n8：支持硬件真 2CC/3CC 高低频并发聚合";
+  if (s.size === 2 && s.has("N41") && s.has("N8"))
+    return "已锁 n41 + n8：支持硬件真 2CC/3CC 高低频并发聚合";
   if (s.size === 2 && s.has("N41") && s.has("N79"))
     return "已锁 n41 + n79：支持硬件真 2CC 双百兆并发聚合";
   if (s.size === 2 && s.has("N28") && s.has("N79"))
@@ -432,7 +522,9 @@ function inferBandCodeFromArfcn(raw: string | number): string | null {
   if (n >= 620000 && n <= 653333) return "N78";
   if (n >= 653334 && n <= 680000) return "N77";
   if (n >= 693334 && n <= 733333) return "N79";
+  if (n >= 422000 && n <= 434000) return "N1";
   if (n >= 361000 && n <= 376000) return "N3";
+  if (n >= 185000 && n <= 192000) return "N8";
   return null;
 }
 
@@ -455,7 +547,9 @@ function summarizeCustomBandSelection(bands: string[]): {
   const hasN79 = s.has("N79");
   const hasN28 = s.has("N28");
   const hasN78 = s.has("N78");
+  const hasN1 = s.has("N1");
   const hasN3 = s.has("N3");
+  const hasN8 = s.has("N8");
 
   if (s.size === 1 && hasN41) {
     return {
@@ -502,7 +596,7 @@ function summarizeCustomBandSelection(bands: string[]): {
       tone: "emerald",
       badge: "真 2CC/3CC · 190MHz",
       shortSummary: "n41 + n28 (高低频真 2CC/3CC)",
-      text: "CA-203 + MML1 已解锁硬件真跨频聚合：原生支持 CA_n28A-n41A (130MHz) 及 CA_n28A-n41C (190MHz 3CC)，兼顾 2.6GHz 百兆高速与 700MHz 穿墙上行。",
+      text: "CA-232 + MML1 已解锁硬件真跨频聚合：原生支持 CA_n28A-n41A (130MHz) 及 CA_n28A-n41C (190MHz 3CC)，兼顾 2.6GHz 百兆高速与 700MHz 穿墙上行。",
     };
   }
   if (s.size === 2 && hasN41 && hasN79) {
@@ -521,6 +615,21 @@ function summarizeCustomBandSelection(bands: string[]): {
       text: "支持硬件真 2CC 跨频聚合 CA_n28A-n79A (700M 上行 + 4.9G 百兆下行)。",
     };
   }
+  if (s.size === 1 && hasN1) {
+    return { tone: "indigo", badge: "单频稳连 · 20MHz", shortSummary: "强制仅用 n1 (2.1GHz FDD)", text: "单锁 n1 (2.1GHz FDD)：电联广域主力频段，兼顾中远距覆盖与低时延上行。" };
+  }
+  if (s.size === 1 && hasN8) {
+    return { tone: "indigo", badge: "单频穿墙 · 10MHz", shortSummary: "强制仅用 n8 (900MHz 强穿墙)", text: "单锁 n8 (900MHz FDD)：黄金穿墙低频，极弱信号区域保底不断流。" };
+  }
+  if (s.size === 2 && hasN78 && hasN1) {
+    return { tone: "emerald", badge: "真 2CC/3CC · 220MHz", shortSummary: "n78 + n1 (双向真 2CC/3CC)", text: "CA-232 已解锁硬件双向聚合 CA_n1A-n78A (120MHz) 及 CA_n1A-n78C (220MHz 3CC)。" };
+  }
+  if (s.size === 2 && hasN78 && hasN8) {
+    return { tone: "emerald", badge: "真 2CC/3CC · 210MHz", shortSummary: "n78 + n8 (高低频真 2CC/3CC)", text: "CA-232 已解锁硬件双向聚合 CA_n8A-n78A 及 CA_n8A-n78C。" };
+  }
+  if (s.size === 2 && hasN41 && hasN8) {
+    return { tone: "emerald", badge: "真 2CC/3CC · 170MHz", shortSummary: "n41 + n8 (高低频真 2CC/3CC)", text: "CA-232 已解锁硬件双向聚合 CA_n8A-n41A 及 CA_n8A-n41C。" };
+  }
   if (s.size === 2 && hasN78 && hasN3) {
     return {
       tone: "emerald",
@@ -537,22 +646,25 @@ function summarizeCustomBandSelection(bands: string[]): {
       text: "支持硬件真跨频聚合 CA_n28A-n78A (130MHz) 及 CA_n28A-n78C (230MHz 3CC)。",
     };
   }
-  if (s.size >= 5) {
+  if (s.size >= 7) {
     return {
       tone: "slate",
       badge: "全频段 2CC~4CC",
       shortSummary: "全频段自动调度 (2CC~4CC)",
-      text: "开放全部 5G 频段，由基站和 CA-203 引擎按实时信号强度与负载全自动优选 2CC/3CC/4CC 聚合。",
+      text: "开放全部 5G 频段，由基站和 CA-232 引擎按实时信号强度与负载全自动优选 2CC/3CC/4CC 聚合。",
     };
   }
-  // Multi-band (3-4 bands): detect active hardware CA capabilities inside the subset
+  // Multi-band (3-6 bands): detect active hardware CA capabilities inside the subset
   const hwCaps: string[] = [];
   if (hasN28 && hasN41 && hasN79) hwCaps.push("n28+n41+n79 (290M 3CC)");
   if (hasN41 && hasN79) hwCaps.push("n41+n79 (260M 3CC)");
   if (hasN28 && hasN41) hwCaps.push("n41+n28 (190M 3CC)");
+  if (hasN41 && hasN8) hwCaps.push("n41+n8 (170M 3CC)");
   if (hasN41) hwCaps.push("n41+n41 (160M)");
+  if (hasN78 && hasN1) hwCaps.push("n78+n1 (220M 3CC)");
   if (hasN78 && hasN3) hwCaps.push("n78+n3 (240M 3CC)");
   if (hasN78 && hasN28) hwCaps.push("n78+n28 (230M 3CC)");
+  if (hasN78 && hasN8) hwCaps.push("n78+n8 (210M 3CC)");
   if (hasN78) hwCaps.push("n78 2CC~4CC");
   const labelList = Array.from(s).map((x) => x.toLowerCase()).join(" + ");
   if (hwCaps.length > 0) {
@@ -989,7 +1101,7 @@ export function CellScannerCaView({
   }, [cells, bandFilter]);
 
   const isCustomBandRestricted =
-    modem.nrBandsLocked.length > 0 && modem.nrBandsLocked.length < 5;
+    modem.nrBandsLocked.length > 0 && modem.nrBandsLocked.length < 7;
   const customBandHint = summarizeCustomBandSelection(selectedBands);
   const arfcnPreviewText = describeArfcnInput(lockArfcn);
   const isMainlandCn = (modem.mccmnc || "").startsWith("460");
@@ -1344,7 +1456,7 @@ export function CellScannerCaView({
                 硬件真多载波聚合方案（2CC / 3CC / 4CC 并发提速）
               </h4>
               <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10.5px] font-extrabold text-indigo-700">
-                CA-203 + MML1 多基带满血引擎已启用
+                FullBand + CA-232 双基带满血引擎已启用
               </span>
             </div>
           </div>

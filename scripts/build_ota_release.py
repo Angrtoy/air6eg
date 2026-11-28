@@ -343,8 +343,9 @@ def main() -> None:
                 "( sleep 1; /etc/init.d/usb.init restart || true; "
                 "if ! /usr/lib/air6-nr/n41_native_runner verify-normal /data/air6-nr/current >/dev/null 2>&1; then "
                 "if ! /usr/lib/air6-nr/n41_native_runner upgrade-ca /data/air6-nr/current >/dev/null 2>&1; then "
-                "_bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true); rmdir /tmp/air6-nr-attempted 2>/dev/null || true; [ -n \"$_bid\" ] && rm -f \"/data/air6-nr/$_bid/completed\"; fi; fi; "
+                "_bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true); rmdir /tmp/air6-nr-attempted 2>/dev/null || true; rm -f /data/air6-nr/.modem_nv_provisioned_v5; [ -n \"$_bid\" ] && rm -f \"/data/air6-nr/$_bid/completed\"; _need_nr_run=1; fi; fi; "
                 "[ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true; "
+                "[ \"${_need_nr_run:-0}\" = \"1\" ] && [ -x /usr/lib/air6-nr/start.sh ] && /usr/lib/air6-nr/start.sh >/dev/null 2>&1 & "
                 "if [ -f /proc/mtketh/sgmii_phy_id ] && ! grep -Eq '0x[1-9a-fA-F]' /proc/mtketh/sgmii_phy_id 2>/dev/null; then "
                 "echo 1 > /data/.cold_eth_reprobe; [ -f /data/slot_b_fail_count ] && echo 0 > /data/slot_b_fail_count; sync; sleep 2; /sbin/reboot; fi ) </dev/null >/dev/null 2>&1 &\n"
             ).encode("utf-8")
