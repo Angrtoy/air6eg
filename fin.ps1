@@ -10,34 +10,35 @@ try {
 } catch {}
 
 $ShCode = @"
-set -- /tmp/_ramroot_*
-RR=`$1
-set -- /tmp/_stage_ov_*
-SOV=`$1
-set -- /tmp/_stage_data_*
-SDA=`$1
-set -- /tmp/_golden_misc_*.raw
-MSC=`$1
-if [ ! -x "`$RR/busybox" ] || [ ! -d "`$SOV" ] || [ ! -d "`$SDA" ] || [ ! -f "`$MSC" ]; then
+RR=""
+for d in /tmp/_ramroot_*; do
+    if [ -x "`$d/busybox" ] && [ -e "`$d/libpam.so.0" ]; then RR="`$d"; fi
+done
+[ -z "`$RR" ] && for d in /tmp/_ramroot_*; do [ -x "`$d/busybox" ] && RR="`$d"; done
+SOV=""; for d in /tmp/_stage_ov_*; do [ -d "`$d/upper" ] && SOV="`$d"; done
+SDA=""; for d in /tmp/_stage_data_*; do [ -f "`$d/NL06_001_patched" ] && SDA="`$d"; done
+MSC=""; for f in /tmp/_golden_misc_*.raw; do [ -f "`$f" ] && MSC="`$f"; done
+echo "Found: RR=`$RR SOV=`$SOV SDA=`$SDA MSC=`$MSC"
+if [ -z "`$RR" ] || [ -z "`$SOV" ] || [ -z "`$SDA" ] || [ -z "`$MSC" ]; then
     echo NEED_FULL_FLASH
     exit 42
 fi
-BB="`$RR/libc.so --library-path `$RR `$RR/busybox"
-MKE="`$RR/libc.so --library-path `$RR `$RR/mke2fs"
+BB="`$RR/libc.so --library-path `$RR:/usr/lib:/lib `$RR/busybox"
+MKE="`$RR/libc.so --library-path `$RR:/usr/lib:/lib `$RR/mke2fs"
 read P43S < /sys/class/block/mmcblk0p43/size
 WBLK=`$(( (P43S - 524288) / 8 ))
 `$BB mknod /dev/loop6 b 7 6 2>/dev/null || true
 `$BB losetup -d /dev/loop6 2>/dev/null || true
 `$BB losetup -o 268435456 /dev/loop6 /dev/mmcblk0p43 || exit 11
 `$MKE -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L rootfs_data -d "`$SOV" /dev/loop6 "`$WBLK" || exit 12
-echo "[OK] 2.6GB /overlay 写入成功"
+echo "[OK] 2.6GB /overlay written"
 `$BB losetup -d /dev/loop6 2>/dev/null || true
 `$BB losetup /dev/loop6 /dev/mmcblk0p43 || exit 13
 `$MKE -t ext4 -F -F -q -b 4096 -O ^orphan_file -E nodiscard -L user_data -d "`$SDA" /dev/loop6 65536 || exit 14
-echo "[OK] 256MB /data 写入成功"
+echo "[OK] 256MB /data written"
 `$BB losetup -d /dev/loop6 2>/dev/null || true
 `$BB dd if="`$MSC" of=/dev/mmcblk0p1 bs=524288 conv=fsync || exit 15
-echo "[OK] misc 引导分区写入成功，正在自动硬重启 ..."
+echo "[OK] misc written -> REBOOTING NOW!"
 `$BB sync
 `$BB sleep 1
 `$BB reboot -f
