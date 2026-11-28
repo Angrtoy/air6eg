@@ -285,7 +285,7 @@ def main() -> None:
             post_sh = (
                 "#!/bin/sh\n"
                 "exec </dev/null >/dev/null 2>&1\n"
-                "rm -rf /var/run/.air6_vlt/.stamp /tmp/air6_*_cache.json /tmp/air6_sig_fast.json /etc/config/wireless_applied\n"
+                "rm -rf /var/run/.air6_vlt/.stamp /tmp/air6_*_cache.json /tmp/air6_cell_scan_cache.json /tmp/air6_modem_cache.json /tmp/air6_sig_fast.json /etc/config/wireless_applied\n"
                 "/usr/libexec/air6-ota-core verify-hw || true\n"
                 "for _bsvc in luci-clientsd nlbwmon qos; do\n"
                 "    rm -f /overlay/upper/etc/rc.d/*\"$_bsvc\"* /etc/rc.d/*\"$_bsvc\"* 2>/dev/null || true\n"
@@ -345,7 +345,7 @@ def main() -> None:
                 "if ! /usr/lib/air6-nr/n41_native_runner upgrade-ca /data/air6-nr/current >/dev/null 2>&1; then "
                 "_bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true); rmdir /tmp/air6-nr-attempted 2>/dev/null || true; rm -f /data/air6-nr/.modem_nv_provisioned_v5; [ -n \"$_bid\" ] && rm -f \"/data/air6-nr/$_bid/completed\"; _need_nr_run=1; fi; fi; "
                 "[ -x /etc/init.d/air6-netwatch ] && /etc/init.d/air6-netwatch restart || true; "
-                "[ \"${_need_nr_run:-0}\" = \"1\" ] && [ -x /usr/lib/air6-nr/start.sh ] && /usr/lib/air6-nr/start.sh >/dev/null 2>&1 & "
+                "[ \"${_need_nr_run:-0}\" = \"1\" ] && [ -x /usr/lib/air6-nr/start.sh ] && AIR6_RUN_SUFFIX=\"-ota$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 1)\" /usr/lib/air6-nr/start.sh >/dev/null 2>&1 & "
                 "if [ -f /proc/mtketh/sgmii_phy_id ] && ! grep -Eq '0x[1-9a-fA-F]' /proc/mtketh/sgmii_phy_id 2>/dev/null; then "
                 "echo 1 > /data/.cold_eth_reprobe; [ -f /data/slot_b_fail_count ] && echo 0 > /data/slot_b_fail_count; sync; sleep 2; /sbin/reboot; fi ) </dev/null >/dev/null 2>&1 &\n"
             ).encode("utf-8")

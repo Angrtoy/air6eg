@@ -1,7 +1,7 @@
 {
-  "version": "2.6.5",
-  "buildCode": 2026112801,
-  "releasedAt": "2026-11-28",
-  "title": "AirOS Pro v2.6.5 5G八频+4G六频全频段满血扩频 (n1/n8/B3/B28) 与 CA-232 引擎版",
+  "version": "2.6.6",
+  "buildCode": 2026112901,
+  "releasedAt": "2026-11-29",
+  "title": "AirOS Pro v2.6.6 全频段 n1/n8 热更干净重载与频段掩码自愈修复版",
   "channel": "stable"
 }

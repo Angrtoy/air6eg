@@ -750,7 +750,7 @@ local function collect_modem_cached(force)
 	local total_bw = 0
 	for line in edmf:gmatch("[^\r\n]+") do
 		local role_raw, rest = line:match('%+EDMFAPP:%s*6,4,"([^"]+)",(.+)$')
-		if role_raw and rest then
+		if role_raw and rest and role_raw:find("NR", 1, true) then
 			local fields = {}
 			for tok in rest:gmatch("[^,]+") do
 				fields[#fields + 1] = trim(tok)
@@ -4143,16 +4143,39 @@ local function resolve_cell_spectrum(act_num, band_hint, arfcn_num, bw_code)
 	if act == 7 then
 		local lte_b = b
 		local freq = 0.0
-		if lte_b <= 0 then
-			if a >= 0 and a <= 599 then lte_b = 1; freq = 2110 + 0.1 * a
-			elseif a >= 1200 and a <= 1949 then lte_b = 3; freq = 1805 + 0.1 * (a - 1200)
-			elseif a >= 2400 and a <= 2649 then lte_b = 5; freq = 869 + 0.1 * (a - 2400)
-			elseif a >= 3450 and a <= 3799 then lte_b = 8; freq = 925 + 0.1 * (a - 3450)
-			elseif a >= 36200 and a <= 36349 then lte_b = 34; freq = 2010 + 0.1 * (a - 36200)
-			elseif a >= 38250 and a <= 38649 then lte_b = 39; freq = 1880 + 0.1 * (a - 38250)
-			elseif a >= 38650 and a <= 39649 then lte_b = 40; freq = 2300 + 0.1 * (a - 38650)
-			elseif a >= 39650 and a <= 41589 then lte_b = 41; freq = 2496 + 0.1 * (a - 39650)
-			else lte_b = 41; freq = 2600.0 end
+		if a >= 0 and a <= 599 then
+			if lte_b <= 0 then lte_b = 1 end
+			freq = 2110 + 0.1 * a
+		elseif a >= 1200 and a <= 1949 then
+			if lte_b <= 0 then lte_b = 3 end
+			freq = 1805 + 0.1 * (a - 1200)
+		elseif a >= 2400 and a <= 2649 then
+			if lte_b <= 0 then lte_b = 5 end
+			freq = 869 + 0.1 * (a - 2400)
+		elseif a >= 3450 and a <= 3799 then
+			if lte_b <= 0 then lte_b = 8 end
+			freq = 925 + 0.1 * (a - 3450)
+		elseif a >= 9210 and a <= 9659 then
+			if lte_b <= 0 then lte_b = 28 end
+			freq = 758 + 0.1 * (a - 9210)
+		elseif a >= 36200 and a <= 36349 then
+			if lte_b <= 0 then lte_b = 34 end
+			freq = 2010 + 0.1 * (a - 36200)
+		elseif a >= 38250 and a <= 38649 then
+			if lte_b <= 0 then lte_b = 39 end
+			freq = 1880 + 0.1 * (a - 38250)
+		elseif a >= 38650 and a <= 39649 then
+			if lte_b <= 0 then lte_b = 40 end
+			freq = 2300 + 0.1 * (a - 38650)
+		elseif a >= 39650 and a <= 41589 then
+			if lte_b <= 0 then lte_b = 41 end
+			freq = 2496 + 0.1 * (a - 39650)
+		elseif a >= 41590 and a <= 43589 then
+			if lte_b <= 0 then lte_b = 42 end
+			freq = 3400 + 0.1 * (a - 41590)
+		else
+			if lte_b <= 0 then lte_b = 41 end
+			freq = 2600.0
 		end
 		return {
 			rat = "4G LTE",
@@ -4335,6 +4358,8 @@ local function sample_live_cells_once(source_label)
 		local role_raw, rest = line:match('%+EDMFAPP:%s*6,4,"([^"]+)",(.+)$')
 		if role_raw and rest then
 			local f = split_csv_preserve_empty(rest)
+			local is_lte_role = (role_raw:find("LTE", 1, true) ~= nil)
+			local cc_act = is_lte_role and 7 or 11
 			local is_pcc = role_raw:find("PCC", 1, true) ~= nil
 			local bn, pn, an, bwc, scc_st
 			if is_pcc then
@@ -4355,6 +4380,7 @@ local function sample_live_cells_once(source_label)
 				local rtag = is_pcc and "PCC" or ("SCC" .. tostring(scc_i))
 				local sig10 = edmf10_sig[trim(role_raw)] or {}
 				active_by_key[tostring(an) .. ":" .. tostring(pn)] = {
+					act = cc_act,
 					role = rtag,
 					bandNum = bn,
 					bwCode = bwc,
@@ -4363,7 +4389,7 @@ local function sample_live_cells_once(source_label)
 					isServing = is_pcc,
 					isScc = not is_pcc,
 				}
-				if is_pcc then
+				if is_pcc and cc_act == 11 then
 					pcc_arfcn = an
 					pcc_pci = pn
 				end
@@ -4472,13 +4498,14 @@ local function sample_live_cells_once(source_label)
 			local a_str, p_str = k:match("^(%d+):(%d+)$")
 			local an = tonumber(a_str) or 0
 			local pn = tonumber(p_str) or 0
-			local spec = resolve_cell_spectrum(11, act_info.bandNum, an, act_info.bwCode)
+			local cc_act = act_info.act or 11
+			local spec = resolve_cell_spectrum(cc_act, act_info.bandNum, an, act_info.bwCode)
 			local cell_hex = (act_info.isServing and is_valid_hex_field(serv_cell_hex)) and serv_cell_hex:upper() or ""
 			local tac_hex = (act_info.isServing and is_valid_hex_field(serv_tac_hex)) and serv_tac_hex:upper() or ""
 			local cid_num = (cell_hex ~= "") and parse_hex_u53(cell_hex) or nil
 			found[k] = {
 				key = k,
-				act = 11,
+				act = cc_act,
 				rat = spec.rat,
 				band = spec.band,
 				bandNum = spec.bandNum,
@@ -4490,7 +4517,7 @@ local function sample_live_cells_once(source_label)
 				arfcn = an,
 				pci = pn,
 				cellHex = cell_hex,
-				gnbId = cid_num and math.floor(cid_num / 16384) or 0,
+				gnbId = (cid_num and cc_act ~= 7) and math.floor(cid_num / 16384) or 0,
 				tacHex = tac_hex,
 				tacDec = (tac_hex ~= "") and (parse_hex_u53(tac_hex) or 0) or 0,
 				plmn = "",
@@ -4914,11 +4941,41 @@ local function ensure_registration_and_wan(sim_ready, radio_on, wait_reg_loops, 
 end
 
 -- Idempotent EPBSEH writer: skips AT+EPBSEH when mask already matches (0 ms RRC interruption!)
--- and waits for full RRC + WAN recovery whenever the mask actually changes.
+-- and self-heals FullBand MD1 RAM tables if an OTA or modem reset left MD1 on 6-band stock mask.
 local function write_epbseh_fullband(want_nr)
-	local resp = at_cmd(string.format('AT+EPBSEH="00000002","00000080","0800008500000300","%s"', want_nr))
+	local function wait_nr_idle(max_loops)
+		for _ = 1, (max_loops or 90) do
+			if not nixio.fs.stat("/tmp/air6-nr-worker.lock") then
+				return true
+			end
+			sleep_ms(500)
+		end
+		return not nixio.fs.stat("/tmp/air6-nr-worker.lock")
+	end
+	local function try_epbseh_once()
+		local r = at_cmd(string.format('AT+EPBSEH="00000002","00000080","0800008500000300","%s"', want_nr))
+		if r:find("ERROR", 1, true) then
+			r = at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', want_nr))
+		end
+		return r
+	end
+
+	wait_nr_idle(90)
+	local resp = try_epbseh_once()
 	if resp:find("ERROR", 1, true) then
-		resp = at_cmd(string.format('AT+EPBSEH="00000002","00000080","0000008100000300","%s"', want_nr))
+		-- Persist desired mask first so start.sh applies it right after FullBand staging
+		os.execute("mkdir -p /etc/air6-ota && chmod 700 /etc/air6-ota")
+		if want_nr == "080000850000010000006000" or want_nr == "080000850000010000007000" then
+			os.remove("/etc/air6-ota/nr_epbseh")
+		else
+			write_file_atomic("/etc/air6-ota/nr_epbseh", want_nr .. "\n")
+		end
+		local v_rc = os.execute("/usr/lib/air6-nr/n41_native_runner verify-normal /data/air6-nr/current >/dev/null 2>&1")
+		if v_rc ~= 0 and v_rc ~= true then
+			os.execute('AIR6_RUN_SUFFIX="-api" /bin/sh /usr/lib/air6-nr/start.sh >/dev/null 2>&1 || true')
+			wait_nr_idle(40)
+		end
+		resp = try_epbseh_once()
 	end
 	if not resp:find("ERROR", 1, true) then
 		os.execute("mkdir -p /etc/air6-ota && chmod 700 /etc/air6-ota")
@@ -4979,8 +5036,11 @@ local function perform_cell_scan(scan_mode)
 	if type(parsed_cache) == "table" and type(parsed_cache.cells) == "table" then
 		for _, item in ipairs(parsed_cache.cells) do
 			if type(item) == "table" and item.arfcn and item.pci ~= nil then
+				local item_act = tonumber(item.act) or 11
+				local item_arfcn = tonumber(item.arfcn) or 0
 				local age = now - (tonumber(item.seenAt) or 0)
-				if age >= 0 and age <= 86400 then
+				-- Purge any legacy LTE EARFCN (<100000) misclassified as 5G NR (act=11)
+				if age >= 0 and age <= 86400 and (item_act == 7 or item_arfcn >= 100000) then
 					local k = tostring(item.arfcn) .. ":" .. tostring(item.pci)
 					item.isServing = false
 					item.isScc = false
@@ -5352,17 +5412,17 @@ function RF_LOCK.apply_band_restriction(req_codes, cur_m)
 				if i < 8 then sleep_ms(650) end
 			end
 			-- If still parked on an excluded band or searching, perform one clean CFUN=4/1 reselection
-			-- Give cold full-band indoor search up to ~15.6s (24 * 650ms) with instant exit on first hit
+			-- Give cold full-band FDD/TDD indoor search up to ~20.8s (32 * 650ms) with instant exit on first hit
 			if not ok_band then
 				at_cmd("AT+CFUN=4")
 				sleep_ms(700)
 				at_cmd("AT+CFUN=1")
-				for i = 1, 24 do
+				for i = 1, 32 do
 					if band_ready_now() then
 						ok_band = true
 						break
 					end
-					if i < 24 then sleep_ms(650) end
+					if i < 32 then sleep_ms(650) end
 				end
 			end
 		end
@@ -5376,9 +5436,14 @@ function RF_LOCK.apply_band_restriction(req_codes, cur_m)
 			wait_for_nr_sa_only(12, 650)
 			ensure_registration_and_wan(true, true, 12, 16)
 			local m_rb = collect_modem_cached(true)
+			local fdd_note = ""
+			if #req_list == 1 and (req_set["N1"] or req_set["N8"]) then
+				fdd_note = "（该位置基站可能仅将 2.1G/900M 用于 4G 或作为 n78/n41 辅载波按需挂载，未广播独立 5G SA 信标）"
+			end
 			return false, true, string.format(
-				"当前运营商周边无所选 5G 频段 (%s) 可用信号，已自动回退至可用频段 (%s) 防止断网",
+				"当前运营商周边无所选独立 5G SA 频段 (%s) 信号%s，已自动回退至可用频段 (%s) 防止断网",
 				table.concat(req_list, "/"),
+				fdd_note,
 				table.concat(m_rb.nrBandsLocked or {}, "/")
 			), m_rb
 		end
@@ -7816,6 +7881,8 @@ elseif action == "system_action" then
 		-- 5. Clear cellular cell/RAT locks (IMEI intentionally untouched to prevent carrier SIM lock!)
 		at_cmd("AT+EMMCHLCK=0")
 		RF_LOCK.clear_cell_uci()
+		os.remove("/etc/air6-ota/nr_epbseh")
+		os.remove(CELL_SCAN_CACHE_PATH)
 		at_cmd("AT+ECASW=1")
 		at_cmd("AT+ERAT=21,128")
 		os.remove("/data/air6-nr/last_imsi")

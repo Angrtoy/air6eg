@@ -343,20 +343,13 @@ fi
 
 # Persistent modem NVRAM provisioning (runs on first boot AND whenever carrier SBP or SIM changes)
 resolve_post_nr_epbseh() {
-    local saved_nr cur_nr
+    local saved_nr
     if [ -f /etc/air6-ota/nr_epbseh ]; then
         saved_nr=$(tr -d ' \t\r\n' </etc/air6-ota/nr_epbseh 2>/dev/null | tr 'A-F' 'a-f')
         if printf '%s' "$saved_nr" | grep -Eq '^[0-9a-f]{8,24}$'; then
             printf '%s' "$saved_nr"
             return 0
         fi
-    fi
-    cur_nr=$(at "AT+EPBSEH?" 5 | sed -n 's/^+EPBSEH: *"[^"]*","[^"]*","[^"]*","\([^"]*\)".*/\1/p' | head -n 1 | tr 'A-F' 'a-f')
-    if [ -n "$cur_nr" ] && [ "$cur_nr" != "080000040000010000006000" ] && [ "$cur_nr" != "080000040000010000007000" ] \
-       && [ "$cur_nr" != "080000850000010000006000" ] && [ "$cur_nr" != "080000850000010000007000" ] \
-       && [ "$sim_changed" != "1" ] && [ "$sbp_changed" != "1" ]; then
-        printf '%s' "$cur_nr"
-        return 0
     fi
     printf '%s' "$target_nr_epbseh"
 }
@@ -414,6 +407,8 @@ else
     mkdir -p "$run"
     rm -rf "$run/native" "$run/native.log"
     ln -sfn "$run/native" "$state/current"
+    ifdown wan >/dev/null 2>&1 || true
+    ql_datacall --data_call_deact 1 >/dev/null 2>&1 || true
     at "AT+COPS=2" 20 >/dev/null
     at "AT+CFUN=0" 30 >/dev/null
     cfun_settled=0
@@ -426,17 +421,60 @@ else
         sleep 1
     done
     apply_rc=1
-    for _try in 1 2; do
+    for _try in 1 2 3; do
         [ ! -f "$run/native/modem_restart_required" ] && rm -rf "$run/native"
-        if "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >/dev/null 2>&1; then
-            apply_rc=0
+        apply_rc=0
+        "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >/dev/null 2>&1 || apply_rc=$?
+        if [ "$apply_rc" = "0" ]; then
             break
         fi
-        apply_rc=$?
         log "apply-rf-off attempt $_try failed (rc=$apply_rc cfun_settled=$cfun_settled)"
-        if [ "$_try" = "1" ]; then
+        if [ "$_try" = "1" ] && [ "$cfun_settled" = "0" ]; then
             at "AT+CFUN=0" 20 >/dev/null
             sleep 2
+            if at "AT+CFUN?" 5 | grep -Eq '^\+CFUN: *0([^0-9]|$)'; then
+                cfun_settled=1
+            fi
+        elif [ "$_try" -lt 3 ]; then
+            log "MD1 RAM dirty or pre-FullBand state detected; reloading clean MD1 via AT+CFUN=1,1"
+            at "AT+EMETACFG=0" 6 >/dev/null || true
+            at "AT+CFUN=1,1" 8 >/dev/null || true
+            _mi=0
+            while [ "$_mi" -lt 25 ]; do
+                sleep 1
+                _mi=$((_mi + 1))
+                [ "$_mi" -ge 6 ] && grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null && break
+            done
+            sleep 3
+            if ! at "AT" 4 | grep -q "OK"; then
+                killall -9 mipc_wan_cli 2>/dev/null || true
+                sleep 1
+            fi
+            wait_sim 35 || true
+            cur_sbp_rl=$(at "AT+EDSBP?" 5 | sed -n 's/^+EDSBP: *\([0-9]*\).*/\1/p')
+            [ -n "$sbp" ] && [ "$sbp" != "0" ] && [ -n "$cur_sbp_rl" ] && [ "$cur_sbp_rl" != "$sbp" ] && at "AT+EDSBP=$sbp" 10 >/dev/null || true
+            ifdown wan >/dev/null 2>&1 || true
+            ql_datacall --data_call_deact 1 >/dev/null 2>&1 || true
+            at "AT+COPS=2" 20 >/dev/null
+            at "AT+CFUN=0" 30 >/dev/null
+            cfun_settled=0
+            for _cf in 1 2 3 4 5 6; do
+                if at "AT+CFUN?" 5 | grep -Eq '^\+CFUN: *0([^0-9]|$)'; then
+                    cfun_settled=1
+                    break
+                fi
+                [ "$_cf" = "3" ] && at "AT+CFUN=0" 20 >/dev/null
+                sleep 1
+            done
+            rm -rf "$run/native"
+            apply_rc=0
+            "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >/dev/null 2>&1 || apply_rc=$?
+            if [ "$apply_rc" = "0" ]; then
+                log "apply-rf-off succeeded after clean MD1 reload"
+                break
+            fi
+            log "apply-rf-off after clean MD1 reload failed (rc=$apply_rc cfun_settled=$cfun_settled)"
+            break
         fi
     done
     if [ "$apply_rc" != "0" ]; then
@@ -452,6 +490,8 @@ else
     at "AT+CFUN=1" 30 >/dev/null
     wait_sim 30 || true
     at "AT+COPS=2" 20 >/dev/null
+    at 'AT+ECASW=1' 5 >/dev/null
+    at 'AT+ECAINFO=1' 5 >/dev/null
     post_nr_epbseh=$(resolve_post_nr_epbseh)
     if ! at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$post_nr_epbseh\"" 10 | grep -q "OK"; then
         at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$target_nr_epbseh\"" 10 >/dev/null || true

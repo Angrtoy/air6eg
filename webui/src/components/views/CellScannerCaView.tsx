@@ -1100,11 +1100,12 @@ export function CellScannerCaView({
     return cells.filter((c) => c.band === bandFilter);
   }, [cells, bandFilter]);
 
+  const isMainlandCn = (modem.mccmnc || "").startsWith("460");
+  const fullBandCount = isMainlandCn ? 7 : 8;
   const isCustomBandRestricted =
-    modem.nrBandsLocked.length > 0 && modem.nrBandsLocked.length < 7;
+    modem.nrBandsLocked.length > 0 && modem.nrBandsLocked.length < fullBandCount;
   const customBandHint = summarizeCustomBandSelection(selectedBands);
   const arfcnPreviewText = describeArfcnInput(lockArfcn);
-  const isMainlandCn = (modem.mccmnc || "").startsWith("460");
 
   const weakScc = useMemo(() => {
     const sccs = modem.carriers.slice(1);
@@ -1725,22 +1726,37 @@ export function CellScannerCaView({
             </span>
           </div>
 
-          <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-4">
             {NR_BAND_ITEMS.map((item) => {
               const checked = selectedBands.includes(item.code);
               const isN77CnWarn = isMainlandCn && item.code === "N77";
               const liveCount = scannedBandCounts.get(item.code) || 0;
+              const bandEnabledInModem = modem.nrBandsLocked
+                .map((x) => x.toUpperCase())
+                .includes(item.code);
+              const campedOtherBand =
+                Boolean(modem.band && modem.band !== "--") &&
+                modem.band.toUpperCase() !== item.code;
               return (
                 <button
                   key={item.code}
                   type="button"
                   onClick={() => {
                     setBandsDirty(true);
-                    setSelectedBands((prev) =>
-                      prev.includes(item.code)
+                    setSelectedBands((prev) => {
+                      const willRemove = prev.includes(item.code);
+                      if (
+                        willRemove &&
+                        lockScope !== "none" &&
+                        inferBandCodeFromArfcn(lockArfcn) === item.code
+                      ) {
+                        setCellDirty(true);
+                        setLockScope("none");
+                      }
+                      return willRemove
                         ? prev.filter((x) => x !== item.code)
-                        : [...prev, item.code]
-                    );
+                        : [...prev, item.code];
+                    });
                   }}
                   className={`flex cursor-pointer flex-col justify-between rounded-xl border p-2.5 text-left transition ${
                     checked
@@ -1784,6 +1800,13 @@ export function CellScannerCaView({
                           现场扫到 {liveCount} 个扇区
                         </span>
                       </>
+                    ) : bandEnabledInModem && campedOtherBand ? (
+                      <>
+                        <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                        <span className="text-slate-500">
+                          异频待命 (单锁可探测)
+                        </span>
+                      </>
                     ) : (
                       <span className="text-slate-400">周边暂未扫到</span>
                     )}
@@ -1810,7 +1833,15 @@ export function CellScannerCaView({
               cells.length > 0 &&
               (scannedBandCounts.get("N41") || 0) === 0 && (
                 <div className="mt-1.5 border-t border-amber-200/70 pt-1.5 text-[11.5px] font-semibold text-amber-800">
-                  现场信号提示：本轮扫描暂未在当前位置检测到周边 n41 (2.6GHz) 扇区（常见于室分仅部署 n28/n79 或 2.6GHz 穿墙衰减较大）。若强锁单频 n41 无法入网，系统将在约 16 秒后自动回退原频段以防断网；建议将设备挪至窗边再测，或保持 n28 + n79 / 自动全频段。
+                  现场信号提示：本轮扫描暂未在当前位置检测到周边 n41 (2.6GHz) 扇区（常见于室分仅部署 n28/n79 或 2.6GHz 穿墙衰减较大）。若强锁单频 n41 无法入网，系统将在约 20 秒后自动回退原频段以防断网；建议将设备挪至窗边再测，或保持 n28 + n79 / 自动全频段。
+                </div>
+              )}
+            {selectedBands.length === 1 &&
+              (selectedBands[0].toUpperCase() === "N1" ||
+                selectedBands[0].toUpperCase() === "N8") &&
+              (scannedBandCounts.get(selectedBands[0].toUpperCase()) || 0) === 0 && (
+                <div className="mt-1.5 border-t border-indigo-200/70 pt-1.5 text-[11.5px] font-semibold text-indigo-800">
+                  异频实测说明：驻留在高频百兆主载波 (n78/n41) 时，基站按 3GPP 省电策略默认不开启低优先级 FDD 异频测量间隙；点击下方应用单锁后，基带将直接调谐射频全频段盲扫 {selectedBands[0].toLowerCase()} 独立 SA 信标（若当地基站仅将该频段用于 4G 或仅作辅载波，约 20 秒后将无损自动回退）。
                 </div>
               )}
           </div>
