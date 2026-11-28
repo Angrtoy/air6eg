@@ -196,7 +196,25 @@ try {
 Remove-Item -Force $SeedTar -ErrorAction SilentlyContinue
 Write-Host ("  [OK] {0,-18} ({1,6:N2} MiB | 含完整 AirOS Pro + 512MB /data 自部署种子)" -f "userdata_init.img", ((Get-Item $UdImg).Length / 1MB)) -ForegroundColor Green
 
-Copy-Item -Force (Join-Path $RepoDir "tools\brom\DA_BR_patched.bin") (Join-Path $DaDir "DA_BR.bin")
+$ExpectedDaSha = "0132ccc01451233a462e8e5957112b3272f359a11ab6f12b17e22ccdb15df81d"
+$SrcDa = Join-Path $RepoDir "tools\brom\DA_BR_patched.bin"
+$DaOut = Join-Path $DaDir "DA_BR.bin"
+Copy-Item -Force $SrcDa $DaOut
+$daFs = [IO.File]::OpenRead($DaOut)
+try {
+    $gotDaSha = ([BitConverter]::ToString($ShaAlg.ComputeHash($daFs)) -replace '-', '').ToLowerInvariant()
+} finally { $daFs.Close() }
+if ($gotDaSha -ne $ExpectedDaSha) {
+    $CurlExe = if (Test-Path "$WinDir\Sysnative\curl.exe") { "$WinDir\Sysnative\curl.exe" } elseif (Test-Path "$WinDir\System32\curl.exe") { "$WinDir\System32\curl.exe" } else { "curl.exe" }
+    & $CurlExe -fsSL --connect-timeout 8 --max-time 25 "https://gitee.com/macyuo/air6eg/raw/main/tools/brom/DA_BR_patched.bin" -o $DaOut 2>$null
+    $daFs2 = [IO.File]::OpenRead($DaOut)
+    try {
+        $gotDaSha = ([BitConverter]::ToString($ShaAlg.ComputeHash($daFs2)) -replace '-', '').ToLowerInvariant()
+    } finally { $daFs2.Close() }
+    if ($gotDaSha -ne $ExpectedDaSha) {
+        throw "DA_BR.bin 协议兼容层 SHA-256 校验不匹配 ($gotDaSha)！请运行 win.ps1 拉取最新版本。"
+    }
+}
 Copy-Item -Force (Join-Path $RepoDir "tools\brom\preloader.bin") (Join-Path $OutDir "preloader.bin")
 Copy-Item -Force (Join-Path $RepoDir "tools\spft\flash.xml") (Join-Path $DaDir "flash.xml")
 Copy-Item -Force (Join-Path $RepoDir "tools\spft\flash.xsd") (Join-Path $DaDir "flash.xsd")

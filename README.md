@@ -59,8 +59,8 @@ curl.exe -fL -H "Accept:application/vnd.github.raw" https://api.github.com/repos
 1. **一键生成 `C:\Air6_SP_Flash` 标准线刷包**：
    - 下载解压后直接双击 **`一键生成SP线刷包_Windows双击运行.bat`**（或在 PowerShell 运行上方单行命令并在末尾加上 `-Spft`）。
 2. **加载并一步刷入**：
-   - 打开 **SP Flash Tool V6.2420+** (`flash_tool.exe`；若用旧版 V6 提示 `LIB DA not match`，在 `Option -> Option -> General` 取消勾选 `Check LIB DA match` 与 `Storage Life Cycle Check`，生成脚本已自动为您预写注册表关闭该项)；
-   - 第一行 `Download-XML` 选择自动弹窗定位的 **`C:\Air6_SP_Flash\download_agent\flash.xml`**；
+   - 打开 **SP Flash Tool V6** (`flash_tool.exe`，全系列 `V6.21xx ~ V6.2448` 均已原生兼容 `CMD:SET-RUNTIME-PARAMETER` `v1.0/v1.1`；若提示 `LIB DA not match`，在 `Option -> Option -> General` 取消勾选 `Check LIB DA match` 与 `Storage Life Cycle Check`，生成脚本已自动预写注册表关闭该项)；
+   - 第一行 `Download-XML` 选择自动弹窗定位的 **`C:\Air6_SP_Flash\download_agent\flash.xml`**（*注：若此前用旧包报过 `Unsupported command.`，运行 `curl.exe -fL https://gitee.com/macyuo/air6eg/raw/main/tools/brom/DA_BR_patched.bin -o C:\Air6_SP_Flash\download_agent\DA_BR.bin` 秒级覆盖后，重新在 `Download-XML` 选一次 `flash.xml` 即可刷新内存缓存*）；
    - 保持默认 **`Download Only`**（**严禁选 `Format All`！**）-> 点击左上角 **`Download`**；
    - **同时拔掉 Air6 的 12V 电源线与背面 USB-A 线静置 5 秒断残电 -> 插好背面 USB-A 双公头数据线 -> 卡针顶住底部 `RESET` 小孔插上 12V 电源 3 秒松开**，弹出绿色对勾 `√` 后拔掉 USB-A 线重插电开机即一步完成！
 

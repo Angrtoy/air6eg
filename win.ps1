@@ -98,6 +98,50 @@ function Test-RepoChecksumsAll([string]$Dir) {
 }
 
 $Ready = $false
+$ExpectedDaSha = "0132ccc01451233a462e8e5957112b3272f359a11ab6f12b17e22ccdb15df81d"
+
+function Get-FileSha256Hex([string]$Path) {
+    if (-not (Test-Path $Path)) { return "" }
+    $s = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [IO.File]::OpenRead($Path)
+    try {
+        return ([BitConverter]::ToString($s.ComputeHash($fs)) -replace '-', '').ToLowerInvariant()
+    } finally { $fs.Close() }
+}
+
+# Instant hotfix for any existing C:\Air6_SP_Flash / D:\Air6_SP_Flash directory on this PC
+$PatchedSpftFlashXml = ""
+foreach ($spCand in @("C:\Air6_SP_Flash", "D:\Air6_SP_Flash", "E:\Air6_SP_Flash", (Join-Path $SafePublic "Air6_SP_Flash"))) {
+    $spXml = Join-Path $spCand "download_agent\flash.xml"
+    $spDa  = Join-Path $spCand "download_agent\DA_BR.bin"
+    if (Test-Path $spXml) {
+        if ((Get-FileSha256Hex $spDa) -ne $ExpectedDaSha) {
+            Write-Host "`n-> 检测到现有 SP 线刷目录 ($spCand)，正在秒级更新 V6 协议兼容版 DA_BR.bin ..." -ForegroundColor Yellow
+            [void](Fetch-SmallFile "tools/brom/DA_BR_patched.bin" $spDa)
+            [void](Fetch-SmallFile "tools/spft/flash.xml" $spXml)
+            [void](Fetch-SmallFile "tools/spft/flash.xsd" (Join-Path $spCand "download_agent\flash.xsd"))
+            [void](Fetch-SmallFile "tools/spft/MT6990_AirOS_scatter.xml" (Join-Path $spCand "MT6990_AirOS_scatter.xml"))
+        }
+        if (((Get-FileSha256Hex $spDa) -eq $ExpectedDaSha) -and (Test-Path (Join-Path $spCand "rootfs.img")) -and (Test-Path (Join-Path $spCand "userdata_init.img"))) {
+            Write-Host "[OK] SP 线刷引导代理已修复就绪: $spDa" -ForegroundColor Green
+            $PatchedSpftFlashXml = $spXml
+        }
+    }
+}
+
+if (($args -contains "-Spft") -and (-not ($args -contains "-Force")) -and $PatchedSpftFlashXml) {
+    Write-Host "`n====================================================================" -ForegroundColor Green
+    Write-Host " [秒级修复完成] 无需重下镜像！SP Flash Tool V6 线刷包已热更就绪！" -ForegroundColor Green
+    Write-Host " 1. 若 SP Flash Tool V6 正打开着，请点击 Download-XML 右侧 Choose" -ForegroundColor Cyan
+    Write-Host "    重新选一次以下文件（刷新软件内存缓存的旧 DA）：" -ForegroundColor Cyan
+    Write-Host "      $PatchedSpftFlashXml" -ForegroundColor Yellow
+    Write-Host " 2. 保持【Download Only】模式 -> 点击左上角绿色【Download】" -ForegroundColor Cyan
+    Write-Host " 3. 同时拔掉 12V 电源和背面 USB-A 线等 5 秒 -> 插好背面 USB-A 线 ->" -ForegroundColor Cyan
+    Write-Host "    卡针顶住底部 RESET 小孔插 12V 电源 3 秒松开，即可一次走完绿勾！" -ForegroundColor Cyan
+    Write-Host "====================================================================" -ForegroundColor Green
+    try { Start-Process explorer.exe -ArgumentList "/select,`"$PatchedSpftFlashXml`"" } catch {}
+    exit 0
+}
 
 # Fast path: if local images already exist (from prior ZIP or git clone), sync latest scripts in ~1s!
 if ((Test-Path (Join-Path $DestDir "images\md1img.img.gz")) -and (Test-Path (Join-Path $DestDir "overlay\overlay_upper.tar.gz.part.00"))) {

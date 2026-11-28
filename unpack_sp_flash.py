@@ -136,7 +136,10 @@ def main() -> None:
             uf.write(b"\x00" * (4096 - (cur % 4096)))
     print(f"  [OK] userdata_init.img  ({ud_p.stat().st_size / 1048576:6.2f} MiB)")
 
+    expected_da_sha = "0132ccc01451233a462e8e5957112b3272f359a11ab6f12b17e22ccdb15df81d"
     shutil.copy2(REPO_DIR / "tools/brom/DA_BR_patched.bin", da_dir / "DA_BR.bin")
+    if sha256_file(da_dir / "DA_BR.bin") != expected_da_sha:
+        raise RuntimeError("DA_BR.bin SHA-256 校验失败，请先 git pull 更新最新仓库！")
     shutil.copy2(REPO_DIR / "tools/brom/preloader.bin", out_dir / "preloader.bin")
     shutil.copy2(REPO_DIR / "tools/spft/flash.xml", da_dir / "flash.xml")
     shutil.copy2(REPO_DIR / "tools/spft/flash.xsd", da_dir / "flash.xsd")
