@@ -326,25 +326,25 @@
         "mmcblk0p39"
       ],
       "raw_size": 134217728,
-      "raw_sha256": "564984096c7edf9e8e1d2c9bfd1d35e143290267f00e9301fca1df8a0b0f02ef",
-      "gz_size": 98523317,
-      "gz_sha256": "ac588e0a29efa0a04a49f58b2466f2ac956d2fddbc035a8b0c99d7f1921648b9",
+      "raw_sha256": "1e2c2059d305a588ca75372040b06a7b217fe83c1395278f452dd55045dccd9b",
+      "gz_size": 98522947,
+      "gz_sha256": "cc97b4aaedee4955452a0dfe1e3a8aa0561f4506102d85023776fd665ed3f030",
       "chunked": true,
       "files": [
         {
           "path": "images/rootfs.img.gz.part.00",
           "size": 39845888,
-          "sha256": "0801ac3c9e188ed3692a3356cfe4437699a383178ed5feae2049065f7ba0bad7"
+          "sha256": "1f308b6e12351979f7349938abe8e22d0b29d237ea7f4def1a266fb0f1f7fa02"
         },
         {
           "path": "images/rootfs.img.gz.part.01",
           "size": 39845888,
-          "sha256": "c0ccce9435caf47fdfe0ca8c337a0d66859b353d72447b6db0717b39a0e93d40"
+          "sha256": "6292158bb01a0e09b1d0f6fea94d2f10401a09491555065aa08dd7e3f91d4875"
         },
         {
           "path": "images/rootfs.img.gz.part.02",
-          "size": 18831541,
-          "sha256": "c5b3cce62c6741f53f1a5d26aade6c88b3afa05dd34a130d3271313a7aec437e"
+          "size": 18831171,
+          "sha256": "dd9fe4bfdc562ffb58cedace5acd84701fbff8ffed565b43e6af9e0bdee8737b"
         }
       ],
       "description": "OpenWrt 23.05.0 SquashFS rootfs v202409231234 (Ethernet switch + Wi-Fi 7 + BBR)"

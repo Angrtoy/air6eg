@@ -52,7 +52,19 @@ curl.exe -fL -H "Accept:application/vnd.github.raw" https://api.github.com/repos
 
 > **提示**：已下载过刷机包的电脑再次执行上述命令会自动秒级校验增量更新，**无需重复下载 210 MB 镜像**；手动解压 ZIP 的用户直接双击目录内的 **`一键刷机_Windows双击运行.bat`**（或 `flash_windows.bat`）即可！
 
-### 方法 A2：macOS / Linux（或已安装 Git + Python 3 的电脑）一行命令远程刷入
+### 方法 A2：日版软银原厂未改机 / 变砖救砖 —— SP Flash Tool V6 (`USB-A` 口) 一步线刷
+
+如果是**纯日版原厂未解锁机器**或**变砖不开机**，本仓库已内置完整的 **联发科官方 SP Flash Tool V6 标准线刷包生成器**（免装 Python / 免装 Git，自动输出到 `C:\Air6_SP_Flash` 纯英文路径防中文报错，硬件级锁定 `PROTECTED` 保护原机 `IMEI / 5G 校准 / MAC` 不被覆盖，开机自动展开完整 `512 MB /data + 2.4 GB AirOS Pro`）：
+
+1. **一键生成 `C:\Air6_SP_Flash` 标准线刷包**：
+   - 下载解压后直接双击 **`一键生成SP线刷包_Windows双击运行.bat`**（或在 PowerShell 运行上方单行命令并在末尾加上 `-Spft`）。
+2. **加载并一步刷入**：
+   - 打开 **SP Flash Tool V6.2420+** (`flash_tool.exe`；若用旧版 V6 提示 `LIB DA not match`，在 `Option -> Option -> General` 取消勾选 `Check LIB DA match` 与 `Storage Life Cycle Check`，生成脚本已自动为您预写注册表关闭该项)；
+   - 第一行 `Download-XML` 选择自动弹窗定位的 **`C:\Air6_SP_Flash\download_agent\flash.xml`**；
+   - 保持默认 **`Download Only`**（**严禁选 `Format All`！**）-> 点击左上角 **`Download`**；
+   - **同时拔掉 Air6 的 12V 电源线与背面 USB-A 线静置 5 秒断残电 -> 插好背面 USB-A 双公头数据线 -> 卡针顶住底部 `RESET` 小孔插上 12V 电源 3 秒松开**，弹出绿色对勾 `√` 后拔掉 USB-A 线重插电开机即一步完成！
+
+### 方法 A3：macOS / Linux（或已安装 Git + Python 3 的电脑）一行命令远程刷入
 
 电脑通过网线（或背面 USB-A 线）连接待刷的 Air6（无需手动查 IP，脚本自动扫描全网段网关并识别 Air6）：
 

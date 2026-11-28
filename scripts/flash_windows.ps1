@@ -1,8 +1,14 @@
 ﻿param(
     [string]$TargetIp = "",
     [int]$Port = 0,
-    [switch]$NoReboot
+    [switch]$NoReboot,
+    [switch]$Spft
 )
+
+if ($Spft) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "unpack_sp_flash.ps1")
+    exit $LASTEXITCODE
+}
 
 $ErrorActionPreference = "Continue"
 try {
@@ -452,8 +458,14 @@ while ($null -eq $Conn) {
     if ($null -ne $Conn) { break }
 
     if ((Get-Date) -ge $WaitDeadline) {
-        Write-Host "`n[提示] 暂未自动扫到已开启 SSH 的 Air6 (已扫描: $($CandIps -join ', '))。" -ForegroundColor Yellow
-        $Manual = Read-Host "请检查网线是否插在黄色 LAN 口，直接按回车继续重新扫描，或手动输入路由器 IP"
+        Write-Host "`n[提示] 暂未自动扫到已开启 SSH/ADB 的 Air6 (已扫描: $($CandIps -join ', '))。" -ForegroundColor Yellow
+        Write-Host "  - 若是【已改机 OpenWrt/QWRT】：请插好背面黄色 LAN 网线，直接按回车继续扫描（或手动输入路由器 IP）；" -ForegroundColor Yellow
+        Write-Host "  - 若是【日版软银原厂未改机 / 救砖】：请输入 S 回车，一键生成 C:\Air6_SP_Flash 官方 SP Flash Tool V6 线刷包！" -ForegroundColor Cyan
+        $Manual = Read-Host "请按回车继续扫描 / 输入路由器 IP / 输入 S 生成 SP 线刷包"
+        if ($Manual -and $Manual.Trim().ToUpperInvariant() -eq "S") {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "unpack_sp_flash.ps1")
+            exit $LASTEXITCODE
+        }
         if (-not [string]::IsNullOrWhiteSpace($Manual)) {
             $TargetIp = $Manual.Trim()
         }

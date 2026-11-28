@@ -463,7 +463,7 @@ case "$PKG_DIR" in
     /tmp/*) IS_TMP_PKG=1 ;;
 esac
 
-ROOTFS_EXP_SHA="564984096c7edf9e8e1d2c9bfd1d35e143290267f00e9301fca1df8a0b0f02ef"
+ROOTFS_EXP_SHA="1e2c2059d305a588ca75372040b06a7b217fe83c1395278f452dd55045dccd9b"
 ROOTFS_SIZE=134217728
 
 echo "  -> 正在预解压目标 rootfs 镜像并挂载内置工具链 (兼容无 mkfs.ext4 的原厂/第三方固件) ..."

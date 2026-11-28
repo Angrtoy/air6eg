@@ -107,11 +107,20 @@ if ((Test-Path (Join-Path $DestDir "images\md1img.img.gz")) -and (Test-Path (Joi
         "flash_windows.bat",
         "fin.ps1",
         "scripts/flash_windows.ps1",
+        "scripts/unpack_sp_flash.ps1",
+        "scripts/spft_firstboot_deploy.sh",
         "scripts/flash_unlock.sh",
         "scripts/backup_device.sh",
         "scripts/verify_golden.sh",
         "scripts/flash_remote.py",
-        "tools/airos_pro_ssh_update.air6"
+        "manifest.json",
+        "tools/airos_pro_ssh_update.air6",
+        "tools/brom/DA_BR_patched.bin",
+        "tools/brom/preloader.bin",
+        "tools/spft/MT6990_AirOS_scatter.xml",
+        "tools/spft/flash.xml",
+        "tools/spft/flash.xsd",
+        "tools/spft/spft_seed_hdr.bin.gz"
     )) {
         [void](Fetch-SmallFile $rel (Join-Path $DestDir ($rel -replace '/', '\')))
     }
