@@ -38,7 +38,7 @@
 只需电脑装有 `Python 3` 和 `ssh`（macOS / Linux / Windows 10+ 自带），电脑通过网线或 Wi-Fi 连接待刷的 Air6（假设待刷机当前 IP 为 `192.168.3.1`）：
 
 ```bash
-git clone git@gitee.com:macyuo/air6eg.git
+git clone https://github.com/Angrtoy/air6eg.git
 cd air6eg
 python3 scripts/flash_remote.py 192.168.3.1
 ```
