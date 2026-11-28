@@ -62,6 +62,7 @@ curl.exe -fL -H "Accept:application/vnd.github.raw" https://api.github.com/repos
      - 国内加速镜像：[https://ghfast.top/https://github.com/Angrtoy/air6eg/releases/latest/download/SPFlashTool.zip](https://ghfast.top/https://github.com/Angrtoy/air6eg/releases/latest/download/SPFlashTool.zip)
 2. **加载并一步刷入**：
    - 首次刷机先双击运行 `C:\Air6_SP_Flash\SPFlashTool\Driver.exe` 安装 MTK USB 驱动（若缺 VC 运行库可双击同目录 `VC_redist.x64.exe`）；
+     > **⚠️ Win11 必看提示**：**Win11 下必须关闭「`Windows安全中心 > 设备安全 > 核心隔离详细信息 > 内存完整性`」（关闭后按提示重启一次电脑），否则系统会拦截联发科串口驱动导致无法加载驱动！**
    - 双击打开 **`C:\Air6_SP_Flash\SPFlashTool\SPFlashToolV6.exe`**（版本 **`V6.2124.00.000`**，生成脚本已自动在 `history.ini` 预填好 **`C:\Air6_SP_Flash\download_agent\flash.xml`**，并在 `option.ini` 自动隐藏危险的 `Format All` 选项以防误擦串号；若第一行为空，点右侧 `choose` 选一次 `flash.xml` 即可）；
    - 保持默认 **`Download Only`** -> 点击左上角 **`Download`**；
    - **同时拔掉 Air6 的 12V 电源线与背面 USB-A 线静置 5 秒断残电 -> 插好背面 USB-A 双公头数据线 -> 卡针顶住底部 `RESET` 小孔插上 12V 电源 3 秒松开**，弹出绿色对勾 `√` 后拔掉 USB-A 线重插电开机即一步完成！

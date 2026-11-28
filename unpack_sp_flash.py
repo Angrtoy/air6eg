@@ -166,6 +166,7 @@ def main() -> None:
     print("\n====================================================================")
     print(f" [完成] SP Flash Tool V6.2124 线刷包已就绪: {flash_xml}")
     print(f"  1. 首次刷机先运行 {out_dir / 'SPFlashTool' / 'Driver.exe'} 安装驱动，再打开 SPFlashToolV6.exe (V6.2124.00.000)")
+    print("     * [Win11 提示] Win11 下必须关闭 “Windows安全中心 > 设备安全 > 核心隔离详细信息 > 内存完整性”，不然无法加载驱动！")
     print("  2. 确认 Download-XML 已加载 flash.xml，保持【Download Only】模式 -> 点击 Download")
     print("  3. 同时拔掉 12V 电源与背面 USB-A 线等 5 秒 -> 插背面 USB-A 双公头线 ->")
     print("     顶住底部 RESET 小孔插 12V 电源 3 秒松开 -> 绿勾完成后拔 USB 线重插电开机！")
