@@ -196,7 +196,7 @@ try {
 Remove-Item -Force $SeedTar -ErrorAction SilentlyContinue
 Write-Host ("  [OK] {0,-18} ({1,6:N2} MiB | 含完整 AirOS Pro + 512MB /data 自部署种子)" -f "userdata_init.img", ((Get-Item $UdImg).Length / 1MB)) -ForegroundColor Green
 
-$ExpectedDaSha = "0132ccc01451233a462e8e5957112b3272f359a11ab6f12b17e22ccdb15df81d"
+$ExpectedDaSha = "0c6a814ece13542bbdf84275c503a2c5277614c7e692e50ba031c260cc77fe11"
 $SrcDa = Join-Path $RepoDir "tools\brom\DA_BR_patched.bin"
 $DaOut = Join-Path $DaDir "DA_BR.bin"
 Copy-Item -Force $SrcDa $DaOut

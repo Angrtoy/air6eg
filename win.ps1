@@ -98,7 +98,7 @@ function Test-RepoChecksumsAll([string]$Dir) {
 }
 
 $Ready = $false
-$ExpectedDaSha = "0132ccc01451233a462e8e5957112b3272f359a11ab6f12b17e22ccdb15df81d"
+$ExpectedDaSha = "0c6a814ece13542bbdf84275c503a2c5277614c7e692e50ba031c260cc77fe11"
 
 function Get-FileSha256Hex([string]$Path) {
     if (-not (Test-Path $Path)) { return "" }
