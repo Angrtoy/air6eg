@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.bin binary
+*.gz binary
+*.enc binary
+*.pem binary
+*.profile binary

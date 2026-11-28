@@ -35,9 +35,23 @@
 
 ## 三、一键刷机教程
 
-### 方法 A：电脑端一行命令远程全自动刷入（最推荐）
+### 方法 A1：Windows 电脑（免安装 Git / 免安装 Python）PowerShell 一键下载并开刷
 
-只需电脑装有 `Python 3` 和 `ssh`（macOS / Linux / Windows 10+ 自带），电脑通过网线或 Wi-Fi 连接待刷的 Air6（假设待刷机当前 IP 为 `192.168.3.1`）：
+如果 Windows 电脑没有安装 `git` 或 `python`，直接打开 **PowerShell** 复制粘贴以下命令即可自动下载解压并启动刷机（假设待刷路由器 IP 为 `192.168.3.1`，如为 `192.168.1.100` 或 `192.168.1.1` 请按提示输入）：
+
+```powershell
+cd $HOME
+curl.exe -fL https://github.com/Angrtoy/air6eg/archive/refs/heads/main.zip -o air6eg.zip
+tar.exe -xf air6eg.zip
+Remove-Item -Recurse -Force air6eg -ErrorAction SilentlyContinue
+Rename-Item air6eg-main air6eg
+cd air6eg
+.\flash_windows.bat
+```
+
+### 方法 A2：macOS / Linux（或已安装 Git + Python 3 的电脑）一行命令远程刷入
+
+电脑通过网线或 Wi-Fi 连接待刷的 Air6（假设待刷机当前 IP 为 `192.168.3.1`）：
 
 ```bash
 git clone https://github.com/Angrtoy/air6eg.git
