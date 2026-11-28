@@ -85,11 +85,15 @@ function Find-WinTool([string]$ExeName, [string[]]$ExtraDirs = @()) {
 }
 
 $GitDirs = @(
+    (Join-Path $SafePublicRoot ".air6-tools\mingit\usr\bin\ssh.exe"),
+    (Join-Path $SafePublicRoot ".air6-tools\mingit\mingw64\bin\ssh.exe"),
     "C:\Program Files\Git\usr\bin\ssh.exe",
     "C:\Program Files (x86)\Git\usr\bin\ssh.exe"
 )
 $SshExe = Find-WinTool "ssh.exe" $GitDirs
 $KeygenExe = Find-WinTool "ssh-keygen.exe" @(
+    (Join-Path $SafePublicRoot ".air6-tools\mingit\usr\bin\ssh-keygen.exe"),
+    (Join-Path $SafePublicRoot ".air6-tools\mingit\mingw64\bin\ssh-keygen.exe"),
     "C:\Program Files\Git\usr\bin\ssh-keygen.exe",
     "C:\Program Files (x86)\Git\usr\bin\ssh-keygen.exe"
 )
@@ -553,13 +557,15 @@ echo "===AIR6_FLASH_ALL_OK==="
     New-Item -ItemType Directory -Force -Path $WorkBkpDir | Out-Null
     New-Item -ItemType Directory -Force -Path $DestBkpDir | Out-Null
 
-    $BkpB64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $RepoDir "scripts\backup_device.sh")))
+    $BkpScriptLf = ([IO.File]::ReadAllText((Join-Path $RepoDir "scripts\backup_device.sh"), [System.Text.Encoding]::UTF8) -replace "`r`n", "`n")
     $RunBkpSh = @"
+set -e
 rm -rf /tmp/_air6_bkp /overlay/upper_new 2>/dev/null || true
 awk '`$2=="/data"{f=1} END{exit !f}' /proc/mounts 2>/dev/null || rm -rf /data 2>/dev/null || true
 mkdir -p /tmp/_air6_bkp
-printf '%s' '$BkpB64' | base64 -d > /tmp/_bkp.sh
-tr -d '\r' < /tmp/_bkp.sh > /tmp/_bkp_lf.sh && mv -f /tmp/_bkp_lf.sh /tmp/_bkp.sh
+cat << 'EOF_AIR6_BKP_SCRIPT' > /tmp/_bkp.sh
+$BkpScriptLf
+EOF_AIR6_BKP_SCRIPT
 sh /tmp/_bkp.sh /tmp/_air6_bkp --auto
 "@
     $bkpRes = Invoke-Air6Sh -Ip $TargetIp -SshPort $TargetPort -ShScript $RunBkpSh
@@ -598,7 +604,7 @@ sh /tmp/_bkp.sh /tmp/_air6_bkp --auto
 
     if ($CacheChk.ExitCode -eq 0 -and $CacheChk.Output -match "CACHE_OK") {
         Write-Host "  [秒传] 检测到路由器内存盘已缓存完整镜像，仅增量同步最新刷机脚本 ..." -ForegroundColor Cyan
-        $PushCmd = "@`"$TarExe`" -cf - -C `"$RepoDir`" checksums.sha256 manifest.json scripts webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped | `"$SshExe`" -T -p $TargetPort -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -o ServerAliveInterval=10 $SshCompatStr -o BatchMode=yes -i `"$KeyFile`" root@$TargetIp `"tar -xf - -C /tmp/air6_golden_pkg`"`r`n"
+        $PushCmd = "@`"$TarExe`" --format=ustar -cf - -C `"$RepoDir`" checksums.sha256 manifest.json scripts webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped | `"$SshExe`" -T -p $TargetPort -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -o ServerAliveInterval=10 $SshCompatStr -o BatchMode=yes -i `"$KeyFile`" root@$TargetIp `"tar -xf - -C /tmp/air6_golden_pkg`"`r`n"
     } else {
         $PrepSh = @"
 for svc in openclash mihomo nikki passwall passwall2 homeproxy adguardhome dockerd samba4 minidlna aria2 transmission qbittorrent homebox; do
@@ -609,7 +615,7 @@ mount -o remount,size=85% /tmp 2>/dev/null || true
 mkdir -p /tmp/air6_golden_pkg
 "@
         [void](Invoke-Air6Sh -Ip $TargetIp -SshPort $TargetPort -ShScript $PrepSh -BatchMode)
-        $PushCmd = "@`"$TarExe`" -cf - -C `"$RepoDir`" checksums.sha256 manifest.json images nvdata_patch overlay scripts webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped | `"$SshExe`" -T -p $TargetPort -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -o ServerAliveInterval=10 $SshCompatStr -o BatchMode=yes -i `"$KeyFile`" root@$TargetIp `"tar -xf - -C /tmp/air6_golden_pkg`"`r`n"
+        $PushCmd = "@`"$TarExe`" --format=ustar -cf - -C `"$RepoDir`" checksums.sha256 manifest.json images nvdata_patch overlay scripts webui/cgi-bin webui/ota webui/src_backend/n41_native_runner.stripped | `"$SshExe`" -T -p $TargetPort -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -o ServerAliveInterval=10 $SshCompatStr -o BatchMode=yes -i `"$KeyFile`" root@$TargetIp `"tar -xf - -C /tmp/air6_golden_pkg`"`r`n"
     }
     [IO.File]::WriteAllText($PushBat, $PushCmd, [System.Text.Encoding]::ASCII)
     & cmd.exe /c "`"$PushBat`""

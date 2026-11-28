@@ -37,11 +37,10 @@
 
 > **内置全场景自愈保护**：刷机程序自动识别任意过渡系统 / QWRT / ImmortalWrt / 旧版封闭 SSH AirOS Pro，自动扫描全网段网关（`192.168.3.1` / `192.168.1.100` / `192.168.1.1` 等）与 USB-A ADB 通道（自动校验 `PARTNAME=qraw` 跳过光猫/主路由），自动兼容中文电脑用户名与向日葵/ToDesk 远程粘贴，遇到刷写中断重新运行即可 20 秒断点续刷自愈。
 
-### 方法 A1：Windows 电脑（免安装 Git / 免安装 Python）单行一键全自动开刷
+### 方法 A1：Windows 电脑（免安装 Git / 免安装 Python · 全程国内高速直连）单行开刷
 
-无需安装 Git 或 Python，用网线将电脑连接待刷 Air6 背面黄色 LAN 口，打开 **Windows PowerShell** 复制粘贴以下**单行命令**回车即可全自动下载、校验、备份本机校准并刷入（单行设计，100% 兼容向日葵 / ToDesk 远程桌面粘贴）：
+无需预装 Git 或 Python（切勿再运行旧版 `github.com/.../main.zip` 下载命令，国内网络会报 `curl: (35) schannel` 连接失败）。**保持电脑能上网**，打开 **Windows PowerShell** 复制粘贴以下**单行命令**回车，即可全程通过**国内阿里云/华为云 + Gitee 高速直连**下载完整包并自动扫描 Air6 刷入（100% 兼容向日葵 / ToDesk 单行粘贴）：
 
-- **国内高速引导源（Gitee 优先 + 多镜像自动回退，推荐）**：
 ```powershell
 curl.exe -fL https://gitee.com/macyuo/air6eg/raw/main/win.ps1 -o $env:PUBLIC\win.ps1; powershell -ep Bypass -f $env:PUBLIC\win.ps1
 ```
@@ -51,7 +50,7 @@ curl.exe -fL https://gitee.com/macyuo/air6eg/raw/main/win.ps1 -o $env:PUBLIC\win
 curl.exe -fL -H "Accept:application/vnd.github.raw" https://api.github.com/repos/Angrtoy/air6eg/contents/win.ps1 -o $env:PUBLIC\win.ps1; powershell -ep Bypass -f $env:PUBLIC\win.ps1
 ```
 
-> **浏览器手动下载 ZIP 用户**：解压完整压缩包后，直接双击目录内的 **`一键刷机_Windows双击运行.bat`**（或 `flash_windows.bat`）即可全自动扫描设备并开刷！
+> **提示**：已下载过刷机包的电脑再次执行上述命令会自动秒级校验增量更新，**无需重复下载 210 MB 镜像**；手动解压 ZIP 的用户直接双击目录内的 **`一键刷机_Windows双击运行.bat`**（或 `flash_windows.bat`）即可！
 
 ### 方法 A2：macOS / Linux（或已安装 Git + Python 3 的电脑）一行命令远程刷入
 

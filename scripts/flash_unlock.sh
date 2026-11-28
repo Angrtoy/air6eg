@@ -479,7 +479,7 @@ fi
 ROM_TOOLS="/tmp/_rom_tools_$$"
 mkdir -p "$ROM_TOOLS"
 [ -c /dev/loop-control ] || mknod /dev/loop-control c 10 237 2>/dev/null || true
-for lnum in 2 3 4 5 6 7; do
+for lnum in 0 1 2 3 4 5 6 7 8 9 10 11; do
     [ -b "/dev/loop$lnum" ] || mknod "/dev/loop$lnum" b 7 "$lnum" 2>/dev/null || true
 done
 ROM_LOOP=""

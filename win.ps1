@@ -4,7 +4,7 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-# Disable Windows Console QuickEdit so clicking during download never pauses curl.exe
+# Disable Windows Console QuickEdit so clicking the window during download never freezes curl/git
 try {
     $Win32Def = @"
 using System;
@@ -24,20 +24,22 @@ public static class Air6BootCon {
 } catch {}
 
 Write-Host "====================================================================" -ForegroundColor Cyan
-Write-Host " SoftBank Air6 黄金成品固件 — Windows 一键全自动下载与刷机引导器" -ForegroundColor Cyan
-Write-Host " 免安装 Git · 免安装 Python · 支持向日葵/ToDesk 远程桌面单行执行" -ForegroundColor Cyan
+Write-Host " SoftBank Air6 黄金成品固件 — Windows 全自动下载与自愈刷机引导器" -ForegroundColor Cyan
+Write-Host " 国内 Gitee / 阿里云高速直连 · 免装环境 · 512MB /data + 2.4GB 空间" -ForegroundColor Cyan
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 $WinDir = if ($env:SystemRoot) { $env:SystemRoot } else { "C:\Windows" }
 $CurlExe = if (Test-Path "$WinDir\Sysnative\curl.exe") { "$WinDir\Sysnative\curl.exe" } elseif (Test-Path "$WinDir\System32\curl.exe") { "$WinDir\System32\curl.exe" } else { "curl.exe" }
 $TarExe  = if (Test-Path "$WinDir\Sysnative\tar.exe")  { "$WinDir\Sysnative\tar.exe"  } elseif (Test-Path "$WinDir\System32\tar.exe")  { "$WinDir\System32\tar.exe"  } else { "tar.exe" }
 
+$SafePublic = if ($env:PUBLIC -and (Test-Path $env:PUBLIC)) { $env:PUBLIC } else { "C:\Users\Public" }
+$ToolsRoot = Join-Path $SafePublic ".air6-tools"
+New-Item -ItemType Directory -Force -Path $ToolsRoot | Out-Null
+
 $SafeBase = if ($HOME -and ($HOME -notmatch '[^\x21-\x7E]') -and ($HOME -notmatch '\s')) {
     $HOME
-} elseif ($env:PUBLIC -and (Test-Path $env:PUBLIC)) {
-    $env:PUBLIC
 } else {
-    "C:\Users\Public"
+    $SafePublic
 }
 $DestDir = Join-Path $SafeBase "air6eg"
 
@@ -48,13 +50,13 @@ function Fetch-SmallFile([string]$RelPath, [string]$OutFile) {
     Remove-Item -Force $TmpFile -ErrorAction SilentlyContinue
 
     # 1. Domestic high-speed Gitee raw
-    & $CurlExe -fsSL --connect-timeout 8 --max-time 25 "https://gitee.com/macyuo/air6eg/raw/main/$RelPath" -o $TmpFile 2>$null
+    & $CurlExe -fsSL --connect-timeout 6 --max-time 20 "https://gitee.com/macyuo/air6eg/raw/main/$RelPath" -o $TmpFile 2>$null
     if ($LASTEXITCODE -eq 0 -and (Test-Path $TmpFile) -and (Get-Item $TmpFile).Length -gt 8) {
         Move-Item -Force $TmpFile $OutFile
         return $true
     }
     # 2. GitHub REST API raw fallback
-    & $CurlExe -fsSL --connect-timeout 10 --max-time 30 -H "Accept:application/vnd.github.raw" "https://api.github.com/repos/Angrtoy/air6eg/contents/$RelPath" -o $TmpFile 2>$null
+    & $CurlExe -fsSL --connect-timeout 8 --max-time 25 -H "Accept:application/vnd.github.raw" "https://api.github.com/repos/Angrtoy/air6eg/contents/$RelPath" -o $TmpFile 2>$null
     if ($LASTEXITCODE -eq 0 -and (Test-Path $TmpFile) -and (Get-Item $TmpFile).Length -gt 8) {
         Move-Item -Force $TmpFile $OutFile
         return $true
@@ -63,15 +65,47 @@ function Fetch-SmallFile([string]$RelPath, [string]$OutFile) {
     return $false
 }
 
-$HasImages = (Test-Path (Join-Path $DestDir "images\md1img.img.gz")) -and `
-             (Test-Path (Join-Path $DestDir "images\rootfs.img.gz.part.00")) -and `
-             (Test-Path (Join-Path $DestDir "overlay\overlay_upper.tar.gz.part.00"))
+function Test-RepoChecksumsAll([string]$Dir) {
+    $CsFile = Join-Path $Dir "checksums.sha256"
+    if (-not (Test-Path $CsFile)) { return $false }
+    $Sha = [System.Security.Cryptography.SHA256]::Create()
+    $Lines = [IO.File]::ReadAllLines($CsFile) | Where-Object { $_.Trim().Length -gt 0 }
+    if ($Lines.Count -lt 30) { return $false }
+    foreach ($ln in $Lines) {
+        $p = $ln.Trim() -split '\s+', 2
+        if ($p.Count -lt 2) { continue }
+        $exp = $p[0].ToLowerInvariant()
+        $rel = $p[1].TrimStart('*', '.', '/') -replace '/', '\'
+        $f = Join-Path $Dir $rel
+        if (-not (Test-Path $f)) { return $false }
+        $fs = [IO.File]::OpenRead($f)
+        try {
+            $got = ([BitConverter]::ToString($Sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant()
+        } finally { $fs.Close() }
+        if ($got -ne $exp -and $rel -match '\.(sh|py)$') {
+            $raw = [IO.File]::ReadAllBytes($f)
+            $lf = New-Object System.Collections.Generic.List[byte] $raw.Length
+            for ($i = 0; $i -lt $raw.Length; $i++) { if ($raw[$i] -ne 13) { $lf.Add($raw[$i]) } }
+            $lfArr = $lf.ToArray()
+            if ((([BitConverter]::ToString($Sha.ComputeHash($lfArr)) -replace '-', '').ToLowerInvariant()) -eq $exp) {
+                [IO.File]::WriteAllBytes($f, $lfArr)
+                $got = $exp
+            }
+        }
+        if ($got -ne $exp) { return $false }
+    }
+    return $true
+}
 
-if ($HasImages) {
-    Write-Host "`n-> 检测到本地已有固件包 ($DestDir)，正在秒级增量同步最新刷机脚本 ..." -ForegroundColor Yellow
+$Ready = $false
+
+# Fast path: if local images already exist (from prior ZIP or git clone), sync latest scripts in ~1s!
+if ((Test-Path (Join-Path $DestDir "images\md1img.img.gz")) -and (Test-Path (Join-Path $DestDir "overlay\overlay_upper.tar.gz.part.00"))) {
+    Write-Host "`n-> 检测到本地已下载固件包 ($DestDir)，正在秒级更新最新自愈脚本 ..." -ForegroundColor Yellow
     foreach ($rel in @(
         "checksums.sha256",
         "flash_windows.bat",
+        "fin.ps1",
         "scripts/flash_windows.ps1",
         "scripts/flash_unlock.sh",
         "scripts/backup_device.sh",
@@ -81,73 +115,125 @@ if ($HasImages) {
     )) {
         [void](Fetch-SmallFile $rel (Join-Path $DestDir ($rel -replace '/', '\')))
     }
-} else {
-    Write-Host "`n-> 正在下载完整黄金刷机包至纯英文路径: $DestDir (~210 MB) ..." -ForegroundColor Yellow
-    $GitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
-    $Downloaded = $false
-    if ($GitCmd -and $GitCmd.Source) {
-        Remove-Item -Recurse -Force $DestDir -ErrorAction SilentlyContinue
-        & $GitCmd.Source clone --depth=1 "https://gitee.com/macyuo/air6eg.git" $DestDir
-        if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $DestDir "checksums.sha256"))) {
-            $Downloaded = $true
-        } else {
-            Remove-Item -Recurse -Force $DestDir -ErrorAction SilentlyContinue
-            & $GitCmd.Source clone --depth=1 "https://github.com/Angrtoy/air6eg.git" $DestDir
-            if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $DestDir "checksums.sha256"))) { $Downloaded = $true }
-        }
-    }
-
-    if (-not $Downloaded) {
-        $ZipPath = Join-Path $SafeBase "air6eg_pkg.zip"
-        $ExtractTmp = Join-Path $SafeBase "_air6eg_extract"
-        $ZipUrls = @(
-            "https://github.com/Angrtoy/air6eg/archive/refs/heads/main.zip",
-            "https://ghfast.top/https://github.com/Angrtoy/air6eg/archive/refs/heads/main.zip",
-            "https://gh-proxy.com/https://github.com/Angrtoy/air6eg/archive/refs/heads/main.zip"
-        )
-        foreach ($u in $ZipUrls) {
-            Write-Host "  -> 正在从镜像源拉取压缩包: $u" -ForegroundColor Cyan
-            Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue
-            & $CurlExe -fL --retry 2 --connect-timeout 15 $u -o $ZipPath
-            if ($LASTEXITCODE -eq 0 -and (Test-Path $ZipPath) -and (Get-Item $ZipPath).Length -gt 100000000) {
-                Remove-Item -Recurse -Force $ExtractTmp -ErrorAction SilentlyContinue
-                New-Item -ItemType Directory -Force -Path $ExtractTmp | Out-Null
-                & $TarExe -xf $ZipPath -C $ExtractTmp 2>$null
-                if ($LASTEXITCODE -ne 0) {
-                    Expand-Archive -Path $ZipPath -DestinationPath $ExtractTmp -Force -ErrorAction SilentlyContinue
-                }
-                $SubDir = Get-ChildItem -Path $ExtractTmp -Directory | Select-Object -First 1
-                if ($SubDir -and (Test-Path (Join-Path $SubDir.FullName "checksums.sha256"))) {
-                    if (Test-Path (Join-Path $DestDir "device_backups")) {
-                        Copy-Item -Path (Join-Path $DestDir "device_backups") -Destination $SubDir.FullName -Recurse -Force -ErrorAction SilentlyContinue
-                    }
-                    Remove-Item -Recurse -Force $DestDir -ErrorAction SilentlyContinue
-                    Move-Item -Force $SubDir.FullName $DestDir
-                    Remove-Item -Recurse -Force $ExtractTmp, $ZipPath -ErrorAction SilentlyContinue
-                    $Downloaded = $true
-                    break
-                }
-            }
-        }
-        if ($Downloaded) {
-            # Always verify checksums.sha256 directly from authoritative Gitee/GitHub API
-            [void](Fetch-SmallFile "checksums.sha256" (Join-Path $DestDir "checksums.sha256"))
-        }
-    }
-
-    if (-not $Downloaded) {
-        Write-Host "[错误] 无法下载刷机包，请检查电脑互联网连接后重试！" -ForegroundColor Red
-        Read-Host "按回车键退出"
-        exit 1
+    if (Test-RepoChecksumsAll $DestDir) {
+        Write-Host "[OK] 本地镜像包与最新脚本 SHA-256 校验一致，免重复下载直接启动！" -ForegroundColor Green
+        $Ready = $true
     }
 }
 
-$MainPs1 = Join-Path $DestDir "scripts\flash_windows.ps1"
-if (-not (Test-Path $MainPs1)) {
-    Write-Host "[错误] 未找到 $MainPs1 ！" -ForegroundColor Red
+function Resolve-GitExe {
+    $MinGitExe = Join-Path $ToolsRoot "mingit\cmd\git.exe"
+    foreach ($c in @($MinGitExe, "C:\Program Files\Git\cmd\git.exe", "C:\Program Files (x86)\Git\cmd\git.exe")) {
+        if (Test-Path $c) { return $c }
+    }
+    $g = Get-Command git.exe -ErrorAction SilentlyContinue
+    if ($g -and $g.Source -and (Test-Path $g.Source)) { return $g.Source }
+
+    Write-Host "`n[环境准备] 正在从国内阿里云/华为云镜像获取便携版同步组件 (~33 MB，免安装) ..." -ForegroundColor Yellow
+    $MinZip = Join-Path $ToolsRoot "mingit.zip"
+    $MinDir = Join-Path $ToolsRoot "mingit"
+    $ArchTag = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "64-bit" }
+    $MinUrls = @(
+        "https://cdn.npmmirror.com/binaries/git-for-windows/v2.56.1.windows.1/MinGit-2.56.1-busybox-${ArchTag}.zip",
+        "https://mirrors.huaweicloud.com/git-for-windows/v2.47.1.windows.1/MinGit-2.47.1-${ArchTag}.zip",
+        "https://registry.npmmirror.com/-/binary/git-for-windows/v2.56.1.windows.1/MinGit-2.56.1-busybox-${ArchTag}.zip"
+    )
+    foreach ($mu in $MinUrls) {
+        Remove-Item -Force $MinZip -ErrorAction SilentlyContinue
+        & $CurlExe -fL --retry 2 --connect-timeout 8 $mu -o $MinZip
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $MinZip) -and (Get-Item $MinZip).Length -gt 15000000) {
+            Remove-Item -Recurse -Force $MinDir -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $MinDir | Out-Null
+            & $TarExe -xf $MinZip -C $MinDir 2>$null
+            if (-not (Test-Path $MinGitExe)) {
+                Expand-Archive -Path $MinZip -DestinationPath $MinDir -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item -Force $MinZip -ErrorAction SilentlyContinue
+            if (Test-Path $MinGitExe) { return $MinGitExe }
+        }
+    }
+    return ""
+}
+
+if (-not $Ready) {
+    $GitExe = Resolve-GitExe
+    if ($GitExe) {
+        if (Test-Path (Join-Path $DestDir ".git")) {
+            Write-Host "`n-> 正在从国内 Gitee 仓库增量拉取最新镜像包 ..." -ForegroundColor Yellow
+            & $GitExe -C $DestDir remote set-url origin "https://gitee.com/macyuo/air6eg.git" 2>$null
+            & $GitExe -C $DestDir fetch --depth=1 --progress origin main
+            if ($LASTEXITCODE -ne 0) {
+                & $GitExe -C $DestDir fetch --depth=1 --progress "https://github.com/Angrtoy/air6eg.git" main
+            }
+            & $GitExe -C $DestDir reset --hard FETCH_HEAD
+            if (Test-RepoChecksumsAll $DestDir) { $Ready = $true }
+        }
+        if (-not $Ready) {
+            $TmpBkpSave = Join-Path $ToolsRoot "_saved_device_backups"
+            Remove-Item -Recurse -Force $TmpBkpSave -ErrorAction SilentlyContinue
+            if (Test-Path (Join-Path $DestDir "device_backups")) {
+                Copy-Item -Path (Join-Path $DestDir "device_backups") -Destination $TmpBkpSave -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item -Recurse -Force $DestDir -ErrorAction SilentlyContinue
+            Write-Host "`n-> 正在从国内 Gitee 仓库高速克隆黄金刷机包至: $DestDir (~210 MB) ..." -ForegroundColor Yellow
+            & $GitExe -c core.autocrlf=false clone --depth=1 --progress "https://gitee.com/macyuo/air6eg.git" $DestDir
+            if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $DestDir "checksums.sha256"))) {
+                $Ready = $true
+            } else {
+                Remove-Item -Recurse -Force $DestDir -ErrorAction SilentlyContinue
+                & $GitExe -c core.autocrlf=false clone --depth=1 --progress "https://github.com/Angrtoy/air6eg.git" $DestDir
+                if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $DestDir "checksums.sha256"))) { $Ready = $true }
+            }
+            if ($Ready -and (Test-Path $TmpBkpSave)) {
+                New-Item -ItemType Directory -Force -Path (Join-Path $DestDir "device_backups") | Out-Null
+                Copy-Item -Path (Join-Path $TmpBkpSave "*") -Destination (Join-Path $DestDir "device_backups") -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item -Recurse -Force $TmpBkpSave -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+# ZIP fallback (domestic proxy mirrors FIRST so Mainland China never waits 45s on github.com timeout!)
+if (-not $Ready) {
+    $ZipPath = Join-Path $SafeBase "air6eg_pkg.zip"
+    $ExtractTmp = Join-Path $SafeBase "_air6eg_extract"
+    foreach ($u in @(
+        "https://ghfast.top/https://github.com/Angrtoy/air6eg/archive/refs/heads/main.zip",
+        "https://gh-proxy.com/https://github.com/Angrtoy/air6eg/archive/refs/heads/main.zip",
+        "https://github.com/Angrtoy/air6eg/archive/refs/heads/main.zip"
+    )) {
+        Write-Host "  -> 正在从高速镜像源拉取压缩包: $u" -ForegroundColor Cyan
+        Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue
+        & $CurlExe -fL --retry 2 --connect-timeout 8 $u -o $ZipPath
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $ZipPath) -and (Get-Item $ZipPath).Length -gt 100000000) {
+            Remove-Item -Recurse -Force $ExtractTmp -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $ExtractTmp | Out-Null
+            & $TarExe -xf $ZipPath -C $ExtractTmp 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                Expand-Archive -Path $ZipPath -DestinationPath $ExtractTmp -Force -ErrorAction SilentlyContinue
+            }
+            $SubDir = Get-ChildItem -Path $ExtractTmp -Directory | Select-Object -First 1
+            if ($SubDir -and (Test-Path (Join-Path $SubDir.FullName "checksums.sha256"))) {
+                if (Test-Path (Join-Path $DestDir "device_backups")) {
+                    Copy-Item -Path (Join-Path $DestDir "device_backups") -Destination $SubDir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                Remove-Item -Recurse -Force $DestDir -ErrorAction SilentlyContinue
+                Move-Item -Force $SubDir.FullName $DestDir
+                Remove-Item -Recurse -Force $ExtractTmp, $ZipPath -ErrorAction SilentlyContinue
+                [void](Fetch-SmallFile "checksums.sha256" (Join-Path $DestDir "checksums.sha256"))
+                $Ready = $true
+                break
+            }
+        }
+    }
+}
+
+if (-not $Ready) {
+    Write-Host "`n[错误] 无法下载刷机包，请检查电脑互联网连接后重试！" -ForegroundColor Red
     Read-Host "按回车键退出"
     exit 1
 }
 
+$MainPs1 = Join-Path $DestDir "scripts\flash_windows.ps1"
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MainPs1 @args
 exit $LASTEXITCODE
