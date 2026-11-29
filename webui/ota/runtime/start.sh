@@ -32,6 +32,24 @@ clear_sms_prompt() {
     lua -e 'local n=require("nixio");local s=n.socket("inet","stream");if s then s:setopt("socket","rcvtimeo",1);if s:connect("127.0.0.1",17171) then s:send("\27\r\nAT\r\n");s:recv(256) end;s:close() end' >/dev/null 2>&1 || true
 }
 
+kill_stray_mipc() {
+    killall -9 mipc_wan_cli 2>/dev/null || true
+    usleep 200000 2>/dev/null || sleep 1
+}
+
+mipc_timed() {
+    local t="$1" p out
+    shift
+    atn=$((atn + 1))
+    out=/tmp/air6-mipc.$$.$atn
+    mipc_wan_cli "$@" >"$out" 2>/dev/null &
+    p=$!
+    while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do sleep 1; t=$((t - 1)); done
+    if kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi
+    tr -d '\r' <"$out" 2>/dev/null || true
+    rm -f "$out"
+}
+
 atn=0
 at() {
     local out t p txt
@@ -310,7 +328,7 @@ else
         uci set network.wan.peerdns='1'
         uci set network.wan.auto_conf='1'
         uci commit network
-        [ -n "$apn" ] && mipc_wan_cli --apn_ia_set "$apn" >/dev/null 2>&1 || true
+        [ -n "$apn" ] && mipc_timed 8 --apn_ia_set "$apn" >/dev/null || true
         log "WAN APN provisioned: carrier=$carrier plmn=$plmn apn='${apn}' auth=$auth dataroaming=$user_roam"
     fi
 fi
@@ -424,10 +442,13 @@ else
     done
     apply_rc=1
     md1_reload_flag="/tmp/air6-md1-reloaded.$boot"
+    native_out=/dev/null
+    [ -f /var/run/.air6_owner_ok ] && native_out="$run/native.log"
     for _try in 1 2 3; do
         [ ! -f "$run/native/modem_restart_required" ] && rm -rf "$run/native"
+        kill_stray_mipc
         apply_rc=0
-        "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >/dev/null 2>&1 || apply_rc=$?
+        "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >>"$native_out" 2>&1 || apply_rc=$?
         if [ "$apply_rc" = "0" ]; then
             break
         fi
@@ -452,7 +473,7 @@ else
             done
             sleep 3
             if ! at "AT" 4 | grep -q "OK"; then
-                killall -9 mipc_wan_cli 2>/dev/null || true
+                kill_stray_mipc
                 sleep 1
             fi
             wait_sim 35 || true
@@ -472,8 +493,9 @@ else
                 sleep 1
             done
             rm -rf "$run/native"
+            kill_stray_mipc
             apply_rc=0
-            "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >/dev/null 2>&1 || apply_rc=$?
+            "$n41_bin" apply-rf-off "$base/n41_derived_rx.profile" "$run/native" >>"$native_out" 2>&1 || apply_rc=$?
             if [ "$apply_rc" = "0" ]; then
                 log "apply-rf-off succeeded after clean MD1 reload"
                 break
@@ -542,7 +564,7 @@ if [ "$rf_persist" = "1" ] && [ -n "$rf_arfcn" ] && [ "$rf_arfcn" -gt 0 ] 2>/dev
 else
     at "AT+EMMCHLCK=0" 5 >/dev/null
 fi
-[ -n "$apn" ] && mipc_wan_cli --apn_ia_set "$apn" >/dev/null 2>&1 || true
+[ -n "$apn" ] && mipc_timed 8 --apn_ia_set "$apn" >/dev/null || true
 at "AT+COPS=0" 20 >/dev/null
 reg=0
 max_wait=30
@@ -571,11 +593,11 @@ at 'AT+CPMS="MT","MT","MT"' 5 >/dev/null
 at 'AT+CMGF=0' 5 >/dev/null
 at 'AT+CIREG=2' 5 >/dev/null
 if ! grep -q '"imsUserDisabled"[[:space:]]*:[[:space:]]*true' /etc/wind/telephony_state.json 2>/dev/null; then
-    mipc_wan_cli --ims_set_config 3 >/dev/null 2>&1 || true
+    mipc_timed 8 --ims_set_config 3 >/dev/null || true
 fi
-[ -x /www/cgi-bin/air6-api ] && /usr/bin/lua /www/cgi-bin/air6-api --sync-sms >/dev/null 2>&1 || true
+[ -x /www/cgi-bin/air6-api ] && AIR6_ALLOW_IPC_UNDER_LOCK=1 /usr/bin/lua /www/cgi-bin/air6-api --sync-sms >/dev/null 2>&1 || true
 ql_datacall --check_ia "${apn:-}" 3 3 "${user:-}" "${pass:-}" "${auth:-0}" "0xfffdffff" "$user_roam" >/dev/null 2>&1 || true
-if [ "$user_roam" = "0" ] && mipc_wan_cli --show_register_status 2>/dev/null | grep -q "ROAMING"; then
+if [ "$user_roam" = "0" ] && mipc_timed 6 --show_register_status | grep -q "ROAMING"; then
     log "Data roaming is disabled by user while registered on ROAMING network; keeping WAN data down"
     ql_datacall --data_call_deact 1 >/dev/null 2>&1 || true
     ifdown wan >/dev/null 2>&1 || true

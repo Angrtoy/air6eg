@@ -111,7 +111,29 @@ local function sh_quote(s)
 	return "'" .. tostring(s or ""):gsub("'", "'\\''") .. "'"
 end
 
+function air6_ipc_safe()
+	local boot_st = read_file_str("/sys/kernel/ccci/boot") or ""
+	if not boot_st:find("md1:4", 1, true) then
+		return false
+	end
+	if os.getenv("AIR6_ALLOW_IPC_UNDER_LOCK") == "1" then
+		return true
+	end
+	local lck = nixio.fs.stat("/tmp/air6-nr-worker.lock")
+	if lck and lck.mtime and (os.time() - lck.mtime) < 120 then
+		return false
+	end
+	return true
+end
+
 local function exec_trim(cmd)
+	if type(cmd) == "string" and cmd:match("^mipc_wan_cli%s") then
+		if not air6_ipc_safe() then
+			return ""
+		end
+		local wrapped = cmd .. " 2>/dev/null & p=$!; (sleep 6; kill -9 $p 2>/dev/null) </dev/null >/dev/null 2>&1 & w=$!; wait $p; r=$?; kill $w 2>/dev/null; exit $r"
+		return trim(sys.exec(wrapped) or "")
+	end
 	return trim(sys.exec(cmd .. " 2>/dev/null") or "")
 end
 
@@ -251,11 +273,22 @@ local function clear_stuck_sms_prompt()
 	s:close()
 end
 
-local function at_cmd(cmd)
-	local out = (sys.exec("mipc_wan_cli --at_cmd " .. sh_quote(cmd) .. " 2>/dev/null") or ""):gsub("\r", "")
+local function at_cmd(cmd, timeout_sec)
+	if not air6_ipc_safe() then
+		return ""
+	end
+	local t = tonumber(timeout_sec) or 10
+	if type(cmd) == "string" and (cmd:find("CFUN", 1, true) or cmd:find("COPS", 1, true) or cmd:find("CMGS", 1, true)) then
+		if t < 15 then t = 15 end
+	end
+	local run = string.format(
+		"mipc_wan_cli --at_cmd %s 2>/dev/null & p=$!; (sleep %d; kill -9 $p 2>/dev/null) </dev/null >/dev/null 2>&1 & w=$!; wait $p; r=$?; kill $w 2>/dev/null; exit $r",
+		sh_quote(cmd), t
+	)
+	local out = (sys.exec(run) or ""):gsub("\r", "")
 	if out:match("AT response:%s*\n>%s*$") then
 		clear_stuck_sms_prompt()
-		out = (sys.exec("mipc_wan_cli --at_cmd " .. sh_quote(cmd) .. " 2>/dev/null") or ""):gsub("\r", "")
+		out = (sys.exec(run) or ""):gsub("\r", "")
 	end
 	return out
 end
@@ -560,6 +593,9 @@ local MODEM_LOCK_PATH = "/tmp/air6_modem_refresh.lock"
 local MODEM_FRESH_TTL = 15
 
 local function spawn_modem_bg_refresh()
+	if not air6_ipc_safe() then
+		return
+	end
 	local now = os.time()
 	local lst = nixio.fs.stat(MODEM_LOCK_PATH)
 	if lst and lst.mtime and (now - lst.mtime) < 25 then
@@ -604,6 +640,68 @@ local function collect_modem_cached(force)
 				return parsed
 			end
 		end
+	end
+
+	if not air6_ipc_safe() then
+		local raw = read_file_str(MODEM_CACHE_PATH)
+		local parsed = raw and jsonc.parse(raw)
+		if parsed and type(parsed) == "table" then
+			return parsed
+		end
+		return {
+			operator = "基带初始化中",
+			operatorShort = "基带初始化中",
+			mccmnc = "",
+			badge = "初始化",
+			signalBars = 0,
+			simReady = false,
+			simPinLocked = false,
+			simPukLocked = false,
+			simStatus = "基带初始化中",
+			radioOn = false,
+			ratCode = 21,
+			ratCur = "3/4/5G",
+			registered = false,
+			roaming = false,
+			dataRoaming = true,
+			regStateText = "基带射频校准中...",
+			imsOn = false,
+			imsReg = false,
+			imei = "",
+			origImei = "",
+			iccid = "",
+			imsi = "",
+			apn = "",
+			pdpType = "IPV4V6",
+			sbpId = 0,
+			drdiSet = 8,
+			nl06Ok = true,
+			nlcaOk = true,
+			rsrp = 0,
+			sinr = 0.0,
+			rsrq = 0.0,
+			band = "--",
+			bandNum = 0,
+			bwMhz = 0,
+			arfcn = 0,
+			pci = 0,
+			tacHex = "",
+			tacDec = 0,
+			cellHex = "",
+			gnbId = "",
+			caCount = 0,
+			caTotalBwMhz = 0,
+			carriers = {},
+			nrBandsLocked = {},
+			epbsehRaw = '"","","",""',
+			cellLocked = false,
+			cellLockArfcn = "",
+			cellLockPci = "",
+			cellLockFreqOnly = false,
+			cellLockType = 2,
+			cellLockBandNum = 0,
+			cellLockPersist = false,
+		}
 	end
 
 	local sim_raw = exec_trim("mipc_wan_cli --show_sim_status")
@@ -5947,7 +6045,7 @@ if method == "GET" then
 		local modem = collect_modem_cached(query.force == "1")
 
 		-- Real-time fast signal RSRP & registration overlay (6s cached to eliminate CCCI IPC spam)
-		if query.force ~= "1" then
+		if query.force ~= "1" and air6_ipc_safe() then
 			local live_rsrp = nil
 			local sig_st = nixio.fs.stat(FAST_CACHE.sig)
 			local now_sg = os.time()

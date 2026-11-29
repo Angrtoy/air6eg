@@ -2,14 +2,26 @@
 START=99
 
 run_at_timed() {
-	local cmd="$1" t=10 p
+	local cmd="$1" t=10 p w=0
+	while [ "$w" -lt 45 ]; do
+		if [ ! -d /tmp/air6-nr-worker.lock ] && grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null; then
+			break
+		fi
+		sleep 1
+		w=$((w + 1))
+	done
+	[ -d /tmp/air6-nr-worker.lock ] && return 0
+	grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null || return 0
 	mipc_wan_cli --at_cmd "$cmd" >/dev/null 2>&1 &
 	p=$!
 	while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do
 		sleep 1
 		t=$((t - 1))
 	done
-	kill -0 "$p" 2>/dev/null && kill "$p" 2>/dev/null || true
+	if kill -0 "$p" 2>/dev/null; then
+		kill -9 "$p" 2>/dev/null || true
+		wait "$p" 2>/dev/null || true
+	fi
 }
 
 start() {

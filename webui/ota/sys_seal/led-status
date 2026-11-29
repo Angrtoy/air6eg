@@ -198,6 +198,25 @@ lan_update() {
 	lan_port 2 lan2_green lan2_red
 }
 
+mipc_led() {
+	local out p t=5
+	[ -d /tmp/air6-nr-worker.lock ] && return 1
+	grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null || return 1
+	out="/tmp/air6-led-mipc.$$"
+	mipc_wan_cli "$@" >"$out" 2>/dev/null &
+	p=$!
+	while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do
+		sleep 1
+		t=$((t - 1))
+	done
+	if kill -0 "$p" 2>/dev/null; then
+		kill -9 "$p" 2>/dev/null || true
+		wait "$p" 2>/dev/null || true
+	fi
+	cat "$out" 2>/dev/null || true
+	rm -f "$out"
+}
+
 sim_update() {
 	local out
 
@@ -207,15 +226,16 @@ sim_update() {
 		return
 	fi
 
-	# start.sh 执行基带初始化/META 注入期间避让 ttyCMIPC6 端口
+	# start.sh 执行基带初始化/META 注入期间或基带未就绪时避让 ttyCMIPC6 端口
 	[ -d /tmp/air6-nr-worker.lock ] && return
+	grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null || return
 
 	# 必须用**长选项**: 短选项 -G 在 getopt 串里是 `G:`(必带参数), 但源码只在
 	# argc==3 时才走 atoi(argv[2]) —— 实测 `-G` 报 "option requires an argument",
 	# `-G 0` 则**什么都不输出**(两条路径都不对), 只有长选项
 	# `--show_sim_status` 会走 argc==2 分支并打印状态。
 	# 输出形如 MIPC_SIM_STATUS_READY / _COMPLETE_READY / _NOT_INSERT ...
-	out=$(mipc_wan_cli --show_sim_status 2>/dev/null)
+	out=$(mipc_led --show_sim_status)
 	if echo "$out" | grep -qE 'READY|CFUN[[:space:]]*1|RADIO_STATE_ON'; then
 		led_apply "aw9523:sim:green" on
 		led_apply "aw9523:sim:red" off
@@ -241,18 +261,19 @@ modem_leds_update() {
 	fi
 	[ "$EN_LTE" != "1" ] && [ "$EN_LEVEL" != "1" ] && return
 
-	# start.sh 执行基带初始化/META 注入期间避让 ttyCMIPC6 端口
+	# start.sh 执行基带初始化/META 注入期间或基带未就绪时避让 ttyCMIPC6 端口
 	[ -d /tmp/air6-nr-worker.lock ] && return
+	grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null || return
 
 	# 单次调用 `--nw_get_signal` 同时拿到 RAT 与 RSRP ("RAT 5G, RSRP=-86"),
 	# 将 ttyCMIPC6 打开频次减半并保证 lte 灯与顶部 3 颗 level 信号灯严格同步。
-	sig_out=$(mipc_wan_cli --nw_get_signal 2>/dev/null)
+	sig_out=$(mipc_led --nw_get_signal)
 	if echo "$sig_out" | grep -q 'RAT 5G'; then
 		rat="5G"
 	elif echo "$sig_out" | grep -q 'RAT 4G'; then
 		rat="4G"
 	else
-		rat_out=$(mipc_wan_cli --nw_show_register_rat 2>/dev/null)
+		rat_out=$(mipc_led --nw_show_register_rat)
 		if echo "$rat_out" | grep -q 'registered: 5G'; then
 			rat="5G"
 		elif echo "$rat_out" | grep -q 'registered: 4G'; then

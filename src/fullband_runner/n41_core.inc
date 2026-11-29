@@ -1463,6 +1463,12 @@ static int validate_rx(const unsigned char *source,const unsigned char *expanded
  meta_csif(meta,expected);if(memcmp(expected,csif,804)||zero(meta+68,720)||zero(csif+68,720))return -230;return 0;
 }
 
+static int tx_slot_used_by_ac(U s){
+ for(U i=0;i<ac.ntx;i++)if(ac.txidx[i]==s)return 1;
+ if(ac.txidx_n1==s||ac.txidx_n8==s)return 1;
+ return 0;
+}
+
 static int apply_n78_cal(int check_only){
  U root,pool,mpool=0,mflag=0,pages[6]={0};
  TRY(readword(ADDR_FR1_PTR,&root));if(!heap(root))return -283;TRY(readword(root,&pool));if(!heap(pool))return -283;
@@ -1482,8 +1488,22 @@ static int apply_n78_cal(int check_only){
   }
   TRY(readmem(pool+rec*832,scratch,804));if(memcmp(scratch,csif78,804))return -286;
  }
- static const U d_r1[5]={27,28,29,30,31},t_r1[5]={34,35,36,37,38};
- static const U d_r2[5]={12,13,14,15,16},t_r2[5]={39,40,41,51,52};
+ static const U d_r1[5]={27,28,29,30,31},t_r1_def[5]={34,35,36,37,38};
+ static const U d_r2[5]={12,13,14,15,16},t_r2_def[5]={39,40,41,51,52};
+ U t_r1[5],t_r2[5],spare=240U;
+ for(U b=0;b<5U;b++){
+  t_r1[b]=t_r1_def[b];
+  if(tx_slot_used_by_ac(t_r1[b])){while(spare<275U&&tx_slot_used_by_ac(spare))spare++;t_r1[b]=spare++;}
+ }
+ for(U b=0;b<5U;b++){
+  t_r2[b]=t_r2_def[b];
+  if(tx_slot_used_by_ac(t_r2[b])){while(spare<275U&&tx_slot_used_by_ac(spare))spare++;t_r2[b]=spare++;}
+ }
+ if(!check_only){
+  printf("TX_POOL_MAP: n41=[%u,%u] n1=%u n8=%u n78_r2=[%u,%u,%u,%u,%u]\n",
+   ac.ntx>0?ac.txidx[0]:0U,ac.ntx>1?ac.txidx[1]:0U,ac.txidx_n1,ac.txidx_n8,
+   t_r2[0],t_r2[1],t_r2[2],t_r2[3],t_r2[4]);
+ }
  unsigned char ax_tx[152],donor[452],out_tx[452],m1[42],m2[42];
  TRY(readmem(ADDR_TX_POOL+452*34,ax_tx,152));
  memset(m1,0,42);memset(m2,0,42);w16(m1,78);w16(m2,78);

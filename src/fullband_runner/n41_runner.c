@@ -13,7 +13,11 @@ extern int sim_at_dispatch(const char *command,char *reply,U cap);
 static int at(const char *command,char *reply,U cap){return sim_at_dispatch(command,reply,cap);}
 #else
 static int at(const char *command,char *reply,U cap){
- char shell[256];snprintf(shell,sizeof(shell),"mipc_wan_cli --at_cmd '%s'",command);void *f=popen(shell,"r");if(!f)return -250;
+ char shell[384];
+ snprintf(shell,sizeof(shell),
+  "mipc_wan_cli --at_cmd '%s' & p=$!; (sleep 12; kill -9 $p 2>/dev/null) </dev/null >/dev/null 2>&1 & w=$!; wait $p; r=$?; kill $w 2>/dev/null; exit $r",
+  command);
+ void *f=popen(shell,"r");if(!f)return -250;
  U n=(U)fread(reply,1,cap-1,f);reply[n]=0;int status=pclose(f);printf("AT %s %s",command,reply);
  return !status&&strstr(reply,"OK")?0:-251;
 }
@@ -37,9 +41,10 @@ static int boot_check(void){
 }
 static char cls_ch(U c){return c==0U?'A':(c==1U?'B':(c==2U?'C':(c==3U?'D':(c==17U?'-':'?'))));}
 
-/* Refresh NL1_RFD_Get_Band_Support_Mask cache & sync 128B NR mask to MRS SIM0/SIM1 */
+/* Refresh NL1_RFD_Get_Band_Support_Mask cache & sync NR hardware mask to MRS
+ * (supports both V109.P23 +0x2c00 and V86.P56 +0x2e80 with signature check so unrelated RAM is never touched) */
 static int refresh_nr_supported_mask_and_mrs(void){
- unsigned char z128[128]={0},m128[128]={0},flg=0;
+ unsigned char z128[128]={0},m128[128]={0},cur[16]={0},flg=0;
  char reply[1024];
  U sb_cnt=0;{unsigned char hb[2];TRY(readmem(g_md->nr_sb_cfg_num,hb,2U));sb_cnt=r16(hb);}
  if(sb_cnt!=8U)return -397;
@@ -50,8 +55,42 @@ static int refresh_nr_supported_mask_and_mrs(void){
  TRY(readmem(g_md->nr_band_mask_flag,&flg,1U));
  /* Expected word0=0x08000085 (n1,n3,n8,n28), word1=0x00000100 (n41), word2=0x00007000 (n77,n78,n79) */
  if(flg!=1U||r32(m128+0U)!=0x08000085U||r32(m128+4U)!=0x00000100U||r32(m128+8U)!=0x00007000U)return -398;
+ static const U cand_offs[2] = { 0x2c00U, 0x2e80U };
+ U found_off=0U;
+ for(U ci=0;ci<2U;ci++){
+  U a=g_md->mrs_context+cand_offs[ci];
+  if(!readmem(a,cur,16U)){
+   U w0=r32(cur),w1=r32(cur+4U),w2=r32(cur+8U);
+   if((w0==0x08000004U||w0==0x08000085U)&&w1==0x00000100U&&w2==0x00007000U){
+    found_off=cand_offs[ci];
+    break;
+   }
+  }
+ }
+ if(!found_off){
+  unsigned char sb[2048];
+  for(U off=0x2a00U;off<0x3400U&&!found_off;off+=2048U){
+   if(!readmem(g_md->mrs_context+off,sb,2048U)){
+    for(U k=0;k+12U<=2048U;k+=4U){
+     U w0=r32(sb+k),w1=r32(sb+k+4U),w2=r32(sb+k+8U);
+     if(w0==0x08000004U&&w1==0x00000100U&&w2==0x00007000U){
+      found_off=off+k;
+      break;
+     }
+    }
+   }
+  }
+ }
+ if(!found_off)return -399;
+ printf("MRS_NR_MASK_SYNC: off=0x%04x addr=0x%08x\n",found_off,g_md->mrs_context+found_off);
  for(U sim=0;sim<2U;sim++){
-  TRY(writebytes(g_md->mrs_context+sim*0xa13cU+0x2c00U,m128,128U));
+  U a=g_md->mrs_context+sim*0xa13cU+found_off;
+  if(!readmem(a,cur,16U)){
+   U w0=r32(cur),w1=r32(cur+4U),w2=r32(cur+8U);
+   if((w0==0x08000004U||w0==0x08000085U)&&w1==0x00000100U&&w2==0x00007000U){
+    TRY(writebytes(a,m128,16U));
+   }
+  }
  }
  return 0;
 }
