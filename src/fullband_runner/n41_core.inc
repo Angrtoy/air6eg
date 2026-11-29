@@ -803,6 +803,40 @@ static int prepare_fullband_cdf_shadow(void){
  return 0;
 }
 
+/* Synthesize hardware-safe 8-byte p_NR_RFD_CA_SRS_INFO struct for DRDI Set 8:
+ *  - Only n77/n78/n79 have 4-antenna SRS TX switching hardware (tx2_u dual-TX + 4-way ANT switch).
+ *  - n41 (single-TX woSRS PAMiD) and FDD bands (n1/n3/n8/n28) ALWAYS receive 0x07 (notSupported).
+ *  - Mode is 0x01 (1T4R) when coexisting with n41 or >=2 UHB UL CCs, else 0x02 (2T4R). */
+static int synth_ca_srs_entry(U srs_meta_ptr,const unsigned char *bps,U cnt,U *out_ptr){
+ if(!cnt||cnt>4U)return -322;
+ U ul_mask=0U,n_uhb_ul=0U,has_n41=0U;
+ for(U k=0;k<cnt;k++){
+  U b=r16(bps+k*4U),ul=bps[k*4U+2U];
+  if(b==41U)has_n41=1U;
+  if(ul!=0x11U){
+   ul_mask|=(1U<<k);
+   if(b==77U||b==78U||b==79U)n_uhb_ul++;
+  }
+ }
+ if(!n_uhb_ul){*out_ptr=0U;return 0;}
+ unsigned char uhb_mode=(has_n41||n_uhb_ul>=2U)?0x01U:0x02U;
+ unsigned char ent[8];
+ w32(ent+0U,srs_meta_ptr);
+ ent[4]=(unsigned char)ul_mask;
+ ent[5]=0x07U;ent[6]=0x07U;ent[7]=0x07U;
+ U mpos=0U;
+ for(U k=0;k<cnt;k++){
+  if(ul_mask&(1U<<k)){
+   U b=r16(bps+k*4U);
+   if(mpos>=3U)return -323;
+   ent[5U+mpos++]=(b==77U||b==78U||b==79U)?uhb_mode:0x07U;
+  }
+ }
+ U addr=ca_add_ro(ent,8U);if(!addr)return -217;
+ *out_ptr=addr;
+ return 0;
+}
+
 static int prepare_ca_and_mml1_shadow(int include_fullband_cdf){
  ca_used=0;ca_ro_cnt=0;memset(ca_sh,0,sizeof(ca_sh));
  unsigned char uhead_all[96];
@@ -829,6 +863,37 @@ static int prepare_ca_and_mml1_shadow(int include_fullband_cdf){
  TRY(readmem(oldcasrs,srs_buf,FULL_CA_ORIG_NUM*4U));
  TRY(readmem(oldcafpwr,fpwr_buf,FULL_CA_ORIG_NUM));
 
+ /* Validate live SRS_META pointer from factory ca[3] (n77 2T4R) before synthesizing n78/n79 SRS entries */
+ static const unsigned char srs_meta_sig[6]={0x80,0x80,0x00,0x80,0x80,0x00};
+ U srs3_ptr=r32(srs_buf+3U*4U);
+ if(!valid_ptr(srs3_ptr))return -321;
+ unsigned char srs3_ent[8],srs_sig[6];
+ TRY(readmem(srs3_ptr,srs3_ent,8U));
+ U srs_meta_ptr=r32(srs3_ent);
+ if(!valid_ptr(srs_meta_ptr)||srs3_ent[4]!=0x01U||srs3_ent[5]!=0x02U)return -321;
+ TRY(readmem(srs_meta_ptr,srs_sig,6U));
+ if(memcmp(srs_sig,srs_meta_sig,6U))return -321;
+
+ /* Enable 2T4R SRS TX switching on factory orig[0..79] n78 entries (ca[4,8..11]); preserve all other orig entries verbatim */
+ U srs_orig_n78=0U,srs_new_cnt=0U,srs_total_cnt=0U;
+ for(U i=0;i<FULL_CA_ORIG_NUM;i++){
+  if(r32(srs_buf+i*4U))continue;
+  U ndp=r32(captrs_buf+i*4U);if(!valid_ptr(ndp))continue;
+  unsigned char ond[16],odt[16],obp[16];
+  TRY(readmem(ndp,ond,16U));
+  U dtp=r32(ond+12U);if(!valid_ptr(dtp))continue;
+  TRY(readmem(dtp,odt,16U));
+  U ocnt=r32(odt),obpp=r32(odt+4U);
+  if(!ocnt||ocnt>4U||!valid_ptr(obpp))continue;
+  TRY(readmem(obpp,obp,ocnt*4U));
+  int has78=0;
+  for(U k=0;k<ocnt;k++)if(r16(obp+k*4U)==78U)has78=1;
+  if(!has78)continue;
+  U srs_addr=0U;
+  TRY(synth_ca_srs_entry(srs_meta_ptr,obp,ocnt,&srs_addr));
+  if(srs_addr){w32(srs_buf+i*4U,srs_addr);srs_orig_n78++;}
+ }
+
  U bp_base=ca_add(ca_bp_pool,sizeof(ca_bp_pool));
  U cc_base=ca_add(ca_cc_pool,sizeof(ca_cc_pool));
  if(!bp_base||!cc_base)return -217;
@@ -853,9 +918,14 @@ static int prepare_ca_and_mml1_shadow(int include_fullband_cdf){
   U idx=FULL_CA_ORIG_NUM+i;
   w32(captrs_buf+idx*4U,nd_addr);
   memcpy(hpue_buf+idx*4U,hpue_buf+sp->hp_donor*4U,4U);
-  memcpy(srs_buf+idx*4U,srs_buf+sp->srs_donor*4U,4U);
+  U srs_addr=0U;
+  TRY(synth_ca_srs_entry(srs_meta_ptr,ca_bp_pool+sp->bp_off,sp->cnt,&srs_addr));
+  w32(srs_buf+idx*4U,srs_addr);
+  if(srs_addr)srs_new_cnt++;
   fpwr_buf[idx]=fpwr_buf[sp->hp_donor];
  }
+ for(U i=0;i<FULL_CA_TOTAL_NUM;i++)if(r32(srs_buf+i*4U))srs_total_cnt++;
+ printf("CA_SRS_MAP: meta=0x%08x orig_n78=%u new_srs=%u total_srs=%u\n",srs_meta_ptr,srs_orig_n78,srs_new_cnt,srs_total_cnt);
  for(U i=0;i<FULL_CA_TOTAL_NUM;i++)w16(remap_buf+i*2U,ca_full_remap[i]);
  for(U i=0;i<FULL_CA_GROUP_NUM*3U;i++)w32(grp_buf+i*4U,ca_full_groups[i]);
 
@@ -1562,12 +1632,15 @@ static int verify_normal(void){
  unsigned char map[42];TRY(readmem(ADDR_TX_MAP,map,42U));if(r16(map)!=41U)return -235;
  for(U i=0;i<ac.ntx;i++){
   if(r16(map+2U+2U*pr.tx[i].column)!=ac.txidx[i])return -236;
-  TRY(readmem(ADDR_TX_POOL+452U*ac.txidx[i],scratch,452U));if(memcmp(scratch,ac.tx[i],452U))return -237;
+  TRY(readmem(ADDR_TX_POOL+452U*ac.txidx[i],scratch,452U));
+  if(memcmp(scratch,ac.tx[i],452U)){FAIL_DETAIL("rc=-237 kind=n41 i=%u idx=%u got0=0x%08x exp0=0x%08x",i,ac.txidx[i],r32(scratch),r32(ac.tx[i]));return -237;}
  }
  TRY(readmem(ADDR_TX_MAP_BASE+12U*42U,map,42U));if(r16(map)!=1U||r16(map+2U)!=ac.txidx_n1)return -236;
- TRY(readmem(ADDR_TX_POOL+452U*ac.txidx_n1,scratch,452U));if(memcmp(scratch,ac.tx_n1,452U))return -237;
+ TRY(readmem(ADDR_TX_POOL+452U*ac.txidx_n1,scratch,452U));
+ if(memcmp(scratch,ac.tx_n1,452U)){FAIL_DETAIL("rc=-237 kind=n1 idx=%u got0=0x%08x exp0=0x%08x",ac.txidx_n1,r32(scratch),r32(ac.tx_n1));return -237;}
  TRY(readmem(ADDR_TX_MAP_BASE+13U*42U,map,42U));if(r16(map)!=8U||r16(map+2U)!=ac.txidx_n8)return -236;
- TRY(readmem(ADDR_TX_POOL+452U*ac.txidx_n8,scratch,452U));if(memcmp(scratch,ac.tx_n8,452U))return -237;
+ TRY(readmem(ADDR_TX_POOL+452U*ac.txidx_n8,scratch,452U));
+ if(memcmp(scratch,ac.tx_n8,452U)){FAIL_DETAIL("rc=-237 kind=n8 idx=%u got0=0x%08x exp0=0x%08x",ac.txidx_n8,r32(scratch),r32(ac.tx_n8));return -237;}
 
  U root,pool;TRY(readword(ADDR_FR1_PTR,&root));if(!heap(root))return -238;TRY(readword(root,&pool));if(!heap(pool))return -238;
  static const U rx_cals[5]  = { 7U, 8U, 11U, 12U, 13U };

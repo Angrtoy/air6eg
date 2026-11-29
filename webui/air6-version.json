@@ -1,7 +1,7 @@
 {
-  "version": "2.6.10",
-  "buildCode": 2026112905,
+  "version": "2.6.11",
+  "buildCode": 2026112906,
   "releasedAt": "2026-11-29",
-  "title": "AirOS Pro v2.6.10 修复面板 LED 轮询竞态与无临时文件 MIPC 超时保护版",
+  "title": "AirOS Pro v2.6.11 修复 n78/n79 天线轮播 SRS 2T4R/1T4R 与 n1/n8 CA 组合版",
   "channel": "stable"
 }

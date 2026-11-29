@@ -40,6 +40,7 @@ static int boot_check(void){
 #endif
 }
 static char cls_ch(U c){return c==0U?'A':(c==1U?'B':(c==2U?'C':(c==3U?'D':(c==17U?'-':'?'))));}
+static const char *srs_str(U m){return m==2U?"2T4R":(m==1U?"1T4R":"-");}
 
 /* Refresh NL1_RFD_Get_Band_Support_Mask cache & sync NR hardware mask to MRS
  * (supports both V109.P23 +0x2c00 and V86.P56 +0x2e80 with signature check so unrelated RAM is never touched) */
@@ -156,20 +157,31 @@ static int probe_readonly(const char *profile_path){
  U page0=r32(cstate+0x2cU),cur_pg=r32(cstate+0x30U),end_pg=r32(cstate+0x38U);
  printf("PROBE cap_state: page0=0x%08x cur_pg=0x%08x end_pg=0x%08x | src=0x%08x band_list=0x%08x_0x%08x ul_cca=0x%08x\n",
   page0,cur_pg,end_pg,r32(cs+4U),r32(bl),r32(bl+4U),r32(bl+8U));
- U pg=page0,total_r=0U,pg_guard=0U;
+ U pg=page0,total_r=0U,pg_guard=0U,srs_combos=0U,srs_n77=0U,srs_n78=0U,srs_n79=0U,srs_bad=0U;
  while(heap(pg)&&++pg_guard<=6U){
   U cnt=(pg==cur_pg&&end_pg>=pg&&end_pg<=pg+8800U)?(end_pg-pg)/88U:100U;
   for(U r=0;r<cnt;r++){
    unsigned char rec[88],b[4][20]={{0}};TRY(readmem(pg+r*88U,rec,88U));
    U bp=r32(rec+0x18U),tcc=rec[0x30U];if(tcc>4U)tcc=4U;
    for(U k=0;k<tcc;k++)if(heap(bp))TRY(readmem(bp+k*20U,b[k],20U));
+   int has_srs=0;
    printf("PROBE comb[%3u]: type=%2u fsc=%3u tcc=%u ",total_r++,r32(rec+0x1cU),r16(rec+0x28U),tcc);
-   for(U k=0;k<tcc;k++)printf("%sn%u(%c/%c)",k?"+":"",r16(b[k]+0x0cU),cls_ch(b[k][0x0eU]),cls_ch(b[k][0x0fU]));
+   for(U k=0;k<tcc;k++){
+    U bd=r16(b[k]+0x0cU),sm=b[k][4];
+    printf("%sn%u(%c/%c",k?"+":"",bd,cls_ch(b[k][0x0eU]),cls_ch(b[k][0x0fU]));
+    if(sm==1U||sm==2U){
+     printf(",%s",srs_str(sm));has_srs=1;
+     if(bd==77U)srs_n77++;else if(bd==78U)srs_n78++;else if(bd==79U)srs_n79++;else srs_bad++;
+    }
+    printf(")");
+   }
+   if(has_srs)srs_combos++;
    printf(" flg=0x%08x\n",r32(rec+0x2cU));
   }
   if(pg==cur_pg)break;
   TRY(readword(pg+8800U,&pg));
  }
+ printf("PROBE srs_summary: combos=%u n77=%u n78=%u n79=%u non_uhb_err=%u\n",srs_combos,srs_n77,srs_n78,srs_n79,srs_bad);
  printf("PROBE total_compiled_combos=%u\n",total_r);
  return 0;
 }
