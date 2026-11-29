@@ -1,7 +1,7 @@
 {
-  "version": "2.6.9",
-  "buildCode": 2026112904,
+  "version": "2.6.10",
+  "buildCode": 2026112905,
   "releasedAt": "2026-11-29",
-  "title": "AirOS Pro v2.6.9 修复 V86.P56 TX 槽位冲突(-237)、MRS 掩码偏移与 MIPC 并发锁版",
+  "title": "AirOS Pro v2.6.10 修复面板 LED 轮询竞态与无临时文件 MIPC 超时保护版",
   "channel": "stable"
 }

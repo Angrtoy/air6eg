@@ -199,22 +199,15 @@ lan_update() {
 }
 
 mipc_led() {
-	local out p t=5
+	local p w
 	[ -d /tmp/air6-nr-worker.lock ] && return 1
 	grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null || return 1
-	out="/tmp/air6-led-mipc.$$"
-	mipc_wan_cli "$@" >"$out" 2>/dev/null &
+	mipc_wan_cli "$@" 2>/dev/null &
 	p=$!
-	while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do
-		sleep 1
-		t=$((t - 1))
-	done
-	if kill -0 "$p" 2>/dev/null; then
-		kill -9 "$p" 2>/dev/null || true
-		wait "$p" 2>/dev/null || true
-	fi
-	cat "$out" 2>/dev/null || true
-	rm -f "$out"
+	( sleep 5; kill -9 "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+	w=$!
+	wait "$p" 2>/dev/null || true
+	kill "$w" 2>/dev/null || true
 }
 
 sim_update() {
@@ -236,6 +229,7 @@ sim_update() {
 	# `--show_sim_status` 会走 argc==2 分支并打印状态。
 	# 输出形如 MIPC_SIM_STATUS_READY / _COMPLETE_READY / _NOT_INSERT ...
 	out=$(mipc_led --show_sim_status)
+	[ -z "$out" ] && return
 	if echo "$out" | grep -qE 'READY|CFUN[[:space:]]*1|RADIO_STATE_ON'; then
 		led_apply "aw9523:sim:green" on
 		led_apply "aw9523:sim:red" off
@@ -278,6 +272,9 @@ modem_leds_update() {
 			rat="5G"
 		elif echo "$rat_out" | grep -q 'registered: 4G'; then
 			rat="4G"
+		elif [ -z "$sig_out" ] && [ -z "$rat_out" ]; then
+			[ -d /tmp/air6-nr-worker.lock ] && return
+			grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null || return
 		fi
 	fi
 
@@ -358,7 +355,7 @@ case "$1" in
 		( while :; do sleep "$POLL_LAN";  lan_update;  done ) & PIDS="$PIDS $!"
 		( while :; do sleep "$POLL_WIFI"; wifi_update; done ) & PIDS="$PIDS $!"
 		( while :; do sleep "$POLL_SIM";  sim_update;  done ) & PIDS="$PIDS $!"
-		( while :; do sleep "$POLL_LTE";  modem_leds_update; done ) & PIDS="$PIDS $!"
+		( sleep 2; while :; do sleep "$POLL_LTE"; modem_leds_update; done ) & PIDS="$PIDS $!"
 
 		# 忽略会话退出 SIGHUP; 收到 TERM/INT 时连轮询子进程一起结束, 否则它们会变成孤儿继续抢灯。
 		trap '' HUP

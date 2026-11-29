@@ -14,18 +14,16 @@ clear_sms_prompt() {
 
 atn=0
 mipc_timed() {
-    local t="$1" p out
+    local t="$1" p w
     shift
     [ -d /tmp/air6-nr-worker.lock ] && return 1
     grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null || return 1
-    atn=$((atn + 1))
-    out=/tmp/air6-nw-m.$$.$atn
-    mipc_wan_cli "$@" >"$out" 2>/dev/null &
+    mipc_wan_cli "$@" 2>/dev/null &
     p=$!
-    while [ "$t" -gt 0 ] && kill -0 "$p" 2>/dev/null; do sleep 1; t=$((t - 1)); done
-    if kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi
-    tr -d '\r' <"$out" 2>/dev/null || true
-    rm -f "$out"
+    ( sleep "$t"; kill -9 "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+    w=$!
+    wait "$p" 2>/dev/null || true
+    kill "$w" 2>/dev/null || true
 }
 
 at() {
