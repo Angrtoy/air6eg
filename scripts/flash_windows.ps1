@@ -155,7 +155,6 @@ $PubKey = (Get-Content -Raw "$KeyFile.pub" -Encoding UTF8).Trim()
 Write-Host "====================================================================" -ForegroundColor Cyan
 Write-Host " SoftBank Air6 黄金成品固件 — Windows 免依赖全自动一键刷机程序" -ForegroundColor Cyan
 Write-Host " 特性: 自动发现网关/USB · 保护原机 IMEI/校准 · 断点/半刷状态自动自愈" -ForegroundColor Cyan
-Write-Host " 官方交流 QQ 群: 1137666723" -ForegroundColor Cyan
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 # 6. Pre-flight local repository SHA-256 integrity check & CRLF auto-heal
@@ -733,7 +732,6 @@ if ($OnlineIp) {
 }
 Write-Host "  - 默认 Wi-Fi : AP_MTK_MLO / AP_MTK_2.4G  (默认密码: 12345678)" -ForegroundColor Green
 Write-Host "  - 本机备份   : 已妥善保存在仓库 device_backups\ 目录" -ForegroundColor Green
-Write-Host "  - 官方 QQ 群 : 1137666723" -ForegroundColor Green
 
 # Read-only check if user's PC NIC is manually pinned to 192.168.3.x static IP (never modifies any NIC!)
 try {

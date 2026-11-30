@@ -487,7 +487,6 @@ def verify_post_reboot(key_path: Path, custom_ip: str | None = None, wait_sec: i
                         print(f"  - 管理控制台: http://{ip} (兼容 http://192.168.3.1)")
                         print("  - 默认 Wi-Fi: AP_MTK_MLO / AP_MTK_2.4G (密码: 12345678)")
                         print(f"  - SSH 登录  : ssh root@{ip} (端口 22 默认免密)")
-                        print("  - 官方 QQ 群: 1137666723")
                         print("============================================================")
                         return
             except Exception:
@@ -514,7 +513,7 @@ def main() -> None:
 
     print("============================================================")
     print(" SoftBank Air6 黄金成品固件 — 跨平台全自动一键刷机程序")
-    print(f" 本地仓库: {REPO_DIR}  |  官方 QQ 群: 1137666723")
+    print(f" 本地仓库: {REPO_DIR}")
     print("============================================================")
 
     verify_local_checksums()

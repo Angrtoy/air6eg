@@ -4,7 +4,7 @@
     <project>evb6990_cpe_mt7990_emmc</project>
     <dagent>DA_BR.bin</dagent>
     <scatter>../MT6990_AirOS_scatter.xml</scatter>
-    <contact>QQ_Group_1137666723</contact>
+    <contact>AirOS</contact>
     <build_time>2026-11-28 18:00:00</build_time>
     <build_version>AirOS_Golden_V109_P23_512M_DualSlot</build_version>
 </flash-mode>
