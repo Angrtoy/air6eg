@@ -1,7 +1,7 @@
-/* Unified Full-Band + CA-232 + MML1 native unlock engine for MediaTek T830 (V109.P23 & V86.P56):
+/* Unified Full-Band + CA-237 + MML1 native unlock engine for MediaTek T830 (V109.P23 & V86.P56):
  *  - 5G NR (8 bands): n1, n3, n8, n28, n41 (2496-2690 MHz + PA100), n77, n78, n79
  *  - 4G LTE (6 bands): B1, B3, B8, B28, B41, B42
- *  - 5G SA CA (232 combinations across 14 groups + MML1 hardware routing, incl. bidirectional n1+n78, n8+n78, n8+n41, n1+n3)
+ *  - 5G SA CA (237 combinations across 14 groups + MML1 hardware routing, incl. n28+n41+n41 & n41+n41+n79 NCCA 3CC)
  *  - Per-unit hardware-safe calibration inheritance from each device's own factory NVRAM */
 #include "ca_mml1_tables.inc"
 #include "tpc_policy_tables.inc"
@@ -464,6 +464,63 @@ static int synth_non_ncca_group(U rgns,const U *dl_b,const U *ul_b,U ul_cnt,unsi
      if(prev_sn)TRY(ca_fix(prev_sn,0U,sn_addr));
      prev_sn=sn_addr;
     }
+   }
+  }
+ }
+ memset(out_ur,0,20U);
+ w32(out_ur+0U,first_sn);w32(out_ur+4U,dlb_addr);w32(out_ur+8U,ulb_addr);
+ return 0;
+}
+
+/* Synthesize 3-region MML1 usage entries combining factory DRDI Set 8 n41 NCCA (ncca2[2] + ncca4[10..14])
+ * with an independent partner band (n28 LB or n79 UHB) while respecting single-TX0 hardware limits. */
+static int synth_n41_ncca_3rgn_group(U partner_b,int partner_first,const U *ul_b,U ul_cnt,unsigned char out_ur[20]){
+ static const U n41_rx[4][2] = { {0x1012U,0x1012U}, {0x5052U,0x505bU}, {0x5063U,0x506aU}, {0x5073U,0x5073U} };
+ const struct sb_oa_info *pi=find_sb_oa(partner_b),*ui[2]={0};
+ if(!pi||ul_cnt<1U||ul_cnt>2U)return -312;
+ for(U k=0;k<ul_cnt;k++){ui[k]=find_sb_oa(ul_b[k]);if(!ui[k])return -312;}
+ U dl_b[3];
+ if(partner_first){dl_b[0]=partner_b;dl_b[1]=41U;dl_b[2]=41U;}
+ else{dl_b[0]=41U;dl_b[1]=41U;dl_b[2]=partner_b;}
+ unsigned char dlb_raw[12]={0},ulb_raw[12]={0};
+ for(U k=0;k<3U;k++){w16(dlb_raw+k*4U,0x0020U);w16(dlb_raw+k*4U+2U,dl_b[k]);}
+ for(U k=0;k<3U;k++){
+  if(k<ul_cnt){w16(ulb_raw+k*4U,0x0020U);w16(ulb_raw+k*4U+2U,ul_b[k]);}
+  else{w16(ulb_raw+k*4U,0x0000U);w16(ulb_raw+k*4U+2U,0xfffdU);}
+ }
+ U dlb_addr=ca_add_ro(dlb_raw,12U),ulb_addr=ca_add_ro(ulb_raw,12U);
+ if(!dlb_addr||!ulb_addr)return -313;
+ U n_t=(ul_cnt==1U)?ui[0]->ntx:1U;
+ U first_sn=0,prev_sn=0;
+ for(U rp=0;rp<pi->nrx;rp++){
+  for(U nr=0;nr<4U;nr++){
+   for(U tm=0;tm<n_t;tm++){
+    unsigned char pl[40]={0},sn[12]={0};
+    U sc[3],fc[3];
+    if(partner_first){
+     w16(pl+0U,pi->rx[rp]);w16(pl+2U,n41_rx[nr][0]);w16(pl+4U,n41_rx[nr][1]);
+     sc[0]=pi->comp;sc[1]=0x0007U;sc[2]=0x000eU;
+     fc[0]=pi->comp;fc[1]=0x0007U;fc[2]=0x0011U;
+    }else{
+     w16(pl+0U,n41_rx[nr][0]);w16(pl+2U,n41_rx[nr][1]);w16(pl+4U,pi->rx[rp]);
+     sc[0]=0x0007U;sc[1]=0x000eU;sc[2]=pi->comp;
+     fc[0]=0x0007U;fc[1]=0x0011U;fc[2]=pi->comp;
+    }
+    for(U u=0;u<3U;u++){
+     U tx_tag=0xffe8U;
+     if(ul_cnt==1U&&u==0U)tx_tag=ui[0]->tx[tm];
+     else if(ul_cnt==2U&&u<2U)tx_tag=ui[u]->tx_2ul;
+     w16(pl+6U+u*2U,tx_tag);
+    }
+    for(U k=0;k<3U;k++)for(U u=0;u<3U;u++)w16(pl+12U+(k*3U+u)*2U,sc[k]);
+    for(U k=0;k<3U;k++)w16(pl+30U+k*2U,fc[k]);
+    pl[36U]=(unsigned char)ui[0]->ant;pl[37U]=0U;
+    U pl_addr=ca_add_ro(pl,38U);if(!pl_addr)return -313;
+    w32(sn+0U,0U);w32(sn+4U,3U<<16);w32(sn+8U,pl_addr);
+    U sn_addr=ca_add(sn,12U);if(!sn_addr)return -313;
+    if(!first_sn)first_sn=sn_addr;
+    if(prev_sn)TRY(ca_fix(prev_sn,0U,sn_addr));
+    prev_sn=sn_addr;
    }
   }
  }
@@ -995,6 +1052,17 @@ static int prepare_ca_and_mml1_shadow(int include_fullband_cdf){
   {{ 3U,28U,79U},{ 3U,79U},2U}, {{ 3U,28U,79U},{28U,79U},2U}
  };
  for(U i=0;i<20U;i++){if(n7>=160U)return -319;TRY(synth_non_ncca_group(3U,syn3[i].dl,syn3[i].ul,syn3[i].ucnt,u7[n7]));n7++;}
+
+ /* 2c. Synthesize 3-region n41 NCCA groups: n28+n41+n41 (1UL only, shared TX0) & n41+n41+n79 (1UL/2UL) */
+ static const struct { U partner; int first; U ul[2],ucnt; } syn3_n41_ncca[5] = {
+  { 28U, 1, {28U, 0U}, 1U }, { 28U, 1, {41U, 0U}, 1U },
+  { 79U, 0, {41U, 0U}, 1U }, { 79U, 0, {79U, 0U}, 1U }, { 79U, 0, {41U, 79U}, 2U }
+ };
+ for(U i=0;i<5U;i++){
+  if(n7>=160U)return -319;
+  TRY(synth_n41_ncca_3rgn_group(syn3_n41_ncca[i].partner,syn3_n41_ncca[i].first,syn3_n41_ncca[i].ul,syn3_n41_ncca[i].ucnt,u7[n7]));
+  n7++;
+ }
 
  TRY(build_sorted_usage_slice(0U,2U,u6,n6));
  TRY(build_sorted_usage_slice(1U,3U,u7,n7));

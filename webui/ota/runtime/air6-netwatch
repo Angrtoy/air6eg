@@ -147,6 +147,7 @@ heal_detached_modem() {
     flush_ppe_flows
     deact_wan_pdn
     at "AT+EMMCHLCK=0" 5 >/dev/null
+    rm -f /tmp/air6-auto-100m.active
     wan_apn=$(uci -q get network.wan.apn || true)
     if [ -n "$wan_apn" ]; then
         cgd=$(at "AT+CGDCONT?" 5)
@@ -602,7 +603,12 @@ while :; do
                     prev_rx=$(ccmni_stat_sum rx_packets)
                     prev_tx=$(ccmni_stat_sum tx_packets)
                 fi ;;
-            3)  if [ "$tx_delta" -ge 4 ] && [ "$rx_delta" -le 0 ]; then
+            3)  if [ -f /tmp/air6-auto-100m.active ]; then
+                    log "no internet for ~90s while auto-100MHz Mode 2 active -> clearing EMMCHLCK=0 failsafe & redialing"
+                    at "AT+EMMCHLCK=0" 5 >/dev/null
+                    rm -f /tmp/air6-auto-100m.active
+                    clean_redial_wan 1
+                elif [ "$tx_delta" -ge 4 ] && [ "$rx_delta" -le 0 ]; then
                     log "no internet for ~90s with ccmni RX stalled (tx+$tx_delta rx+$rx_delta) -> cycling CFUN=0/1 & fresh PDN"
                     clean_redial_wan 1
                 else

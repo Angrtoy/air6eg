@@ -1,12 +1,12 @@
-/* Auto-generated verified NL1_CAP (232 combos, 14 groups) + MML1 OA/Usage tables for DRDI Set 8
- * (includes n1 & n8 standalone + bidirectional n1+n78, n8+n78, n8+n41, n1+n3 2CC/3CC SA CA). */
+/* Auto-generated verified NL1_CAP (237 combos, 14 groups) + MML1 OA/Usage tables for DRDI Set 8
+ * (includes n1 & n8 standalone, bidirectional n1/n8+n78/n41/n3, and non-contiguous n28+n41+n41 & n41+n41+n79 3CC SA CA). */
 #define FULL_CA_ORIG_NUM   80U
-#define FULL_CA_NEW_NUM    152U
-#define FULL_CA_TOTAL_NUM  232U
+#define FULL_CA_NEW_NUM    157U
+#define FULL_CA_TOTAL_NUM  237U
 #define FULL_CA_GROUP_NUM  14U
 
 struct ca_new_spec { unsigned char cnt, nd_donor, hp_donor, srs_donor; unsigned short h2, w8, bp_off, cc_off; };
-static const struct ca_new_spec ca_new_specs[152] = {
+static const struct ca_new_spec ca_new_specs[157] = {
  { 1U,  0U, 0U,  0U, 0x0003U, 2U,    0U, 0x0000U }, /* [ 80] n41(C/A) */
  { 1U,  0U, 0U,  0U, 0x0003U, 2U,    4U, 0x0006U }, /* [ 81] n3(B/A) */
  { 1U,  0U, 0U,  0U, 0x0003U, 2U,    8U, 0x000cU }, /* [ 82] n41(C/C) */
@@ -159,9 +159,14 @@ static const struct ca_new_spec ca_new_specs[152] = {
  { 3U,  0U, 4U,  0U, 0x0003U, 3U, 1488U, 0x00b1U }, /* [229] n8(A/-)+n78(A/A)+n78(A/-) */
  { 3U,  0U, 4U,  0U, 0x0017U, 3U, 1500U, 0x014aU }, /* [230] n1(A/A)+n78(A/A)+n78(A/-) */
  { 3U,  0U, 4U,  0U, 0x0017U, 3U, 1512U, 0x0153U }, /* [231] n8(A/A)+n78(A/A)+n78(A/-) */
+ { 3U,  0U, 0U,  0U, 0x0003U, 3U, 1524U, 0x008dU }, /* [232] n28(A/A)+n41(A/-)+n41(A/-) */
+ { 3U,  0U, 2U,  0U, 0x0003U, 3U, 1536U, 0x0096U }, /* [233] n28(A/-)+n41(A/A)+n41(A/-) */
+ { 3U,  0U, 2U,  0U, 0x0003U, 3U, 1548U, 0x00baU }, /* [234] n41(A/A)+n41(A/-)+n79(A/-) */
+ { 3U,  0U, 4U,  0U, 0x0003U, 3U, 1560U, 0x00c3U }, /* [235] n41(A/-)+n41(A/-)+n79(A/A) */
+ { 3U,  0U, 2U,  0U, 0x0003U, 3U, 1572U, 0x015cU }, /* [236] n41(A/A)+n41(A/-)+n79(A/A) */
 };
 
-static const unsigned char ca_bp_pool[1524] = {
+static const unsigned char ca_bp_pool[1584] = {
  0x29, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x01, 0x29, 0x00, 0x02, 0x02, 0x29, 0x00, 0x00, 0x03, 0x4d, 0x00, 0x00, 0x03, 0x29, 0x00, 0x02, 0x03,
  0x1c, 0x00, 0x00, 0x00, 0x29, 0x00, 0x11, 0x00, 0x1c, 0x00, 0x11, 0x00, 0x29, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x11, 0x00,
  0x03, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x11, 0x00, 0x03, 0x00, 0x11, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x11, 0x00,
@@ -225,7 +230,13 @@ static const unsigned char ca_bp_pool[1524] = {
  0x4e, 0x00, 0x00, 0x02, 0x08, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x11, 0x00, 0x4e, 0x00, 0x11, 0x00,
  0x01, 0x00, 0x11, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x11, 0x00, 0x08, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x11, 0x00, 0x4e, 0x00, 0x11, 0x00,
  0x08, 0x00, 0x11, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x11, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x11, 0x00,
- 0x08, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x11, 0x00
+ 0x08, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x11, 0x00,
+ /* Non-contiguous 3CC n41 NCCA combos: [232..233] n28+n41+n41, [234..236] n41+n41+n79 */
+ 0x1c, 0x00, 0x00, 0x00, 0x29, 0x00, 0x11, 0x00, 0x29, 0x00, 0x11, 0x00,
+ 0x1c, 0x00, 0x11, 0x00, 0x29, 0x00, 0x00, 0x00, 0x29, 0x00, 0x11, 0x00,
+ 0x29, 0x00, 0x00, 0x00, 0x29, 0x00, 0x11, 0x00, 0x4f, 0x00, 0x11, 0x00,
+ 0x29, 0x00, 0x11, 0x00, 0x29, 0x00, 0x11, 0x00, 0x4f, 0x00, 0x00, 0x00,
+ 0x29, 0x00, 0x00, 0x00, 0x29, 0x00, 0x11, 0x00, 0x4f, 0x00, 0x00, 0x00
 };
 
 static const unsigned char ca_cc_pool[649] = {
@@ -262,8 +273,8 @@ static const unsigned char ca_cc_pool[649] = {
  0x00, 0x07, 0x01, 0x01, 0x00, 0x03, 0x01, 0x00, 0x03
 };
 
-static const unsigned short ca_full_remap[232] = {
- 0U, 1U, 2U, 3U, 4U, 5U, 203U, 204U, 80U, 81U, 6U, 8U, 12U, 82U, 7U, 9U, 13U, 83U, 84U, 10U, 85U, 11U, 23U, 86U, 87U, 88U, 89U, 90U, 91U, 92U, 93U, 94U, 95U, 96U, 97U, 98U, 24U, 25U, 21U, 22U, 16U, 17U, 14U, 15U, 18U, 19U, 26U, 27U, 28U, 36U, 205U, 206U, 207U, 208U, 209U, 210U, 211U, 212U, 99U, 100U, 101U, 20U, 29U, 30U, 31U, 32U, 33U, 34U, 35U, 213U, 214U, 102U, 103U, 104U, 105U, 106U, 107U, 108U, 109U, 110U, 111U, 112U, 113U, 114U, 115U, 116U, 117U, 118U, 119U, 120U, 121U, 122U, 123U, 124U, 125U, 126U, 127U, 215U, 216U, 217U, 218U, 219U, 220U, 128U, 129U, 130U, 131U, 132U, 133U, 221U, 222U, 223U, 134U, 135U, 136U, 137U, 138U, 139U, 140U, 141U, 224U, 225U, 142U, 143U, 144U, 145U, 146U, 147U, 148U, 149U, 150U, 151U, 152U, 153U, 154U, 155U, 156U, 157U, 158U, 159U, 160U, 161U, 162U, 163U, 164U, 165U, 166U, 167U, 168U, 169U, 37U, 38U, 40U, 41U, 42U, 46U, 47U, 49U, 50U, 51U, 55U, 56U, 57U, 226U, 227U, 228U, 229U, 170U, 171U, 172U, 173U, 174U, 175U, 176U, 177U, 178U, 179U, 180U, 181U, 182U, 183U, 184U, 39U, 43U, 44U, 45U, 48U, 52U, 53U, 54U, 58U, 230U, 231U, 185U, 186U, 187U, 188U, 189U, 190U, 191U, 192U, 193U, 194U, 195U, 196U, 59U, 60U, 62U, 63U, 64U, 68U, 69U, 71U, 72U, 73U, 77U, 78U, 197U, 198U, 199U, 200U, 201U, 202U, 61U, 65U, 66U, 67U, 70U, 74U, 75U, 76U, 79U
+static const unsigned short ca_full_remap[237] = {
+ 0U, 1U, 2U, 3U, 4U, 5U, 203U, 204U, 80U, 81U, 6U, 8U, 12U, 82U, 7U, 9U, 13U, 83U, 84U, 10U, 85U, 11U, 23U, 86U, 87U, 88U, 89U, 90U, 91U, 92U, 93U, 94U, 95U, 96U, 97U, 98U, 24U, 25U, 21U, 22U, 16U, 17U, 14U, 15U, 18U, 19U, 26U, 27U, 28U, 36U, 205U, 206U, 207U, 208U, 209U, 210U, 211U, 212U, 99U, 100U, 101U, 20U, 29U, 30U, 31U, 32U, 33U, 34U, 35U, 213U, 214U, 102U, 103U, 104U, 105U, 106U, 107U, 108U, 109U, 110U, 111U, 112U, 113U, 114U, 115U, 116U, 117U, 118U, 119U, 120U, 121U, 122U, 123U, 124U, 125U, 126U, 127U, 215U, 216U, 217U, 218U, 219U, 220U, 128U, 129U, 130U, 131U, 132U, 133U, 221U, 222U, 223U, 134U, 135U, 136U, 137U, 138U, 139U, 140U, 141U, 224U, 225U, 142U, 143U, 144U, 145U, 146U, 147U, 148U, 149U, 150U, 151U, 152U, 153U, 154U, 155U, 156U, 157U, 158U, 159U, 160U, 161U, 162U, 163U, 164U, 165U, 166U, 167U, 168U, 169U, 37U, 38U, 40U, 41U, 42U, 46U, 47U, 49U, 50U, 51U, 55U, 56U, 57U, 226U, 227U, 228U, 229U, 232U, 233U, 234U, 235U, 170U, 171U, 172U, 173U, 174U, 175U, 176U, 177U, 178U, 179U, 180U, 181U, 182U, 183U, 184U, 39U, 43U, 44U, 45U, 48U, 52U, 53U, 54U, 58U, 230U, 231U, 236U, 185U, 186U, 187U, 188U, 189U, 190U, 191U, 192U, 193U, 194U, 195U, 196U, 59U, 60U, 62U, 63U, 64U, 68U, 69U, 71U, 72U, 73U, 77U, 78U, 197U, 198U, 199U, 200U, 201U, 202U, 61U, 65U, 66U, 67U, 70U, 74U, 75U, 76U, 79U
 };
 
 static const U ca_full_groups[42] = {
@@ -278,9 +289,9 @@ static const U ca_full_groups[42] = {
  0x00003200U, 0x00002100U, 103U,
  0x00003200U, 0x00002200U, 112U,
  0x00003300U, 0x00001100U, 122U,
- 0x00003300U, 0x00002200U, 167U,
- 0x00004400U, 0x00001100U, 193U,
- 0x00004400U, 0x00002200U, 217U,
+ 0x00003300U, 0x00002200U, 171U,
+ 0x00004400U, 0x00001100U, 198U,
+ 0x00004400U, 0x00002200U, 222U,
 };
 
 static const unsigned char oa_add_rx_2rx_9[26] = { 0x4e, 0x00, 0x02, 0x00, 0x12, 0x00, 0xff, 0xff, 0x03, 0x00, 0x03, 0x00, 0x0c, 0x01, 0x0f, 0x01, 0x03, 0x01, 0x02, 0x00, 0x09, 0x00, 0x0c, 0x00, 0x09, 0x00 };

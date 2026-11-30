@@ -34,7 +34,7 @@ local function send_json(status_code, tbl, extra_headers)
 		io.write("Vary: Origin\r\n")
 	end
 	io.write("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
-	io.write("Access-Control-Allow-Headers: Content-Type, X-Air6-Session, X-Filename\r\n")
+	io.write("Access-Control-Allow-Headers: Content-Type, Authorization, X-Air6-Session, X-Filename\r\n")
 	if type(extra_headers) == "table" then
 		for _, hline in ipairs(extra_headers) do
 			io.write(hline .. "\r\n")
@@ -166,6 +166,11 @@ local function extract_request_session_token()
 	local hdr_tok = trim(os.getenv("HTTP_X_AIR6_SESSION") or ""):lower()
 	if #hdr_tok == 64 and hdr_tok:match("^%x+$") then
 		return hdr_tok
+	end
+	local auth_hdr = trim(os.getenv("HTTP_AUTHORIZATION") or "")
+	local bearer_tok = auth_hdr:match("^[Bb][Ee][Aa][Rr][Ee][Rr]%s+(%x+)$")
+	if bearer_tok and #bearer_tok == 64 then
+		return bearer_tok:lower()
 	end
 	local ck = os.getenv("HTTP_COOKIE") or ""
 	local ck_tok = ck:match("air6_sid=(%x+)")
@@ -497,6 +502,7 @@ end
 
 function RF_LOCK.read_uci()
 	local u_rf = uci_mod.cursor()
+	local ap100 = trim(u_rf:get("network", "rf_lock", "auto_prefer_100m") or "")
 	return {
 		imsi = trim(u_rf:get("network", "rf_lock", "imsi") or ""),
 		cellPersist = (trim(u_rf:get("network", "rf_lock", "cell_lock_persist") or "0") == "1"),
@@ -504,12 +510,15 @@ function RF_LOCK.read_uci()
 		cellPci = trim(u_rf:get("network", "rf_lock", "cell_pci") or ""),
 		cellLockType = tonumber(u_rf:get("network", "rf_lock", "cell_lock_type") or "2") or 2,
 		cellAct = tonumber(u_rf:get("network", "rf_lock", "cell_act") or "11") or 11,
+		lockSource = trim(u_rf:get("network", "rf_lock", "lock_source") or ""),
+		autoPrefer100m = (ap100 ~= "0"),
 	}
 end
 
-function RF_LOCK.save_cell_uci(imsi, persist, act, arfcn, pci, lock_type)
+function RF_LOCK.save_cell_uci(imsi, persist, act, arfcn, pci, lock_type, lock_source, auto_prefer_100m)
 	local u_rf = uci_mod.cursor()
 	if persist and (tonumber(arfcn) or 0) > 0 then
+		local src = trim(tostring(lock_source or "manual"))
 		u_rf:set("network", "rf_lock", "rf_lock")
 		u_rf:set("network", "rf_lock", "imsi", trim(imsi or ""))
 		u_rf:set("network", "rf_lock", "cell_lock_persist", "1")
@@ -522,19 +531,34 @@ function RF_LOCK.save_cell_uci(imsi, persist, act, arfcn, pci, lock_type)
 		end
 		local lt = (tonumber(lock_type) == 0) and "0" or "2"
 		u_rf:set("network", "rf_lock", "cell_lock_type", lt)
+		u_rf:set("network", "rf_lock", "lock_source", src)
+		if auto_prefer_100m ~= nil then
+			u_rf:set("network", "rf_lock", "auto_prefer_100m", (auto_prefer_100m == false or tostring(auto_prefer_100m) == "0") and "0" or "1")
+		end
 		u_rf:commit("network")
+		if src == "auto_100m" then
+			write_file_str("/tmp/air6-auto-100m.active", tostring(math.floor(tonumber(arfcn))) .. "\n")
+		else
+			os.remove("/tmp/air6-auto-100m.active")
+		end
 	else
-		if u_rf:get("network", "rf_lock") then
+		if u_rf:get("network", "rf_lock") or auto_prefer_100m ~= nil then
+			u_rf:set("network", "rf_lock", "rf_lock")
 			u_rf:set("network", "rf_lock", "cell_lock_persist", "0")
 			u_rf:delete("network", "rf_lock", "cell_arfcn")
 			u_rf:delete("network", "rf_lock", "cell_pci")
+			u_rf:delete("network", "rf_lock", "lock_source")
+			if auto_prefer_100m ~= nil then
+				u_rf:set("network", "rf_lock", "auto_prefer_100m", (auto_prefer_100m == false or tostring(auto_prefer_100m) == "0") and "0" or "1")
+			end
 			u_rf:commit("network")
 		end
+		os.remove("/tmp/air6-auto-100m.active")
 	end
 end
 
-function RF_LOCK.clear_cell_uci()
-	RF_LOCK.save_cell_uci("", false, 11, 0, nil, 2)
+function RF_LOCK.clear_cell_uci(auto_prefer_100m)
+	RF_LOCK.save_cell_uci("", false, 11, 0, nil, 2, nil, auto_prefer_100m)
 end
 
 -- Fallback serving-cell parser from AT+ECELL when MD800 is in RRC_IDLE (AT+EDMFAPP=6,4 returns empty)
@@ -7050,7 +7074,7 @@ elseif action == "set_celllock" then
 	local cur_m = collect_modem_cached(false)
 	if body.unlock then
 		local resp = at_cmd("AT+EMMCHLCK=0")
-		RF_LOCK.clear_cell_uci()
+		RF_LOCK.clear_cell_uci("0")
 		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
 		local m = collect_modem_cached(true)
 		if not m.cellLocked and not resp:find("ERROR", 1, true) then
@@ -7796,6 +7820,9 @@ elseif action == "system_action" then
 		os.remove(ADM_PWD_FILE)
 		os.remove(WEB_SESS_FILE)
 		os.remove(LOGIN_GUARD_FILE)
+		if IS_OWNER_UNIT then
+			os.execute("passwd -d root >/dev/null 2>&1 || true")
+		end
 		send_json(200, {
 			ok = true,
 			passwordConfigured = false,
@@ -8830,7 +8857,7 @@ elseif action == "optimize_cellular" then
 
 	if preset == "auto_max_ca" then
 		at_cmd("AT+EMMCHLCK=0")
-		RF_LOCK.clear_cell_uci()
+		RF_LOCK.clear_cell_uci("0")
 		at_cmd("AT+ECASW=1")
 		apply_epbseh_idempotent(full_nr, cur_m.simReady, cur_m.radioOn)
 		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)
@@ -8839,7 +8866,7 @@ elseif action == "optimize_cellular" then
 		send_json(200, {
 			ok = true,
 			message = string.format(
-				"智能满血多载波已启用：全频段聚合已开放，当前驻留 %s (%d MHz)",
+				"智能满血多载波已启用：已解除频点锁定并开放全频段聚合，当前驻留 %s (%d MHz)",
 				tostring(scan_res.modem.band or "5G"), tonumber(scan_res.modem.bwMhz) or 60
 			),
 			scan = scan_res,
@@ -8859,17 +8886,18 @@ elseif action == "optimize_cellular" then
 
 		local req_arfcn = tonumber(body.arfcn) or 0
 		-- Zero-drop fast path: if already camped on a >= 100 MHz primary carrier (and no explicit different ARFCN requested),
-		-- keep EMMCHLCK=0 so mobility & network-controlled 2CC/3CC CA work freely with 0 ms downtime!
-		if cur_m.registered and (tonumber(cur_m.bwMhz) or 0) >= 100 and (req_arfcn <= 0 or req_arfcn == tonumber(cur_m.arfcn)) then
-			at_cmd("AT+EMMCHLCK=0")
-			RF_LOCK.clear_cell_uci()
+		-- keep frequency-only Mode 2 (no PCI lock) active so the tower cannot bounce back to 60 MHz while 2CC/3CC CA stays open.
+		if cur_m.registered and (tonumber(cur_m.bwMhz) or 0) >= 100 and (tonumber(cur_m.arfcn) or 0) > 0 and (req_arfcn <= 0 or req_arfcn == tonumber(cur_m.arfcn)) then
+			local cur_a = tonumber(cur_m.arfcn)
+			at_cmd(string.format("AT+EMMCHLCK=1,11,0,%d,,2", cur_a))
+			RF_LOCK.save_cell_uci(cur_m.imsi, true, 11, cur_a, nil, 2, "auto_100m", "1")
 			local scan_res = perform_cell_scan("fast")
 			send_json(200, {
 				ok = true,
 				message = string.format(
-					"百兆主载波已就绪：当前已驻留 %s 频点 %d / PCI %d (%d MHz)，大流量下载时将自动叠加辅载波",
+					"百兆主载波优选已激活（聚合兼容 Mode 2）：持续驻留 %s 频点 %d / PCI %d (%d MHz)，大流量自动叠加辅载波且支持断网自愈",
 					tostring(scan_res.modem.band or "5G"),
-					tonumber(scan_res.modem.arfcn) or 0,
+					tonumber(scan_res.modem.arfcn) or cur_a,
 					tonumber(scan_res.modem.pci) or 0,
 					tonumber(scan_res.modem.bwMhz) or 100
 				),
@@ -8910,16 +8938,18 @@ elseif action == "optimize_cellular" then
 			end
 		end
 
-		-- Move to the 100 MHz target carrier, then clear EMMCHLCK=0 immediately so CA & mobility remain unimpeded
-		local ok_sw, rolled_back = RF_LOCK.switch_to_preferred_target(target_arfcn, nil, cur_m, true)
-		if ok_sw then RF_LOCK.clear_cell_uci() end
+		-- Anchor to the 100 MHz target carrier with frequency-only Mode 2 (no PCI lock, CA SCC stays open, auto-rollback if unreachable)
+		local ok_sw, rolled_back = RF_LOCK.switch_to_preferred_target(target_arfcn, nil, cur_m, false, 2, 11)
+		if ok_sw then
+			RF_LOCK.save_cell_uci(cur_m.imsi, true, 11, target_arfcn, nil, 2, "auto_100m", "1")
+		end
 		collect_modem_cached(true)
 		local scan_res = perform_cell_scan("fast")
 		if ok_sw then
 			send_json(200, {
 				ok = true,
 				message = string.format(
-					"百兆主载波优选成功：已驻留 %s 频点 %d / PCI %d (%d MHz)，下行并发时可自动叠加辅载波",
+					"百兆主载波优选成功（聚合兼容 Mode 2）：已驻留 %s 频点 %d / PCI %d (%d MHz)，下行并发自动叠加辅载波且支持断网自愈",
 					tostring(scan_res.modem.band or "5G"),
 					tonumber(scan_res.modem.arfcn) or target_arfcn,
 					tonumber(scan_res.modem.pci) or 0,
@@ -8970,12 +9000,13 @@ elseif action == "optimize_cellular" then
 			local pref_a = tonumber(body.preferredArfcn) or 0
 			if body.switchPrimary and pref_a > 0 and cur_m.simReady and cur_m.radioOn then
 				if (tonumber(cur_m.arfcn) or 0) ~= pref_a and (tonumber(cur_m.bwMhz) or 0) < 100 then
-					local ok_sw, rolled_back, pcc_live = RF_LOCK.switch_to_preferred_target(pref_a, nil, cur_m, true, 2, 11)
+					local ok_sw, rolled_back, pcc_live = RF_LOCK.switch_to_preferred_target(pref_a, nil, cur_m, false, 2, 11)
 					if ok_sw then
+						RF_LOCK.save_cell_uci(cur_m.imsi, true, 11, pref_a, nil, 2, "auto_100m", "1")
 						local ra = (pcc_live and pcc_live.arfcn) or pref_a
 						local rp = (pcc_live and pcc_live.pci) or 0
 						local rbw = (pcc_live and pcc_live.bwMhz) or 100
-						switched_msg = string.format("已精准锁定 %s 并优选驻留主频点 %d / PCI %d (%d MHz)", locked_str, ra, rp, rbw)
+						switched_msg = string.format("已精准锁定 %s 并优选驻留主频点 %d / PCI %d (%d MHz · Mode 2)", locked_str, ra, rp, rbw)
 					elseif rolled_back then
 						switched_msg = string.format("已精准锁定 %s（周边未搜到主频点 %d，自动保持当前最优载波）", locked_str, pref_a)
 					end
@@ -9018,7 +9049,7 @@ elseif action == "optimize_cellular" then
 
 	elseif preset == "indoor_coverage" then
 		at_cmd("AT+EMMCHLCK=0")
-		RF_LOCK.clear_cell_uci()
+		RF_LOCK.clear_cell_uci("0")
 		at_cmd("AT+ECASW=1")
 		apply_epbseh_idempotent(full_nr, cur_m.simReady, cur_m.radioOn)
 		ensure_registration_and_wan(cur_m.simReady, cur_m.radioOn, 10, 8)

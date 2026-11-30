@@ -1,4 +1,4 @@
-/* Multi-version (V109.P23 & V86.P56) Full-Band (LTE B3+B28 + NR n1+n8+n41 + CA-232 + MML1) native runner. */
+/* Multi-version (V109.P23 & V86.P56) Full-Band (LTE B3+B28 + NR n1+n8+n41 + CA-237 + MML1) native runner. */
 #include "transport.inc"
 #include "n41_core.inc"
 extern void *popen(const char *,const char *);
@@ -225,9 +225,9 @@ static int apply(const char *profile_path,const char *dir){
  if((rc=refresh_nr_supported_mask_and_mrs()))goto fail;
  if((rc=verify_normal()))goto fail;
  if((rc=record("accepted.bin",&ac,sizeof(ac))))goto fail;
- const char note[]="Full-Band (LTE B1/B3/B8/B28/B41/B42 + NR n1/n3/n8/n28/n41/n77/n78/n79 + CA-232 + MML1) accepted after META exit; POC NV restored; RF remains off.\n";
+ const char note[]="Full-Band (LTE B1/B3/B8/B28/B41/B42 + NR n1/n3/n8/n28/n41/n77/n78/n79 + CA-237 + MML1) accepted after META exit; POC NV restored; RF remains off.\n";
  if((rc=record("native_consumers_rf_off",note,sizeof(note)-1U)))goto fail;
- printf("FULLBAND+CA232 RF-OFF CONSUMER ACCEPTANCE (%s + B3/B28 + n1/n8/n41 + PA100A + CA-%u + MML1); shadow=%u ca_mml1=%u TX=%u\n",
+ printf("FULLBAND+CA237 RF-OFF CONSUMER ACCEPTANCE (%s + B3/B28 + n1/n8/n41 + PA100A + CA-%u + MML1); shadow=%u ca_mml1=%u TX=%u\n",
   g_md->name,FULL_CA_TOTAL_NUM,used,ca_used,pr.ntx);
  return 0;
 fail:
@@ -287,7 +287,9 @@ int main(int argc,char **argv){
  int is_refresh=(argc==3&&!strcmp(argv[1],"refresh-ca"));
  int is_upgrade=(argc==3&&!strcmp(argv[1],"upgrade-ca"));
  if(!(is_detect||is_probe||is_refresh||is_upgrade||(argc==4&&!strcmp(argv[1],"apply-rf-off"))||(argc==3&&(!strcmp(argv[1],"verify-normal")||!strcmp(argv[1],"release-lifetime")))))return 2;
- alarm(600);if(ccci_ccb_register(0,2)<=0)return 60;struct config c={0};int rc=ccci_ccb_get_config(0,2,0,&c);
+ alarm(600);
+ {int reg_ok=0;for(int rt=0;rt<10;rt++){if(ccci_ccb_register(0,2)>0){reg_ok=1;break;}usleep(350000U);}if(!reg_ok)return 60;}
+ struct config c={0};int rc=ccci_ccb_get_config(0,2,0,&c);
  if(!rc){ul_page=c.ul_page;rc=is_detect?detect_modem_profile():(is_probe?probe_readonly(argv[2]):(argc==4?apply(argv[2],argv[3]):verify(argv[2],is_upgrade?3:(is_refresh?2:!strcmp(argv[1],"release-lifetime")))));}
  ccci_ccb_unregister();alarm(0);if(rc)printf("n41 native failed %d\n",rc);return rc?1:0;
 }
