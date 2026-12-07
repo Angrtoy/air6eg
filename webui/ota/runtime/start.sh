@@ -213,14 +213,13 @@ if grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null; then
     fi
 fi
 
-# 0c. Shield onboard SoftBank eSIM (Slot 2 / 44100) -> enforce physical Nano-SIM tray (Slot 1), and clear stale cell lock
+# 0c. Shield onboard SoftBank eSIM (Slot 2 / 44100) -> enforce physical Nano-SIM tray (Slot 1)
 if at "AT+QUIMSLOT?" 5 | grep -q '+QUIMSLOT: *2'; then
     log "Onboard SoftBank eSIM (QUIMSLOT=2) active; switching permanently to physical Nano-SIM slot (QUIMSLOT=1)"
     at "AT+QUIMSLOT=1" 10 >/dev/null
     rm -f /tmp/air6_modem_cache.json
     sleep 3
 fi
-at "AT+EMMCHLCK=0" 5 >/dev/null
 
 # 1. Wait for SIM ready; if booting without SIM, exit cleanly (air6-netwatch sim_guard will re-trigger upon insertion)
 if ! wait_sim 90; then
@@ -271,14 +270,14 @@ last=$(cat "$state/last_imsi" 2>/dev/null || true)
 sim_changed=0
 if [ -n "$imsi" ] && [ "$imsi" != "$last" ]; then
     sim_changed=1
-    log "SIM change detected: ${last:-none} -> $imsi ($carrier, plmn=$plmn)"
-    echo "$imsi" >"$state/last_imsi"
-    # Clear previous SIM's persistent custom cell lock & band mask so swapped SIM starts cleanly
-    rm -f /etc/air6-ota/nr_epbseh
-    if uci -q get network.rf_lock >/dev/null 2>&1; then
-        uci -q delete network.rf_lock
-        uci -q commit network
+    if [ -n "$last" ]; then
+        log "SIM changed (carrier=$carrier, plmn=$plmn)"
+        # A confirmed swap invalidates the old mask. The saved lock stays bound to its SIM.
+        rm -f /etc/air6-ota/nr_epbseh
+    else
+        log "First SIM observation (carrier=$carrier, plmn=$plmn)"
     fi
+    printf '%s\n' "$imsi" >"$state/last_imsi"
 fi
 log "SIM ready plmn=${plmn:-unknown} carrier=$carrier target_sbp=$sbp target_apn=${apn:-<auto>}"
 
@@ -359,18 +358,101 @@ if [ -f /data/NLCA_001_2cc ] && [ -d /mnt/vendor/nvdata/md/NVRAM/NVD_DATA ]; the
     chmod 644 /mnt/vendor/nvdata/md/NVRAM/NVD_DATA/NLCA_001
 fi
 
-# Persistent modem NVRAM provisioning (runs on first boot AND whenever carrier SBP or SIM changes)
+normalize_nr_epbseh() {
+    awk '
+        NR == 1 {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+            value = tolower($0)
+            if (value !~ /^[0-9a-f]+$/ || value !~ /[1-9a-f]/ ||
+                (length(value) != 8 && length(value) != 16 && length(value) != 24)) next
+            value = substr(value "0000000000000000", 1, 24)
+            valid = 1
+        }
+        END { if (NR != 1 || !valid) exit 1; print value }'
+}
+
+read_epbseh_masks() {
+    awk -F'"' '
+        /^[[:space:]]*(ERROR|\+CME ERROR)(:|[[:space:]]|$)/ { failed = 1 }
+        /^[[:space:]]*\+EPBSEH:/ {
+            replies++
+            if (NF != 9 || $1 !~ /^[[:space:]]*\+EPBSEH:[[:space:]]*$/ ||
+                $3 !~ /^[[:space:]]*,[[:space:]]*$/ || $5 !~ /^[[:space:]]*,[[:space:]]*$/ ||
+                $7 !~ /^[[:space:]]*,[[:space:]]*$/ || $9 !~ /^[[:space:]]*$/) next
+            for (i = 2; i <= 8; i += 2) if ($i !~ /^[0-9a-fA-F]+$/) next
+            if (length($2) > 8 || length($4) > 8 || length($6) > 16 || length($8) > 24 ||
+                (length($6) != 1 && length($6) % 8) || length($8) % 8) next
+            result = tolower($2 "," $4 "," $6 "," $8)
+        }
+        END { if (replies == 1 && !failed && result != "") print result }'
+}
+
+intersect_nr_epbseh() {
+    awk -v want="$1" -v cap="$2" 'BEGIN {
+        digits = "0123456789abcdef"
+        for (i = 1; i <= 24; i++) {
+            a = index(digits, substr(want, i, 1)) - 1
+            b = index(digits, substr(cap, i, 1)) - 1
+            n = 0
+            for (k = 1; k <= 8; k *= 2)
+                if (int(a / k) % 2 && int(b / k) % 2) n += k
+            mask = mask substr(digits, n + 1, 1)
+        }
+        if (mask ~ /[1-9a-f]/) print mask
+    }'
+}
+
 resolve_post_nr_epbseh() {
-    local saved_nr
-    if [ -f /etc/air6-ota/nr_epbseh ]; then
-        saved_nr=$(tr -d ' \t\r\n' </etc/air6-ota/nr_epbseh 2>/dev/null | tr 'A-F' 'a-f')
-        if printf '%s' "$saved_nr" | grep -Eq '^[0-9a-f]{8,24}$'; then
+    local capability="$1" saved_nr requested
+    saved_nr=$(normalize_nr_epbseh 2>/dev/null </etc/air6-ota/nr_epbseh) || saved_nr=""
+    if [ -n "$saved_nr" ]; then
+        if [ "$(intersect_nr_epbseh "$saved_nr" "$capability")" = "$saved_nr" ]; then
             printf '%s' "$saved_nr"
             return 0
         fi
+        log "saved NR mask includes unsupported bands; preserving the current modem mask"
+        return 1
     fi
-    printf '%s' "$target_nr_epbseh"
+    [ ! -e /etc/air6-ota/nr_epbseh ] || log "invalid saved NR mask; using the supported operator default"
+    requested=$(intersect_nr_epbseh "$target_nr_epbseh" "$capability")
+    [ -n "$requested" ] || return 1
+    printf '%s' "$requested"
 }
+
+sync_post_nr_epbseh() {
+    local raw before gsm umts lte old_nr old_nr_raw observed capability requested
+    raw=$(at 'AT+EPBSEH=?' 5 | read_epbseh_masks)
+    capability=$(printf '%s\n' "${raw##*,}" | normalize_nr_epbseh) || capability=""
+    before=$(at 'AT+EPBSEH?' 5 | read_epbseh_masks)
+    if [ -z "$capability" ] || [ -z "$before" ]; then
+        log "NR band capability or current mask unknown; preserving modem settings"
+        return 1
+    fi
+    requested=$(resolve_post_nr_epbseh "$capability") || return 1
+    IFS=, read -r gsm umts lte old_nr <<EOF
+$before
+EOF
+    old_nr_raw="$old_nr"
+    old_nr=$(printf '%s\n' "$old_nr" | normalize_nr_epbseh) || old_nr=""
+    [ "$old_nr" != "$requested" ] || return 0
+    at "AT+EPBSEH=\"$gsm\",\"$umts\",\"$lte\",\"$requested\"" 10 >/dev/null
+    observed=$(at 'AT+EPBSEH?' 5 | read_epbseh_masks)
+    if [ "${observed%,*}" != "${before%,*}" ] ||
+       [ "$(printf '%s\n' "${observed##*,}" | normalize_nr_epbseh)" != "$requested" ]; then
+        if [ "$observed" != "$before" ]; then
+            at "AT+EPBSEH=\"$gsm\",\"$umts\",\"$lte\",\"$old_nr_raw\"" 10 >/dev/null
+            observed=$(at 'AT+EPBSEH?' 5 | read_epbseh_masks)
+        fi
+        if [ "$observed" = "$before" ]; then
+            log "NR mask write not confirmed; previous modem mask verified"
+        else
+            log "NR mask write not confirmed; previous modem mask recovery unconfirmed"
+        fi
+        return 1
+    fi
+}
+
+# Persistent modem NVRAM provisioning (runs on first boot AND whenever carrier SBP or SIM changes)
 
 if [ ! -f "$state/.modem_nv_provisioned_v5" ] || [ "$sbp_changed" = "1" ] || [ "$sim_changed" = "1" ]; then
     log "running persistent modem NVRAM provisioning (FullBand LTE=$target_lte_epbseh NR=$target_nr_epbseh, sbp_changed=$sbp_changed)"
@@ -403,8 +485,7 @@ if [ -L "$state/current" ] && "$n41_bin" verify-normal "$state/current" >/dev/nu
     md_prof=$(tr -d '\000\r\n' <"$state/current/md_profile" 2>/dev/null || echo "auto")
     log "modem RAM tables already verified active ($md_prof, FullBand + CA-237 + MML1)"
     printf 'boot=%s state=already_active arch=CA237_FULLBAND profile=%s verify_rc=0 carrier=%s ts=%s\n' "$boot" "$md_prof" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
-    post_nr_epbseh=$(resolve_post_nr_epbseh)
-    at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$post_nr_epbseh\"" 10 >/dev/null || true
+    sync_post_nr_epbseh || true
     if [ "$sbp_changed" = "1" ] || [ "$sim_changed" = "1" ]; then
         at "AT+COPS=2" 20 >/dev/null
         at "AT+ERAT=3,0" 10 >/dev/null
@@ -422,6 +503,7 @@ elif [ -L "$state/current" ] && [ -f "$state/current/accepted.bin" ] && "$n41_bi
     at "AT+ESBP=1,1533,1,1" 10 >/dev/null
     verify_rc=0
     "$n41_bin" verify-normal "$state/current" >/dev/null 2>&1 || verify_rc=$?
+    [ "$verify_rc" != "0" ] || sync_post_nr_epbseh || true
     printf 'boot=%s state=upgraded arch=CA237_FULLBAND profile=%s verify_rc=%s carrier=%s ts=%s\n' "$boot" "$md_prof" "$verify_rc" "$carrier" "$(date '+%Y-%m-%d_%H:%M:%S')" >"$n41_status_file"
 else
     mkdir -p "$run"
@@ -521,10 +603,7 @@ else
         at "AT+COPS=2" 20 >/dev/null
         at 'AT+ECASW=1' 5 >/dev/null
         at 'AT+ECAINFO=1' 5 >/dev/null
-        post_nr_epbseh=$(resolve_post_nr_epbseh)
-        if ! at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$post_nr_epbseh\"" 10 | grep -q "OK"; then
-            at "AT+EPBSEH=\"00000002\",\"00000080\",\"$target_lte_epbseh\",\"$target_nr_epbseh\"" 10 >/dev/null || true
-        fi
+        sync_post_nr_epbseh || true
         at "AT+ERAT=3,0" 10 >/dev/null
         "$n41_bin" refresh-ca "$run/native" >/dev/null 2>&1 || log "refresh-ca warning"
         at "AT+ERAT=$saved_erat" 10 >/dev/null
@@ -537,8 +616,178 @@ else
     fi
 fi
 
-# 3. Restore user's persistent cell lock (if enabled for this exact SIM, with 20s unreachable auto-failsafe),
-#    otherwise use free automatic registration, re-ensure IA APN after any COPS=2, then bring data up.
+# 3. Restore an explicit manual policy, then register and optionally evaluate a 100 MHz anchor.
+rf_lock_readback() {
+    at 'AT+EMMCHLCK?' 5 | awk -F, '
+        /^[[:space:]]*(ERROR|\+CME ERROR)(:|[[:space:]]|$)/ { error = 1 }
+        /^[[:space:]]*\+EMMCHLCK:/ {
+            replies++
+            sub(/^[[:space:]]*\+EMMCHLCK:[[:space:]]*/, "", $1)
+            for (i = 1; i <= NF; i++) {
+                sub(/^[[:space:]]*/, "", $i)
+                sub(/[[:space:]]*$/, "", $i)
+            }
+            if ($1 == "0" && NF <= 6) { value = "0"; next }
+            if ($1 != "1" || NF > 6 || ($2 != "7" && $2 != "11") || $3 !~ /^[0-9]+$/ ||
+                $4 !~ /^[0-9]+$/ || $4 + 0 <= 0 ||
+                $4 + 0 > ($2 == "7" ? 262143 : 3279165)) next
+            if ($5 == "-1" || $5 == "65535") $5 = ""
+            if ($5 != "" && ($5 !~ /^[0-9]+$/ || $5 + 0 > ($2 == "7" ? 503 : 1007))) next
+            if ($6 != "" && $6 !~ /^[012]$/) next
+            value = sprintf("1,%d,%d,%s,%s", $2, $4, $5, $6)
+        }
+        END { if (replies == 1 && !error && value != "") print value }'
+}
+
+rf_clear_auto_anchor() {
+    local frequency current attempts=3
+    [ -s "$auto_anchor_file" ] || return 1
+    frequency=$(head -n 1 "$auto_anchor_file")
+    case "$frequency" in ''|*[!0-9]*) return 1 ;; esac
+    while [ "$attempts" -gt 0 ]; do
+        current=$(rf_lock_readback)
+        case "$current" in
+            0) rm -f "$auto_anchor_file"; return ;;
+            "1,11,$frequency,,2") at 'AT+EMMCHLCK=0' 5 >/dev/null ;;
+            "1,11,$frequency,,") return 1 ;; # Mode omitted, ownership cannot be proved.
+            1,*) rm -f "$auto_anchor_file"; return 1 ;;
+        esac
+        attempts=$((attempts - 1))
+    done
+    [ "$(rf_lock_readback)" = "0" ] && rm -f "$auto_anchor_file"
+}
+
+rf_wait_registration() {
+    local attempts="$1" rat="${2:-any}"
+    while [ "$attempts" -gt 0 ]; do
+        if at "AT+C5GREG?" 5 | grep -Eq '^\+C5GREG: *[0-9]+, *(1|5)(,|[[:space:]]*$)' ||
+           { [ "$rat" = "any" ] && at "AT+CEREG?" 5 | grep -Eq '^\+CEREG: *[0-9]+, *(1|5)(,|[[:space:]]*$)'; }; then
+            return 0
+        fi
+        attempts=$((attempts - 1))
+        [ "$attempts" -eq 0 ] || sleep 2
+    done
+    return 1
+}
+
+rf_pcc_identity() {
+    awk -F, '
+        /^[[:space:]]*(ERROR|\+CME ERROR)(:|[[:space:]]|$)/ { error = 1 }
+        /^[[:space:]]*\+EDMFAPP:/ && $2 == 4 && $3 ~ /^ *"NR PCC" *$/ {
+            replies++
+            for (i = 4; i <= 7; i++) {
+                gsub(/[[:space:]"]/, "", $i)
+                if ($i !~ /^[0-9]+$/) next
+            }
+            if ($4 + 0 > 0 && $4 + 0 <= 1024 && $5 + 0 <= 1007 &&
+                $6 + 0 > 0 && $6 + 0 <= 3279165 && $7 + 0 <= 12)
+                value = sprintf("%d,%d,%d,%d", $4, $5, $6, $7)
+        }
+        END { if (replies == 1 && !error && value != "") print value }'
+}
+
+rf_pcc_rsrp() {
+    local reference="$1" rsrp observed
+    [ -n "$reference" ] || return 1
+    rsrp=$(at "AT+EDMFAPP=6,10" 5 | awk -F, '
+        /^[[:space:]]*(ERROR|\+CME ERROR)(:|[[:space:]]|$)/ { error = 1 }
+        /^[[:space:]]*\+EDMFAPP:/ && $2 == 10 && $3 ~ /^ *"NR PCC" *$/ {
+            replies++
+            gsub(/[[:space:]"]/, "", $6)
+            if ($6 ~ /^-[0-9]+$/ && $6 + 0 >= -140 && $6 + 0 <= -40)
+                value = sprintf("%d", $6)
+        }
+        END { if (replies == 1 && !error && value != "") print value }')
+    [ -n "$rsrp" ] || return 1
+    # Signal rows have no PCI or ARFCN. Check the complete PCC identity on both sides.
+    observed=$(at "AT+EDMFAPP=6,4" 5 | rf_pcc_identity)
+    [ "$observed" = "$reference" ] || return 1
+    printf '%s\n' "$rsrp"
+}
+
+rf_band_allowed() {
+    local masks selection
+    masks=$(at "AT+EPBSEH?" 5 | read_epbseh_masks)
+    selection=$(printf '%s\n' "${masks##*,}" | normalize_nr_epbseh) || return 1
+    case "$1" in
+        41) printf '%s\n' "$selection" | awk 'substr($0,14,1) ~ /^[13579bdf]$/ { ok = 1 } END { exit !ok }' ;;
+        78) printf '%s\n' "$selection" | awk 'substr($0,21,1) ~ /^[2367abef]$/ { ok = 1 } END { exit !ok }' ;;
+        *) return 1 ;;
+    esac
+}
+
+rf_reselect() {
+    at "AT+CFUN=4" 10 >/dev/null
+    sleep 1
+    at "AT+CFUN=1" 15 >/dev/null
+    sleep 2
+}
+
+rf_trial_anchor() {
+    local frequency band snapshot baseline baseline_signal active_scc candidate candidate_signal reselected=0
+    case "$carrier" in
+        CMCC|CBN) frequency=504990; band=41 ;;
+        CU) frequency=633984; band=78 ;;
+        CT) frequency=627264; band=78 ;;
+        *) return 0 ;;
+    esac
+    # Saved automatic targets must still have known band context and pass live verification.
+    if [ "$rf_persist" = "1" ] && [ "$rf_same_sim" = "1" ] && [ "$rf_lock_src" = "auto_100m" ] &&
+       [ "$rf_arfcn" != "$frequency" ]; then
+        log "auto-100MHz: saved target has no verified band context; keeping normal selection"
+        return 0
+    fi
+    [ ! -e "$auto_anchor_file" ] && [ "$(rf_lock_readback)" = "0" ] && rf_band_allowed "$band" || return 0
+    snapshot=$(at "AT+EDMFAPP=6,4" 5)
+    baseline=$(printf '%s\n' "$snapshot" | rf_pcc_identity)
+    active_scc=$(printf '%s\n' "$snapshot" | awk -F, '
+        /^[[:space:]]*\+EDMFAPP:/ && $2 == 4 && $3 ~ /^ *"NR SCC [0-9]+" *$/ &&
+        $4 == 2 && $8 ~ /^ *[0-9]+ *$/ && $8 > 0 && $15 ~ /^ *[0-9]+ *$/ && $15 > 0 {
+            print 1; exit
+        }')
+    case "$baseline" in
+        ''|*,11|*,12|*,"$frequency",*) return 0 ;;
+    esac
+    if [ "$active_scc" = "1" ] || ! baseline_signal=$(rf_pcc_rsrp "$baseline"); then
+        return 0
+    fi
+
+    # Record the intended frequency before writing so a lost acknowledgement is recoverable.
+    touch "$worker" || return 0
+    [ "$(rf_lock_readback)" = "0" ] || return 0
+    (set -C; printf '%s\n' "$frequency" >"$auto_anchor_file") || return 0
+    at "AT+EMMCHLCK=1,11,0,$frequency,,2" 5 >/dev/null
+    reg=0
+    if [ "$(rf_lock_readback)" = "1,11,$frequency,,2" ]; then
+        reselected=1
+        rf_reselect
+        if rf_wait_registration 10 nr; then
+            candidate=$(at "AT+EDMFAPP=6,4" 5 | rf_pcc_identity)
+            case "$candidate" in
+                "$band",*,"$frequency",11|"$band",*,"$frequency",12)
+                    if candidate_signal=$(rf_pcc_rsrp "$candidate") &&
+                       [ "$candidate_signal" -ge -108 ] &&
+                       [ "$candidate_signal" -ge "$((baseline_signal - 6))" ] &&
+                       [ "$(rf_lock_readback)" = "1,11,$frequency,,2" ]; then
+                        reg=1
+                        log "auto-100MHz: confirmed $frequency n$band 100 MHz PCC at $candidate_signal dBm (previous $baseline_signal dBm)"
+                        return 0
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+    log "auto-100MHz: unverified or weaker target $frequency; releasing the trial lock"
+    if rf_clear_auto_anchor; then
+        [ "$reselected" = "0" ] || rf_reselect
+        if rf_wait_registration 10; then reg=1; fi
+    else
+        log "auto-100MHz: trial lock release unconfirmed; retaining recovery marker if still owned"
+    fi
+}
+
+touch "$worker"
+auto_anchor_file=/tmp/air6-auto-100m.active
 rf_persist=$(uci -q get network.rf_lock.cell_lock_persist || true)
 rf_imsi=$(uci -q get network.rf_lock.imsi || true)
 rf_arfcn=$(uci -q get network.rf_lock.cell_arfcn || true)
@@ -547,166 +796,49 @@ rf_ltype=$(uci -q get network.rf_lock.cell_lock_type || true)
 rf_act=$(uci -q get network.rf_lock.cell_act || true)
 rf_lock_src=$(uci -q get network.rf_lock.lock_source || true)
 rf_auto100=$(uci -q get network.rf_lock.auto_prefer_100m || true)
-[ "$rf_ltype" = "0" ] || rf_ltype="2"
-[ "$rf_act" = "7" ] || rf_act="11"
-applied_persist_lock=0
-rm -f /tmp/air6-auto-100m.active
-if [ "$rf_persist" = "1" ] && [ -n "$rf_arfcn" ] && [ "$rf_arfcn" -gt 0 ] 2>/dev/null \
-   && { [ -z "$rf_imsi" ] || [ "$rf_imsi" = "$imsi" ]; }; then
-    if [ -n "$rf_pci" ] && [ "$rf_pci" -ge 0 ] 2>/dev/null && [ "$rf_pci" -le 1007 ] 2>/dev/null; then
-        lock_cmd="AT+EMMCHLCK=1,${rf_act},0,${rf_arfcn},${rf_pci},${rf_ltype}"
-    else
-        lock_cmd="AT+EMMCHLCK=1,${rf_act},0,${rf_arfcn},,${rf_ltype}"
-    fi
-    if at "$lock_cmd" 5 | grep -q "OK"; then
-        applied_persist_lock=1
-        [ "$rf_lock_src" = "auto_100m" ] && printf '%s\n' "$rf_arfcn" >/tmp/air6-auto-100m.active
-        log "restored persistent cell lock: $lock_cmd (source=${rf_lock_src:-manual})"
-    else
-        at "AT+EMMCHLCK=0" 5 >/dev/null
-    fi
-else
-    at "AT+EMMCHLCK=0" 5 >/dev/null
+rf_same_sim=0
+if [ -n "$imsi" ] && { [ "$rf_imsi" = "$imsi" ] || { [ -z "$rf_imsi" ] && [ "$sim_changed" = "0" ]; }; }; then
+    rf_same_sim=1
 fi
+rf_manual=0
+if [ "$rf_same_sim" = "1" ] && [ "$rf_persist" = "1" ] && [ "$rf_lock_src" != "auto_100m" ]; then
+    rf_manual=1
+    case "$rf_act" in
+        '') rf_act=11; arfcn_limit=3279165; pci_limit=1007 ;;
+        11) arfcn_limit=3279165; pci_limit=1007 ;;
+        7) arfcn_limit=262143; pci_limit=503 ;;
+        *) arfcn_limit=0; pci_limit=0 ;;
+    esac
+    [ -n "$rf_ltype" ] || rf_ltype=2
+    if [ "$rf_arfcn" -gt 0 ] 2>/dev/null && [ "$rf_arfcn" -le "$arfcn_limit" ] &&
+       { [ -z "$rf_pci" ] || { [ "$rf_pci" -ge 0 ] 2>/dev/null && [ "$rf_pci" -le "$pci_limit" ]; }; } &&
+       { [ "$rf_ltype" = "0" ] || [ "$rf_ltype" = "2" ]; }; then
+        manual_expected="1,$rf_act,$rf_arfcn,$rf_pci,$rf_ltype"
+        manual_observed=$(rf_lock_readback)
+        if [ "$manual_observed" != "$manual_expected" ] && [ -e "$auto_anchor_file" ]; then
+            if rf_clear_auto_anchor; then manual_observed=0; fi
+        fi
+        if [ "$manual_observed" = "0" ]; then
+            at "AT+EMMCHLCK=1,$rf_act,0,$rf_arfcn,$rf_pci,$rf_ltype" 5 >/dev/null
+            manual_observed=$(rf_lock_readback)
+        fi
+        if [ "$manual_observed" = "$manual_expected" ]; then
+            rm -f "$auto_anchor_file"
+            log "Manual cell lock confirmed by modem readback"
+        else
+            log "Saved manual cell lock unconfirmed; preserving current selection"
+        fi
+    fi
+elif [ -e "$auto_anchor_file" ]; then
+    rf_clear_auto_anchor || log "Previous automatic lock release unconfirmed; preserving current selection"
+fi
+
 [ -n "$apn" ] && mipc_timed 8 --apn_ia_set "$apn" >/dev/null || true
 at "AT+COPS=0" 20 >/dev/null
 reg=0
-max_wait=30
-[ "$applied_persist_lock" = "1" ] && max_wait=10
-for i in $(seq 1 "$max_wait"); do
-    if at "AT+C5GREG?" 5 | grep -Eq '^\+C5GREG: *[0-9]+,(1|5)(,|$)' ||
-       at "AT+CEREG?" 5 | grep -Eq '^\+CEREG: *[0-9]+,(1|5)(,|$)'; then
-        reg=1; break
-    fi
-    sleep 2
-done
-if [ "$reg" = "0" ] && [ "$applied_persist_lock" = "1" ]; then
-    log "persistent cell lock ($rf_arfcn/${rf_pci:-any}) unreachable at boot -> auto-unlocking failsafe"
-    at "AT+EMMCHLCK=0" 5 >/dev/null
-    rm -f /tmp/air6-auto-100m.active
-    at "AT+COPS=0" 20 >/dev/null
-    for i in $(seq 1 20); do
-        if at "AT+C5GREG?" 5 | grep -Eq '^\+C5GREG: *[0-9]+,(1|5)(,|$)' ||
-           at "AT+CEREG?" 5 | grep -Eq '^\+CEREG: *[0-9]+,(1|5)(,|$)'; then
-            reg=1; break
-        fi
-        sleep 2
-    done
-fi
-
-# 3b. Safe 5G-A 100MHz primary carrier preference (Mode 2 frequency-only + strict signal & reachability rollback).
-#     Avoids getting trapped on 60MHz load-balance layers (e.g. CMCC 533070) where 2CC/3CC CA rarely triggers.
-#     Falls back to AT+ECELL whenever MD800 is in RRC_IDLE right after attach (when EDMFAPP=6,4 returns empty).
-if [ "$reg" = "1" ] && [ "$applied_persist_lock" = "0" ] && [ "$rf_auto100" != "0" ]; then
-    pref100_arfcn=""
-    pref100_band=""
-    case "$carrier" in
-        CMCC|CBN) pref100_arfcn="504990"; pref100_band="41" ;;
-        CU)       pref100_arfcn="633984"; pref100_band="78" ;;
-        CT)       pref100_arfcn="627264"; pref100_band="78" ;;
-    esac
-    if [ -n "$pref100_arfcn" ]; then
-        pcc_line=$(at "AT+EDMFAPP=6,4" 5 | grep '"NR PCC"' | head -n 1 || true)
-        pcc_arfcn=$(printf '%s\n' "$pcc_line" | awk -F, '{gsub(/[ "]/,"",$6); print $6}')
-        pcc_bwc=$(printf '%s\n' "$pcc_line" | awk -F, '{gsub(/[ "]/,"",$7); print $7}')
-        if [ -z "$pcc_arfcn" ]; then
-            ecell_line=$(at "AT+ECELL" 5 | grep '+ECELL:' | head -n 1 || true)
-            pcc_act=$(printf '%s\n' "$ecell_line" | awk -F, '{gsub(/[ "]/,"",$2); print $2}')
-            if [ "$pcc_act" = "11" ]; then
-                pcc_arfcn=$(printf '%s\n' "$ecell_line" | awk -F, '{gsub(/[ "]/,"",$16); print $16}')
-                pcc_bwc=""
-            fi
-        fi
-        cur_nr_hex=$(at "AT+EPBSEH?" 5 | awk -F'"' '/\+EPBSEH:/ {print tolower($8); exit}')
-        band_allowed=1
-        if [ -n "$cur_nr_hex" ]; then
-            if [ "$pref100_band" = "41" ]; then
-                ch=$(printf '%s' "$cur_nr_hex" | awk '{print substr($0,14,1)}')
-                case "$ch" in 1|3|5|7|9|b|d|f) ;; *) band_allowed=0 ;; esac
-            elif [ "$pref100_band" = "78" ]; then
-                ch=$(printf '%s' "$cur_nr_hex" | awk '{print substr($0,21,1)}')
-                case "$ch" in 2|3|6|7|a|b|e|f) ;; *) band_allowed=0 ;; esac
-            fi
-        fi
-        if [ "$band_allowed" = "1" ] && [ -n "$pcc_arfcn" ]; then
-            is_already_100=0
-            if [ "$pcc_arfcn" = "$pref100_arfcn" ]; then
-                is_already_100=1
-            elif [ -n "$pcc_bwc" ] && [ "$pcc_bwc" -ge 11 ] 2>/dev/null; then
-                is_already_100=1
-            elif [ "$pref100_band" = "41" ] && [ "$pcc_arfcn" -ge 499200 ] 2>/dev/null && [ "$pcc_arfcn" -le 526999 ] 2>/dev/null; then
-                is_already_100=1
-            elif [ "$pref100_band" = "78" ] && [ "$pcc_arfcn" -ge 620000 ] 2>/dev/null && [ "$pcc_arfcn" -le 640000 ] 2>/dev/null; then
-                is_already_100=1
-            fi
-            if [ "$is_already_100" = "1" ]; then
-                if at "AT+EMMCHLCK=1,11,0,${pcc_arfcn},,2" 5 | grep -q "OK"; then
-                    printf '%s\n' "$pcc_arfcn" >/tmp/air6-auto-100m.active
-                    log "auto-100MHz: already on 100MHz PCC ($pcc_arfcn, bwc=${pcc_bwc:-ecell}); anchored Mode 2 frequency-only"
-                fi
-            else
-                log "auto-100MHz: PCC $pcc_arfcn (bwc=${pcc_bwc:-ecell}) < 100MHz -> testing carrier anchor $pref100_arfcn (Mode 2)"
-                if at "AT+EMMCHLCK=1,11,0,${pref100_arfcn},,2" 5 | grep -q "OK"; then
-                    at "AT+CFUN=4" 10 >/dev/null
-                    sleep 1
-                    at "AT+CFUN=1" 15 >/dev/null
-                    pref_reg=0
-                    for _pi in 1 2 3 4 5 6; do
-                        sleep 2
-                        if at "AT+C5GREG?" 5 | grep -Eq '^\+C5GREG: *[0-9]+,(1|5)(,|$)'; then
-                            pref_reg=1; break
-                        fi
-                    done
-                    pref_ok=0
-                    new_arfcn=""
-                    new_rsrp=""
-                    if [ "$pref_reg" = "1" ]; then
-                        new_pcc=$(at "AT+EDMFAPP=6,4" 5 | grep '"NR PCC"' | head -n 1 || true)
-                        new_arfcn=$(printf '%s\n' "$new_pcc" | awk -F, '{gsub(/[ "]/,"",$6); print $6}')
-                        new_rsrp=$(at "AT+EDMFAPP=6,10" 5 | grep '"NR PCC"' | head -n 1 | awk -F, '{gsub(/[ "]/,"",$6); print $6}')
-                        if [ -z "$new_arfcn" ] || [ -z "$new_rsrp" ]; then
-                            ec2=$(at "AT+ECELL" 5 | grep '+ECELL:' | head -n 1 || true)
-                            ec2_act=$(printf '%s\n' "$ec2" | awk -F, '{gsub(/[ "]/,"",$2); print $2}')
-                            if [ "$ec2_act" = "11" ]; then
-                                [ -z "$new_arfcn" ] && new_arfcn=$(printf '%s\n' "$ec2" | awk -F, '{gsub(/[ "]/,"",$16); print $16}')
-                                if [ -z "$new_rsrp" ]; then
-                                    ec2_s1=$(printf '%s\n' "$ec2" | awk -F, '{gsub(/[ "]/,"",$8); print $8}')
-                                    if [ -n "$ec2_s1" ] && [ "$ec2_s1" -ge 0 ] 2>/dev/null && [ "$ec2_s1" -lt 255 ] 2>/dev/null; then
-                                        new_rsrp=$((ec2_s1 - 156))
-                                    fi
-                                fi
-                            fi
-                        fi
-                        if [ -z "$new_arfcn" ] || [ "$new_arfcn" = "$pref100_arfcn" ]; then
-                            if [ -z "$new_rsrp" ] || [ "$new_rsrp" -ge -108 ] 2>/dev/null; then
-                                pref_ok=1
-                            fi
-                        fi
-                    fi
-                    if [ "$pref_ok" = "1" ]; then
-                        printf '%s\n' "$pref100_arfcn" >/tmp/air6-auto-100m.active
-                        log "auto-100MHz: anchored on $pref100_arfcn (rsrp=${new_rsrp:-ok} dBm, Mode 2 CA-friendly)"
-                    else
-                        log "auto-100MHz: $pref100_arfcn unavailable or weak (reg=$pref_reg arfcn=${new_arfcn:-?} rsrp=${new_rsrp:-?}) -> rolling back to EMMCHLCK=0"
-                        at "AT+EMMCHLCK=0" 5 >/dev/null
-                        rm -f /tmp/air6-auto-100m.active
-                        at "AT+CFUN=4" 10 >/dev/null
-                        sleep 1
-                        at "AT+CFUN=1" 15 >/dev/null
-                        for _ri in 1 2 3 4 5 6 7 8 9 10; do
-                            sleep 2
-                            if at "AT+C5GREG?" 5 | grep -Eq '^\+C5GREG: *[0-9]+,(1|5)(,|$)' ||
-                               at "AT+CEREG?" 5 | grep -Eq '^\+CEREG: *[0-9]+,(1|5)(,|$)'; then
-                                break
-                            fi
-                        done
-                    fi
-                fi
-            fi
-        else
-            log "auto-100MHz: skipped (band_allowed=$band_allowed pcc_arfcn=${pcc_arfcn:-none} carrier=$carrier)"
-        fi
-    fi
+if rf_wait_registration 30; then reg=1; fi
+if [ "$reg" = "1" ] && [ "$rf_manual" = "0" ] && [ "$rf_auto100" = "1" ]; then
+    rf_trial_anchor
 fi
 log "registration=$reg"
 at 'AT+CPMS="MT","MT","MT"' 5 >/dev/null

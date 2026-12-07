@@ -499,9 +499,9 @@ export interface Air6ScannedCell {
   tacHex: string;
   tacDec: number;
   plmn: string;
-  rsrp: number;
-  rsrq: number;
-  sinr: number;
+  rsrp?: number;
+  rsrq?: number;
+  sinr?: number;
   cqi?: number;
   ta?: number;
   role: string;
@@ -509,11 +509,11 @@ export interface Air6ScannedCell {
   isScc: boolean;
   isLocked: boolean;
   source: "live" | "probed" | "cached" | "history" | string;
-  caHint: string;
-  coSiteCaReady: boolean;
+  caHint?: string;
+  coSiteCaReady?: boolean;
   measuredMbps?: number;
-  qualityScore: number;
-  seenAt: number;
+  qualityScore?: number;
+  seenAt?: number;
 }
 
 export interface Air6CaSegment {
@@ -562,6 +562,13 @@ export interface Air6CellScanResult {
   probedArfcn?: number;
   simCarrierKey: string;
   totalCount: number;
+  observedCount: number;
+  historyCount: number;
+  referenceCount: number;
+  nrMaskKnown: boolean;
+  nrMaskBands: string[];
+  nrSelectableBands: string[];
+  autoPrefer100m?: boolean;
   intraCount: number;
   interCount: number;
   lockActive: boolean;
@@ -1264,6 +1271,8 @@ export function normalizeCellScanResult(rawScan: unknown): Air6CellScanResult {
   const diagObj = (
     s.diagnosis && typeof s.diagnosis === "object" ? s.diagnosis : {}
   ) as Record<string, unknown>;
+  const cells = asArray<Air6ScannedCell>(s.cells);
+  const scanModem = (s.modem && typeof s.modem === "object" ? s.modem : {}) as Record<string, unknown>;
 
   return {
     scannedAt: String(s.scannedAt || "--:--:--"),
@@ -1271,6 +1280,13 @@ export function normalizeCellScanResult(rawScan: unknown): Air6CellScanResult {
     probedArfcn: s.probedArfcn ? Number(s.probedArfcn) : undefined,
     simCarrierKey: String(s.simCarrierKey || "UNKNOWN"),
     totalCount: Number(s.totalCount) || 0,
+    observedCount: Number(s.observedCount ?? cells.filter(c => c.source === "live" || c.source === "probed").length) || 0,
+    historyCount: Number(s.historyCount ?? cells.filter(c => c.source === "cached").length) || 0,
+    referenceCount: Number(s.referenceCount ?? cells.filter(c => c.source === "reference" || c.source === "history").length) || 0,
+    nrMaskKnown: s.nrMaskKnown === true,
+    nrMaskBands: asArray<string>(s.nrMaskBands),
+    nrSelectableBands: asArray<string>(s.nrSelectableBands),
+    autoPrefer100m: typeof scanModem.autoPrefer100m === "boolean" ? scanModem.autoPrefer100m : undefined,
     intraCount: Number(s.intraCount) || 0,
     interCount: Number(s.interCount) || 0,
     lockActive: Boolean(s.lockActive),
@@ -1291,7 +1307,7 @@ export function normalizeCellScanResult(rawScan: unknown): Air6CellScanResult {
     },
     antennas: asArray<Air6AntennaBranch>(s.antennas),
     antennaSpreadDb: Number(s.antennaSpreadDb) || 0,
-    cells: asArray<Air6ScannedCell>(s.cells),
+    cells,
     carrierMatrix,
   };
 }

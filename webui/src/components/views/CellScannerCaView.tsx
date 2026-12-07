@@ -325,14 +325,14 @@ const FALLBACK_MATRIX: Air6CarrierCaProfile[] = [
   },
 ];
 
-function evalRsrpVisual(rsrp: number) {
-  if (!rsrp || rsrp >= 0 || rsrp < -140) {
+function evalRsrpVisual(rsrp?: number) {
+  if (!rsrp || rsrp >= 0 || rsrp < -156) {
     return {
       text: "text-slate-400",
       bar: "bg-slate-300",
       badge: "bg-slate-100 text-slate-600",
       label: "待测",
-      pct: 10,
+      pct: 0,
     };
   }
   if (rsrp >= -80) {
@@ -369,6 +369,37 @@ function evalRsrpVisual(rsrp: number) {
     label: "偏弱",
     pct: 22,
   };
+}
+
+function isScanObservation(cell: Air6ScannedCell): boolean {
+  return cell.source === "live" || cell.source === "probed";
+}
+
+function scanSourceLabel(cell: Air6ScannedCell): string {
+  if (cell.source === "cached") {
+    return cell.seenAt
+      ? `历史观测 · ${new Date(cell.seenAt * 1000).toLocaleTimeString()}`
+      : "历史观测";
+  }
+  if (!isScanObservation(cell)) return "本地参考";
+  return cell.role === "EARLIER_FRAME" ? "本轮较早帧" : "本轮最新帧";
+}
+
+function scanSignal(value?: number, unit = "dB", digits = 1): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? `${value.toFixed(digits)} ${unit}`
+    : "—";
+}
+
+function scanRoleLabel(cell: Air6ScannedCell): string {
+  if (!isScanObservation(cell)) return scanSourceLabel(cell);
+  if (cell.role === "CAMPED") return "驻留小区（空闲态）";
+  if (cell.isServing) return "当前主载波";
+  if (cell.isScc) return "当前辅载波";
+  if (cell.role === "SCC_CONFIGURED") return "辅载波已配置";
+  if (cell.role === "INTER_FREQ") return "异频邻区";
+  if (cell.role === "INTRA_NEIGHBOR") return "同频邻区";
+  return "本轮观测";
 }
 
 function getSegmentColorClass(tone: string) {
@@ -439,15 +470,15 @@ function getQuickSingleBandOptions(carrierId: string): QuickSingleBandOption[] {
       {
         id: "quick_n28",
         title: "强制仅用 n28",
-        tag: "700MHz 强穿墙",
-        desc: "立刻切至 700MHz 黄金低频，室内隔墙最稳（上限 30MHz）",
+        tag: "700 MHz",
+        desc: "仅允许 n28 驻留，实际入网取决于附近覆盖和运营商网络。",
         bands: ["N28"],
       },
       {
         id: "quick_n79",
         title: "强制仅用 n79",
-        tag: "4.9GHz 避拥堵",
-        desc: "强制走 4.9GHz 百兆热点，晚高峰避拥堵（无信号自动回退）",
+        tag: "4.9 GHz",
+        desc: "仅允许 n79 驻留，实际入网取决于附近覆盖和运营商网络。",
         bands: ["N79"],
       },
       {
@@ -470,9 +501,16 @@ function getQuickSingleBandOptions(carrierId: string): QuickSingleBandOption[] {
     {
       id: "quick_n28",
       title: "强制仅用 n28",
-      tag: "700MHz 强穿墙",
-      desc: "强制切去 700MHz 低频极限穿墙保底（单载波上限 30MHz）",
+      tag: "700 MHz",
+      desc: "仅允许 n28 驻留，实际入网取决于附近覆盖和运营商网络。",
       bands: ["N28"],
+    },
+    {
+      id: "quick_n79",
+      title: "强制仅用 n79",
+      tag: "4.9 GHz",
+      desc: "仅允许 n79 驻留，实际入网取决于附近覆盖和运营商网络。",
+      bands: ["N79"],
     },
     {
       id: "quick_auto",
@@ -482,36 +520,6 @@ function getQuickSingleBandOptions(carrierId: string): QuickSingleBandOption[] {
       resetAll: true,
     },
   ];
-}
-
-function describeActiveBandMask(bands: string[]): string {
-  const s = new Set(bands.map((b) => b.toUpperCase()));
-  if (s.size === 0) return "正在同步基带频段状态...";
-  if (s.size >= 7) return "全频段自动调度，由基站按实时信号与负载优选";
-  if (s.size === 1 && s.has("N41")) return "已单锁 n41：屏蔽 n28 防掉低速，专注 n41+n41 并发";
-  if (s.size === 1 && s.has("N28")) return "已单锁 n28：强制 700MHz 强穿墙稳连（上限 30MHz）";
-  if (s.size === 1 && s.has("N79")) return "已单锁 n79：强制 4.9GHz 百兆热点避拥堵";
-  if (s.size === 1 && s.has("N78")) return "已单锁 n78：专注 3.4/3.5GHz 双百兆并发聚合";
-  if (s.size === 1 && s.has("N1")) return "已单锁 n1：强制 2.1GHz 主力 FDD 稳定覆盖层";
-  if (s.size === 1 && s.has("N3")) return "已单锁 n3：强制 1.8GHz FDD 稳定覆盖层";
-  if (s.size === 1 && s.has("N8")) return "已单锁 n8：强制 900MHz 深度穿墙低频稳连";
-  if (s.size === 2 && s.has("N78") && s.has("N1"))
-    return "已锁 n78 + n1：支持硬件真 2CC/3CC 双向跨频聚合 (CA_n1A-n78A / n1A-n78C)";
-  if (s.size === 2 && s.has("N78") && s.has("N8"))
-    return "已锁 n78 + n8：支持硬件真 2CC/3CC 高低频并发聚合";
-  if (s.size === 2 && s.has("N41") && s.has("N8"))
-    return "已锁 n41 + n8：支持硬件真 2CC/3CC 高低频并发聚合";
-  if (s.size === 2 && s.has("N41") && s.has("N79"))
-    return "已锁 n41 + n79：支持硬件真 2CC 双百兆并发聚合";
-  if (s.size === 2 && s.has("N28") && s.has("N79"))
-    return "已锁 n28 + n79：支持硬件真 2CC 高低频并发聚合";
-  if (s.size === 2 && s.has("N78") && s.has("N3"))
-    return "已锁 n78 + n3：支持硬件真 2CC 跨频并发聚合";
-  if (s.size === 2 && s.has("N78") && s.has("N28"))
-    return "已锁 n78 + n28：支持硬件真 2CC 高低频并发聚合";
-  if (s.size === 2 && s.has("N28") && s.has("N41"))
-    return "已锁 n41 + n28：支持硬件真 2CC/3CC 高低频并发聚合 (CA_n28A-n41A / n28A-n41C)";
-  return `自定义锁频：仅允许驻留 ${Array.from(s).map((x) => x.toLowerCase()).join(" / ")}，其余频段已屏蔽`;
 }
 
 function inferBandCodeFromArfcn(raw: string | number): string | null {
@@ -570,17 +578,17 @@ function summarizeCustomBandSelection(bands: string[]): {
   if (s.size === 1 && hasN28) {
     return {
       tone: "indigo",
-      badge: "单频穿墙 · 30MHz",
-      shortSummary: "强制仅用 n28 (700MHz 强穿墙)",
-      text: "单锁 n28 (700MHz)：穿墙与远距覆盖最强，带宽上限 30MHz，适合室内极弱信号保稳连。",
+      badge: "n28 · 700 MHz",
+      shortSummary: "仅允许 n28",
+      text: "仅允许 n28 驻留。可用带宽和入网结果以当地网络为准。",
     };
   }
   if (s.size === 1 && hasN79) {
     return {
       tone: "indigo",
-      badge: "单频热点 · 100MHz",
-      shortSummary: "强制仅用 n79 (4.9GHz 避拥堵)",
-      text: "单锁 n79 (4.9GHz)：强制走 100MHz 高频避晚高峰拥堵（若周边无信号自动回退不断网）。",
+      badge: "n79 · 4.9 GHz",
+      shortSummary: "仅允许 n79",
+      text: "仅允许 n79 驻留。信号较弱时请先查看本轮观测，实际带宽由网络分配。",
     };
   }
   if (s.size === 1 && hasN3) {
@@ -679,7 +687,7 @@ function summarizeCustomBandSelection(bands: string[]): {
     tone: "indigo",
     badge: "自定义锁频",
     shortSummary: `自定义 ${labelList}`,
-    text: `仅允许驻留所选频段 (${labelList})，若周边无信号将自动回退不断网。`,
+    text: `仅允许驻留所选频段 (${labelList})。实际入网取决于附近覆盖和运营商网络。`,
   };
 }
 
@@ -690,9 +698,7 @@ interface ScannedFreqGroup {
   bwMhz: number;
   freqMhz: number;
   layerTag: string;
-  bestRsrp: number;
-  bestSinr: number;
-  bestPci: number;
+  bestRsrp?: number;
   sectorCount: number;
   hasServing: boolean;
   is100M: boolean;
@@ -824,16 +830,15 @@ export function CellScannerCaView({
           if (!silent) {
             showToast(
               res.message ||
-                `深度扫描完成：共发现 ${parsed.totalCount} 个小区扇区`
+                `已更新本轮 ${parsed.observedCount} 个小区观测`
             );
           }
-          await onRefresh(true);
         } else {
           const parsed = await fetchAir6CellScan("fast");
           setScanData(parsed);
           syncCarrierTabFromResult(parsed);
           if (!silent) {
-            showToast(`已刷新周边 ${parsed.totalCount} 个基站扇区实时数据`);
+            showToast(`已更新本轮 ${parsed.observedCount} 个小区观测`);
           }
         }
       } catch (err) {
@@ -847,7 +852,7 @@ export function CellScannerCaView({
         setScanningMode(null);
       }
     },
-    [onRefresh, showToast, syncCarrierTabFromResult]
+    [showToast, syncCarrierTabFromResult]
   );
 
   useEffect(() => {
@@ -873,6 +878,7 @@ export function CellScannerCaView({
         res.message || "射频策略已生效",
         res.fallback ? "err" : "ok"
       );
+      if (payload.preset === "prefer_100m") return;
       setBandsDirty(false);
       setCellDirty(false);
       await onRefresh(true);
@@ -1007,6 +1013,10 @@ export function CellScannerCaView({
     () => scanData?.cells || [],
     [scanData]
   );
+  const observedCells = useMemo(() => cells.filter(isScanObservation), [cells]);
+  const latestServingCell = observedCells.find(c => c.isServing && c.act !== 7 && c.bandNum > 0);
+  const servingCell = latestServingCell ?? observedCells.find(c => c.isServing);
+  const activeSccCount = observedCells.filter(c => c.isScc).length;
   const antennas = scanData?.antennas || [];
   const spreadDb = scanData?.antennaSpreadDb || 0;
   const diagnosis = scanData?.diagnosis;
@@ -1022,12 +1032,12 @@ export function CellScannerCaView({
 
   const scannedBandCounts = useMemo(() => {
     const map = new Map<string, number>();
-    for (const c of cells) {
+    for (const c of observedCells) {
       const code = (c.band || "").toUpperCase();
       if (code) map.set(code, (map.get(code) || 0) + 1);
     }
     return map;
-  }, [cells]);
+  }, [observedCells]);
 
   const selectedBandSet = useMemo(
     () => new Set(selectedBands.map((b) => b.toUpperCase())),
@@ -1037,8 +1047,8 @@ export function CellScannerCaView({
   // Group scanned cells by ARFCN for visual Frequency Card Picker
   const scannedFreqGroups: ScannedFreqGroup[] = useMemo(() => {
     const map = new Map<number, ScannedFreqGroup>();
-    for (const c of cells) {
-      if (!c.arfcn || c.act === 7) continue;
+    for (const c of observedCells) {
+      if (!c.arfcn || c.act === 7 || c.bandNum <= 0) continue;
       const bandCode = (c.band || "").toUpperCase() || inferBandCodeFromArfcn(c.arfcn) || "";
       const prev = map.get(c.arfcn);
       if (!prev) {
@@ -1050,8 +1060,6 @@ export function CellScannerCaView({
           freqMhz: c.freqMhz,
           layerTag: c.layerTag,
           bestRsrp: c.rsrp,
-          bestSinr: c.sinr,
-          bestPci: c.pci,
           sectorCount: 1,
           hasServing: c.isServing,
           is100M: c.is100M,
@@ -1062,10 +1070,8 @@ export function CellScannerCaView({
         if (c.isServing) prev.hasServing = true;
         if (c.bwMhz > prev.bwMhz) prev.bwMhz = c.bwMhz;
         if (c.is100M) prev.is100M = true;
-        if (c.rsrp > prev.bestRsrp) {
+        if ((c.rsrp ?? -999) > (prev.bestRsrp ?? -999)) {
           prev.bestRsrp = c.rsrp;
-          prev.bestSinr = c.sinr;
-          prev.bestPci = c.pci;
         }
       }
     }
@@ -1074,26 +1080,25 @@ export function CellScannerCaView({
       const bMatch = selectedBandSet.has(b.bandCode) ? 1 : 0;
       if (aMatch !== bMatch) return bMatch - aMatch;
       if (a.is100M !== b.is100M) return a.is100M ? -1 : 1;
-      return b.bestRsrp - a.bestRsrp;
+      return (b.bestRsrp ?? -999) - (a.bestRsrp ?? -999);
     });
-  }, [cells, selectedBandSet]);
+  }, [observedCells, selectedBandSet]);
 
   // Cells sorted for visual Cell Card Picker in Step 2
   const pickerCells: Air6ScannedCell[] = useMemo(() => {
-    const nrOnly = cells.filter((c) => c.act !== 7 && c.arfcn > 0);
+    const nrOnly = observedCells.filter((c) => c.act !== 7 && c.arfcn > 0 && c.bandNum > 0);
     const base = cellPickerMatchBandsOnly
       ? nrOnly.filter((c) => {
           const code = (c.band || "").toUpperCase() || inferBandCodeFromArfcn(c.arfcn) || "";
           return selectedBandSet.size === 0 || selectedBandSet.has(code);
         })
       : nrOnly;
-    const list = base.length > 0 ? base : nrOnly;
-    return [...list].sort((a, b) => {
+    return [...base].sort((a, b) => {
       if (a.isServing !== b.isServing) return a.isServing ? -1 : 1;
       if (a.is100M !== b.is100M) return a.is100M ? -1 : 1;
-      return b.rsrp - a.rsrp;
+      return (b.rsrp ?? -999) - (a.rsrp ?? -999);
     });
-  }, [cells, cellPickerMatchBandsOnly, selectedBandSet]);
+  }, [observedCells, cellPickerMatchBandsOnly, selectedBandSet]);
 
   const filteredCells = useMemo(() => {
     if (bandFilter === "ALL") return cells;
@@ -1101,9 +1106,8 @@ export function CellScannerCaView({
   }, [cells, bandFilter]);
 
   const isMainlandCn = (modem.mccmnc || "").startsWith("460");
-  const fullBandCount = isMainlandCn ? 7 : 8;
-  const isCustomBandRestricted =
-    modem.nrBandsLocked.length > 0 && modem.nrBandsLocked.length < fullBandCount;
+  const currentNrMask = scanData?.nrMaskKnown ? scanData.nrMaskBands : null;
+  const isCustomBandRestricted = currentNrMask !== null && currentNrMask.length < (isMainlandCn ? 7 : 8);
   const customBandHint = summarizeCustomBandSelection(selectedBands);
   const arfcnPreviewText = describeArfcnInput(lockArfcn);
 
@@ -1175,11 +1179,11 @@ export function CellScannerCaView({
                   自定义 5G 锁频段、载波组合与锁小区控制台
                 </h3>
                 <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 font-mono text-[11.5px] font-extrabold text-indigo-700">
-                  防断网自动回退保护
+                  频段与小区设置
                 </span>
               </div>
               <p className="mt-0.5 text-[12.5px] font-medium text-slate-500">
-                仅展示本机硬件实测支持的真 2CC/3CC 聚合方案与单频快捷锁，也可自由勾选频段或点选扫描列表精准锁小区
+                可使用预设组合或自定义频段。小区列表展示基带报告的观测。
               </p>
             </div>
           </div>
@@ -1223,64 +1227,43 @@ export function CellScannerCaView({
           {/* Pill 1: Active PCC / CA */}
           <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5">
             <div className="text-[11px] font-bold text-slate-400">
-              当前实时驻留主载波 (PCC)
+              {servingCell ? scanRoleLabel(servingCell) : "本轮驻留状态"}
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[13px] font-extrabold text-slate-900">
               <span className="rounded bg-indigo-600 px-1.5 py-0.5 text-[11px] text-white">
-                {modem.band || "--"}
+                {servingCell?.band ?? "未报告"}
               </span>
-              <span>{modem.bwMhz || 0}MHz</span>
-              <span className="text-slate-300">·</span>
-              <span>频点 {modem.arfcn || "--"}</span>
-              <span className="text-slate-300">·</span>
-              <span>PCI {modem.pci ?? "--"}</span>
+              {servingCell && (
+                <span>
+                  {servingCell.bwMhz > 0 ? `${servingCell.bwMhz} MHz` : "带宽未报告"} · 频点 {servingCell.arfcn} · PCI {servingCell.pci}
+                </span>
+              )}
             </div>
             <div className="mt-0.5 font-mono text-[11.5px] font-semibold text-slate-500">
-              RSRP {modem.rsrp < 0 ? `${modem.rsrp} dBm` : "--"} · SINR{" "}
-              {modem.sinr.toFixed(1)} dB ·{" "}
-              {modem.caCount >= 2
-                ? `${modem.caCount}CC 聚合中 (${modem.caTotalBwMhz}MHz)`
-                : "辅载波大流量按需唤醒"}
+              {servingCell
+                ? `RSRP ${scanSignal(servingCell.rsrp, "dBm", 0)} · SINR ${scanSignal(servingCell.sinr)}`
+                : (diagnosis?.detail || "等待基带观测")}
+              {activeSccCount > 0 && ` · 已报告 ${activeSccCount} 个活动辅载波`}
             </div>
           </div>
 
           {/* Pill 2: Active 5G Band Mask */}
-          <div
-            className={`rounded-xl border px-3.5 py-2.5 ${
-              isCustomBandRestricted
-                ? "border-indigo-200 bg-indigo-50/55"
-                : "border-slate-200/80 bg-slate-50/70"
-            }`}
-          >
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5">
             <div className="flex items-center justify-between text-[11px] font-bold text-slate-400">
-              <span>当前生效 5G 频段掩码</span>
-              <span
-                className={
-                  isCustomBandRestricted ? "text-indigo-700" : "text-emerald-600"
-                }
-              >
-                {isCustomBandRestricted ? "已自定义锁频" : "全频段开放"}
-              </span>
+              <span>基带回读的 NR SA 频段掩码</span>
             </div>
             <div className="mt-1.5 flex flex-wrap gap-1">
-              {(modem.nrBandsLocked.length > 0
-                ? modem.nrBandsLocked
-                : ["--"]
-              ).map((b) => (
+              {currentNrMask?.map((b) => (
                 <span
                   key={b}
-                  className={`rounded-md px-2 py-0.5 font-mono text-[11.5px] font-extrabold ${
-                    isCustomBandRestricted
-                      ? "bg-indigo-600 text-white"
-                      : "border border-slate-200 bg-white text-slate-700"
-                  }`}
+                  className="rounded-md border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11.5px] font-extrabold text-slate-700"
                 >
                   {b.toLowerCase()}
                 </span>
               ))}
             </div>
             <div className="mt-1 text-[11px] leading-snug font-medium text-slate-500">
-              {describeActiveBandMask(modem.nrBandsLocked)}
+              {currentNrMask === null ? "尚未读到掩码" : currentNrMask.length === 0 ? "未启用本固件列出的频段" : "列出掩码允许的频段"}
             </div>
           </div>
 
@@ -1370,31 +1353,30 @@ export function CellScannerCaView({
           </div>
         )}
 
-        {/* Live Smart Diagnostic Banner (only shown when actionable) */}
-        {diagnosis && diagnosis.suggestedAction === "prefer_100m" && (
+        {scanData?.autoPrefer100m !== undefined && (
           <div className="mt-4 flex flex-col justify-between gap-3 rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50/75 via-sky-50/60 to-white p-3.5 sm:flex-row sm:items-center">
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-[13.5px] font-extrabold text-slate-900">
                 <Sparkles className="h-4 w-4 shrink-0 text-indigo-600" />
-                <span>{diagnosis.title}</span>
+                <span>基带启动时优选 100 MHz 主载波</span>
               </div>
               <p className="mt-0.5 text-[12px] leading-relaxed font-medium text-slate-600">
-                {diagnosis.detail}
+                {scanData.autoPrefer100m ? "偏好已开启。" : "偏好已关闭。"}设置会在下次基带正常启动时读取，保留手动频段和小区设置。
               </p>
             </div>
             <button
               type="button"
               disabled={Boolean(busyAction)}
               onClick={() =>
-                executeOptimize("diag_100m", { preset: "prefer_100m" })
+                executeOptimize("diag_100m", { preset: "prefer_100m", enabled: !scanData.autoPrefer100m })
               }
               className="inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 px-4 py-2 text-[12.5px] font-extrabold whitespace-nowrap text-white shadow-xs transition hover:opacity-95 disabled:opacity-60"
             >
               <Zap className="h-3.5 w-3.5" />
               <span>
                 {busyAction === "diag_100m"
-                  ? "正在切至 100MHz..."
-                  : "一键切至 504990 百兆层"}
+                  ? "正在保存..."
+                  : scanData.autoPrefer100m ? "关闭启动优选" : "开启启动优选"}
               </span>
             </button>
           </div>
@@ -1414,7 +1396,7 @@ export function CellScannerCaView({
               </h3>
             </div>
             <p className="mt-0.5 text-[12.5px] font-medium text-slate-500">
-              追求高速直接选上方<strong>硬件真聚合方案</strong>；想强切穿墙低频或避拥堵点下方<strong>单频快捷锁</strong>；切换失败均会自动回退不断网
+              组合预设只指定允许的频段。实际驻留、辅载波和带宽以基站分配及基带回报为准。
             </p>
           </div>
 
@@ -1465,9 +1447,7 @@ export function CellScannerCaView({
           <div className="mt-3 grid grid-cols-1 gap-3.5 md:grid-cols-3">
             {activeProfile.combos.map((combo: Air6CarrierCaCombo) => {
               const busyKey = `combo_${combo.id}`;
-              const isExactActive =
-                combo.exactActive ||
-                sameBandSet(modem.nrBandsLocked, combo.requiredBands);
+              const isExactActive = currentNrMask !== null && sameBandSet(currentNrMask, combo.requiredBands);
               return (
                 <div
                   key={combo.id}
@@ -1488,7 +1468,7 @@ export function CellScannerCaView({
                           </span>
                           {isExactActive ? (
                             <span className="rounded-md bg-emerald-600 px-2 py-0.5 text-[10.5px] font-extrabold text-white">
-                              ✓ 当前精准生效
+                              ✓ 掩码一致
                             </span>
                           ) : combo.recommended ? (
                             <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10.5px] font-extrabold text-emerald-700">
@@ -1562,9 +1542,6 @@ export function CellScannerCaView({
                         executeOptimize(busyKey, {
                           preset: "enable_combo",
                           requiredBands: combo.requiredBands,
-                          preferredArfcn: combo.preferredArfcn,
-                          restrictBands: activeProfile.isCurrentSim,
-                          switchPrimary: false,
                         })
                       }
                       className={`cursor-pointer rounded-xl px-3 py-1.5 text-[12px] font-extrabold transition disabled:opacity-60 ${
@@ -1578,10 +1555,8 @@ export function CellScannerCaView({
                       {busyAction === busyKey
                         ? "正在切换频段..."
                         : isExactActive
-                          ? "当前已生效"
-                          : activeProfile.isCurrentSim
-                            ? "锁定此聚合组合"
-                            : "预开启对应频段"}
+                          ? "掩码一致"
+                          : "应用此频段组合"}
                     </button>
                   </div>
                 </div>
@@ -1610,9 +1585,9 @@ export function CellScannerCaView({
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             {getQuickSingleBandOptions(activeProfile.id).map((opt) => {
               const isQuickActive = opt.resetAll
-                ? !isCustomBandRestricted && !modem.cellLocked
+                ? currentNrMask !== null && !isCustomBandRestricted && !modem.cellLocked
                 : Boolean(
-                    opt.bands && sameBandSet(modem.nrBandsLocked, opt.bands)
+                    opt.bands && currentNrMask && sameBandSet(currentNrMask, opt.bands)
                   );
               const isBusy = busyAction === opt.id;
               return (
@@ -1678,7 +1653,7 @@ export function CellScannerCaView({
                 </span>
               </div>
               <p className="mt-0.5 text-[12.5px] font-medium text-slate-500">
-                先勾选你想参与聚合的 5G 频段，再直接点选现场扫描到的频点或小区扇区（无需背诵频点号），一次下发并自带防断网自动回退
+                勾选允许的 5G 频段，也可以从本轮观测中选择频点或小区。
               </p>
             </div>
           </div>
@@ -1695,7 +1670,7 @@ export function CellScannerCaView({
               }`}
             />
             <span>
-              {scanningMode === "deep" ? "正在采集周边基站..." : "刷新现场基站列表"}
+              {scanningMode === "deep" ? "正在读取基带观测..." : "刷新现场基站列表"}
             </span>
           </button>
         </div>
@@ -1731,16 +1706,13 @@ export function CellScannerCaView({
               const checked = selectedBands.includes(item.code);
               const isN77CnWarn = isMainlandCn && item.code === "N77";
               const liveCount = scannedBandCounts.get(item.code) || 0;
-              const bandEnabledInModem = modem.nrBandsLocked
-                .map((x) => x.toUpperCase())
-                .includes(item.code);
-              const campedOtherBand =
-                Boolean(modem.band && modem.band !== "--") &&
-                modem.band.toUpperCase() !== item.code;
+              const bandEnabledInModem = currentNrMask?.includes(item.code);
+              const selectable = !scanData?.nrSelectableBands.length || scanData.nrSelectableBands.includes(item.code);
               return (
                 <button
                   key={item.code}
                   type="button"
+                  disabled={!selectable}
                   onClick={() => {
                     setBandsDirty(true);
                     setSelectedBands((prev) => {
@@ -1797,19 +1769,15 @@ export function CellScannerCaView({
                       <>
                         <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                         <span className="text-emerald-700">
-                          现场扫到 {liveCount} 个扇区
-                        </span>
-                      </>
-                    ) : bandEnabledInModem && campedOtherBand ? (
-                      <>
-                        <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
-                        <span className="text-slate-500">
-                          异频待命 (单锁可探测)
+                          本轮观测 {liveCount} 个小区
                         </span>
                       </>
                     ) : (
-                      <span className="text-slate-400">周边暂未扫到</span>
+                      <span className="text-slate-500">{scanData ? "本轮未观测到" : "待观测"}</span>
                     )}
+                    <span className="ml-auto text-slate-500">
+                      {!selectable ? "未列入选项" : bandEnabledInModem === undefined ? "掩码待回读" : bandEnabledInModem ? "掩码已启用" : "掩码未启用"}
+                    </span>
                   </div>
                 </button>
               );
@@ -1828,20 +1796,10 @@ export function CellScannerCaView({
             }`}
           >
             <div>{customBandHint.text}</div>
-            {selectedBands.length === 1 &&
-              selectedBands[0].toUpperCase() === "N41" &&
-              cells.length > 0 &&
-              (scannedBandCounts.get("N41") || 0) === 0 && (
-                <div className="mt-1.5 border-t border-amber-200/70 pt-1.5 text-[11.5px] font-semibold text-amber-800">
-                  现场信号提示：本轮扫描暂未在当前位置检测到周边 n41 (2.6GHz) 扇区（常见于室分仅部署 n28/n79 或 2.6GHz 穿墙衰减较大）。若强锁单频 n41 无法入网，系统将在约 20 秒后自动回退原频段以防断网；建议将设备挪至窗边再测，或保持 n28 + n79 / 自动全频段。
-                </div>
-              )}
-            {selectedBands.length === 1 &&
-              (selectedBands[0].toUpperCase() === "N1" ||
-                selectedBands[0].toUpperCase() === "N8") &&
+            {scanData && selectedBands.length === 1 &&
               (scannedBandCounts.get(selectedBands[0].toUpperCase()) || 0) === 0 && (
                 <div className="mt-1.5 border-t border-indigo-200/70 pt-1.5 text-[11.5px] font-semibold text-indigo-800">
-                  异频实测说明：驻留在高频百兆主载波 (n78/n41) 时，基站按 3GPP 省电策略默认不开启低优先级 FDD 异频测量间隙；点击下方应用单锁后，基带将直接调谐射频全频段盲扫 {selectedBands[0].toLowerCase()} 独立 SA 信标（若当地基站仅将该频段用于 4G 或仅作辅载波，约 20 秒后将无损自动回退）。
+                  本轮未观测到 {selectedBands[0].toLowerCase()}。基带当前报告的邻区有限，附近覆盖和入网结果待确认。
                 </div>
               )}
           </div>
@@ -2015,7 +1973,7 @@ export function CellScannerCaView({
                                   : "bg-sky-100 text-sky-800"
                               }`}
                             >
-                              {fg.bwMhz}MHz
+                              {fg.bwMhz > 0 ? fg.bwMhz + " MHz" : "带宽未报告"}
                             </span>
                             {fg.hasServing && (
                               <span className="rounded bg-sky-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
@@ -2033,7 +1991,7 @@ export function CellScannerCaView({
                         <div className="mt-2 flex items-baseline justify-between font-mono text-[12.5px] font-extrabold text-slate-800 tabular-nums">
                           <span>频点 {fg.arfcn}</span>
                           <span className={sigVis.text}>
-                            最强 {fg.bestRsrp} dBm ({sigVis.label})
+                            最强 {scanSignal(fg.bestRsrp, "dBm", 0)}
                           </span>
                         </div>
 
@@ -2087,15 +2045,13 @@ export function CellScannerCaView({
                 </div>
                 <button
                   type="button"
+                  disabled={!latestServingCell}
                   onClick={() => {
-                    setCellDirty(true);
-                    setLockArfcn(String(modem.arfcn || ""));
-                    setLockPci(String(modem.pci ?? ""));
-                    ensureBandForTarget(modem.arfcn, modem.band);
+                    if (latestServingCell) handleFillCellFromScanner(latestServingCell);
                   }}
-                  className="cursor-pointer rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-0.5 text-[11.5px] font-extrabold text-indigo-700 hover:bg-indigo-100"
+                  className="cursor-pointer rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-0.5 text-[11.5px] font-extrabold text-indigo-700 hover:bg-indigo-100 disabled:opacity-60"
                 >
-                  选中当前在网小区 ({modem.arfcn || "--"}/{modem.pci ?? "--"})
+                  选中本轮驻留小区 ({latestServingCell?.arfcn ?? "—"}/{latestServingCell?.pci ?? "—"})
                 </button>
               </div>
 
@@ -2138,7 +2094,7 @@ export function CellScannerCaView({
                                       : "bg-sky-100 text-sky-800"
                                   }`}
                                 >
-                                  {cell.bwMhz}MHz
+                                  {cell.bwMhz > 0 ? cell.bwMhz + " MHz" : "带宽未报告"}
                                 </span>
                                 {cell.isServing && (
                                   <span className="rounded bg-sky-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
@@ -2165,7 +2121,7 @@ export function CellScannerCaView({
                                 {cell.arfcn}
                               </span>
                               <span className={`text-[12px] ${sigVis.text}`}>
-                                {cell.rsrp} dBm
+                                {scanSignal(cell.rsrp, "dBm", 0)}
                               </span>
                             </div>
 
@@ -2178,16 +2134,11 @@ export function CellScannerCaView({
 
                             <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-slate-500">
                               <span className="truncate">
-                                {cell.coSiteCaReady
-                                  ? "支持同扇区双载波叠加"
-                                  : cell.layerTag}
+                                {scanSourceLabel(cell)}
                               </span>
                               <span className="shrink-0 font-mono text-slate-600">
                                 SINR{" "}
-                                {cell.sinr >= 0
-                                  ? `+${cell.sinr.toFixed(0)}`
-                                  : cell.sinr.toFixed(0)}{" "}
-                                dB
+                                {scanSignal(cell.sinr, "dB", 0)}
                               </span>
                             </div>
                           </button>
@@ -2426,8 +2377,7 @@ export function CellScannerCaView({
                   三、周边基站与邻区扫描列表（点击直接选小区或仅锁频点）
                 </h3>
                 <span className="rounded-full bg-sky-50 px-2.5 py-0.5 font-mono text-[11.5px] font-bold text-sky-700">
-                  共 {cells.length} 个扇区 · 同频 {scanData?.intraCount ?? 0} · 异频{" "}
-                  {scanData?.interCount ?? 0}
+                  本轮 {scanData?.observedCount ?? 0} · 历史 {scanData?.historyCount ?? 0} · 参考 {scanData?.referenceCount ?? 0}
                 </span>
                 {scanData?.scannedAt && (
                   <span className="font-mono text-[11.5px] font-semibold text-slate-400">
@@ -2454,7 +2404,7 @@ export function CellScannerCaView({
                 }`}
               />
               <span>
-                {scanningMode === "fast" ? "扫描中..." : "快速无损扫描"}
+                {scanningMode === "fast" ? "扫描中..." : "读取一帧"}
               </span>
             </button>
 
@@ -2472,7 +2422,7 @@ export function CellScannerCaView({
               <span>
                 {scanningMode === "deep"
                   ? "深度多帧扫描中..."
-                  : "深度多帧扫描 (不断网)"}
+                  : "读取多帧"}
               </span>
             </button>
           </div>
@@ -2514,7 +2464,7 @@ export function CellScannerCaView({
           <div className="mt-4 flex items-center gap-2.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-[12.5px] font-bold text-indigo-800">
             <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-indigo-600" />
             <span>
-              正在执行多帧无损射频测量，采集周边同频与异频载波扇区信号强度（全程不断网），请稍候...
+              正在读取基带报告的当前小区和邻区，请稍候…
             </span>
           </div>
         )}
@@ -2526,7 +2476,7 @@ export function CellScannerCaView({
               <Compass className="h-9 w-9 text-slate-300" />
               <div className="mt-2 text-[14px] font-extrabold text-slate-600">
                 {scanningMode
-                  ? "正在采集周边基站详细射频数据..."
+                  ? "正在读取基带观测详细射频数据..."
                   : bandFilter !== "ALL"
                     ? `当前暂无 ${bandFilter} 频段扇区记录`
                     : "暂未读取到周边小区数据"}
@@ -2566,11 +2516,7 @@ export function CellScannerCaView({
                                   : "bg-slate-200/90 text-slate-700"
                             }`}
                           >
-                            {cell.isServing
-                              ? "当前主载波"
-                              : cell.role === "INTER_FREQ"
-                                ? "异频层"
-                                : "同频邻区"}
+                            {scanRoleLabel(cell)}
                           </span>
                           <span className="font-mono text-[14px] font-black text-slate-900">
                             {cell.band}
@@ -2582,7 +2528,7 @@ export function CellScannerCaView({
                                 : "bg-sky-100 text-sky-800"
                             }`}
                           >
-                            {cell.bwMhz}MHz
+                            {cell.bwMhz > 0 ? cell.bwMhz + " MHz" : "带宽未报告"}
                           </span>
                           {cell.isLocked && (
                             <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10.5px] font-extrabold text-amber-800">
@@ -2597,7 +2543,7 @@ export function CellScannerCaView({
                           PCI {cell.pci} · 频点 {cell.arfcn}
                         </span>
                         <span className={sigVis.text}>
-                          {cell.rsrp} dBm ({sigVis.label})
+                          {scanSignal(cell.rsrp, "dBm", 0)}
                         </span>
                       </div>
 
@@ -2611,17 +2557,13 @@ export function CellScannerCaView({
                       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1 text-[11px] font-medium text-slate-500">
                         <span className="font-mono">
                           {cell.freqMhz > 0 ? `${cell.freqMhz.toFixed(2)} MHz` : ""} · SINR{" "}
-                          {cell.sinr >= 0 ? `+${cell.sinr.toFixed(1)}` : cell.sinr.toFixed(1)} dB
+                          {scanSignal(cell.sinr)}
                         </span>
                         {cell.gnbId > 0 && (
                           <span className="font-mono">gNB {cell.gnbId}</span>
                         )}
                       </div>
-                      <div className="mt-1 text-[11.5px] font-semibold text-slate-600">
-                        {cell.caHint}
-                      </div>
-
-                      <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-200/60 pt-2.5">
+                      {(isScanObservation(cell) || cell.isLocked) && <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-200/60 pt-2.5">
                         {cell.isLocked ? (
                           <button
                             type="button"
@@ -2684,7 +2626,7 @@ export function CellScannerCaView({
                             </button>
                           </>
                         )}
-                      </div>
+                      </div>}
                     </div>
                   );
                 })}
@@ -2723,24 +2665,9 @@ export function CellScannerCaView({
                           <td className="rounded-l-2xl border-y border-l border-inherit px-3.5 py-3.5 whitespace-nowrap">
                             <div className="flex flex-col gap-1">
                               <div className="flex items-center gap-1.5">
-                                {cell.isServing ? (
-                                  <span className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-2 py-0.5 text-[11.5px] font-extrabold text-white">
-                                    <span className="h-1.5 w-1.5 rounded-full bg-white" />
-                                    当前主载波 PCC
-                                  </span>
-                                ) : cell.isScc ? (
-                                  <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-2 py-0.5 text-[11.5px] font-extrabold text-white">
-                                    当前辅载波 {cell.role}
-                                  </span>
-                                ) : cell.role === "INTER_FREQ" ? (
-                                  <span className="rounded-md bg-indigo-100 px-2 py-0.5 text-[11.5px] font-extrabold text-indigo-700">
-                                    异频可聚合层
-                                  </span>
-                                ) : (
-                                  <span className="rounded-md bg-slate-200/80 px-2 py-0.5 text-[11.5px] font-bold text-slate-700">
-                                    同频相邻扇区
-                                  </span>
-                                )}
+                                <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11.5px] font-bold text-slate-700">
+                                  {scanRoleLabel(cell)}
+                                </span>
 
                                 {cell.isLocked && (
                                   <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[11px] font-extrabold text-amber-800">
@@ -2749,13 +2676,11 @@ export function CellScannerCaView({
                                 )}
                               </div>
 
-                              <span className="text-[11px] font-medium text-slate-500">
-                                {cell.source === "live"
-                                  ? "● 实时在网测量"
-                                  : cell.source === "probed"
-                                    ? "◉ 深度跨频实测"
-                                    : "○ 历史探测缓存"}
-                              </span>
+                              {isScanObservation(cell) && (
+                                <span className="text-[11px] font-medium text-slate-500">
+                                  {scanSourceLabel(cell)}
+                                </span>
+                              )}
                             </div>
                           </td>
 
@@ -2779,7 +2704,7 @@ export function CellScannerCaView({
                                       : "bg-amber-100 text-amber-800"
                                 }`}
                               >
-                                {cell.bwMhz} MHz
+                                {cell.bwMhz > 0 ? cell.bwMhz + " MHz" : "带宽未报告"}
                               </span>
                             </div>
                             <div className="mt-1 text-[11.5px] font-medium text-slate-500">
@@ -2802,7 +2727,7 @@ export function CellScannerCaView({
                                   {cell.ta !== undefined ? ` · TA ${cell.ta}` : ""}
                                 </>
                               ) : (
-                                <span>周边邻区广播测量 (驻留后解码基站号)</span>
+                                <span>基站号未报告</span>
                               )}
                             </div>
                           </td>
@@ -2813,12 +2738,12 @@ export function CellScannerCaView({
                               <span
                                 className={`font-mono text-[14px] font-black tabular-nums ${sigVis.text}`}
                               >
-                                {cell.rsrp} dBm
+                                {scanSignal(cell.rsrp, "dBm", 0)}
                               </span>
                               <span
                                 className={`rounded px-1.5 py-0.2 text-[10.5px] font-extrabold ${sigVis.badge}`}
                               >
-                                {sigVis.label} · {cell.qualityScore}分
+                                {sigVis.label}
                               </span>
                             </div>
                             <div className="my-1.5 h-1.5 w-36 overflow-hidden rounded-full bg-slate-200/80">
@@ -2829,27 +2754,17 @@ export function CellScannerCaView({
                             </div>
                             <div className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums">
                               SINR{" "}
-                              {cell.sinr >= 0
-                                ? `+${cell.sinr.toFixed(1)}`
-                                : cell.sinr.toFixed(1)}{" "}
-                              dB · RSRQ {cell.rsrq.toFixed(1)} dB
+                              {scanSignal(cell.sinr)} · RSRQ {scanSignal(cell.rsrq)}
                             </div>
                           </td>
 
-                          {/* Col 5: CA Co-site Hint */}
+                          {/* Col 5: Saved measurement */}
                           <td className="border-y border-inherit px-3 py-3.5">
-                            <div className="max-w-[215px] text-[12px] leading-snug font-bold text-slate-700">
-                              {cell.caHint}
-                            </div>
                             {cell.measuredMbps ? (
                               <span className="mt-1 inline-block rounded-md bg-emerald-100/90 px-2 py-0.5 font-mono text-[11px] font-extrabold text-emerald-800">
-                                历史实测峰值 ~{cell.measuredMbps} Mbps
+                                同频点及 PCI 的本地历史测速 {cell.measuredMbps} Mbps
                               </span>
-                            ) : cell.coSiteCaReady ? (
-                              <span className="mt-1 inline-block rounded-md bg-indigo-100/80 px-2 py-0.5 text-[11px] font-extrabold text-indigo-700">
-                                支持多载波叠加
-                              </span>
-                            ) : null}
+                            ) : "—"}
                           </td>
 
                           {/* Col 6: Lock Cell / Lock Freq Only / Fill */}
@@ -2872,7 +2787,7 @@ export function CellScannerCaView({
                                     : "解除锁定"}
                                 </span>
                               </button>
-                            ) : (
+                            ) : isScanObservation(cell) ? (
                               <div className="inline-flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
@@ -2935,7 +2850,7 @@ export function CellScannerCaView({
                                   <span>选入</span>
                                 </button>
                               </div>
-                            )}
+                            ) : "—"}
                           </td>
                         </tr>
                       );

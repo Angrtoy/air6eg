@@ -3,7 +3,7 @@
 #  1. sim_guard: detects post-boot SIM insertion, hot-swapped carrier SIMs (CMCC/CU/CT/CBN/Global),
 #     and SoftBank SIMLock (PH-NET PIN), automatically provisioning EDSBP + APN + n41 + WAN dial-up.
 #  2. dns_guard: restores carrier DNS if a stopped proxy (OpenClash) left dead 127.0.0.1#port upstreams.
-#  3. online guard: heals stale EMMCHLCK / missing IA APN within ~60s and only re-dials WAN when unreachable.
+#  3. online guard: releases verified automatic anchors, restores missing IA APN and re-dials WAN when unreachable.
 #  4. modem_guard: re-applies n41/CA RAM tables if the modem ever self-resets.
 
 log() { logger -t air6-netwatch "$*"; }
@@ -142,12 +142,60 @@ clean_redial_wan() {
     ifup wan >/dev/null 2>&1 || true
 }
 
+auto_anchor_readback() {
+    at 'AT+EMMCHLCK?' 5 | awk -F, -v frequency="$1" '
+        /^[[:space:]]*(ERROR|\+CME ERROR)(:|[[:space:]]|$)/ { error = 1 }
+        /^[[:space:]]*\+EMMCHLCK:/ {
+            replies++
+            sub(/^[[:space:]]*\+EMMCHLCK:[[:space:]]*/, "", $1)
+            for (i = 1; i <= NF; i++) {
+                sub(/^[[:space:]]*/, "", $i)
+                sub(/[[:space:]]*$/, "", $i)
+            }
+            if ($1 == "0" && NF <= 6) value = "unlocked"
+            if (NF == 6 && $1 == "1" && $2 == "11" && $3 ~ /^[0-9]+$/ &&
+                $4 ~ /^[0-9]+$/ && $4 == frequency &&
+                ($5 == "" || $5 == "-1" || $5 == "65535") && $6 == "2")
+                value = "owned"
+        }
+        END { if (replies == 1 && !error && value != "") print value }'
+}
+
+manual_cell_policy_saved() {
+    [ "$(uci -q get network.rf_lock.cell_lock_persist)" = "1" ] &&
+        [ "$(uci -q get network.rf_lock.lock_source)" != "auto_100m" ]
+}
+
+release_owned_auto_anchor() {
+    local marker=/tmp/air6-auto-100m.active frequency current
+    [ ! -d /tmp/air6-nr-worker.lock ] && [ -s "$marker" ] || return 1
+    manual_cell_policy_saved && return 1
+    frequency=$(head -n 1 "$marker")
+    case "$frequency" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$frequency" -gt 0 ] 2>/dev/null && [ "$frequency" -le 3279165 ] || return 1
+    current=$(auto_anchor_readback "$frequency")
+    # The state may have changed while the modem query was in flight.
+    [ ! -d /tmp/air6-nr-worker.lock ] && [ "$(head -n 1 "$marker" 2>/dev/null)" = "$frequency" ] || return 1
+    manual_cell_policy_saved && return 1
+    case "$current" in
+        unlocked) rm -f "$marker"; return 1 ;;
+        owned) at 'AT+EMMCHLCK=0' 5 >/dev/null ;;
+        *) return 1 ;;
+    esac
+    if [ "$(auto_anchor_readback "$frequency")" = "unlocked" ] &&
+       [ "$(head -n 1 "$marker" 2>/dev/null)" = "$frequency" ]; then
+        rm -f "$marker"
+    else
+        log "Automatic anchor release unconfirmed; retaining its recovery marker"
+        return 1
+    fi
+}
+
 heal_detached_modem() {
     local wan_apn cgd
     flush_ppe_flows
     deact_wan_pdn
-    at "AT+EMMCHLCK=0" 5 >/dev/null
-    rm -f /tmp/air6-auto-100m.active
+    release_owned_auto_anchor || true
     wan_apn=$(uci -q get network.wan.apn || true)
     if [ -n "$wan_apn" ]; then
         cgd=$(at "AT+CGDCONT?" 5)
@@ -598,15 +646,13 @@ while :; do
         case "$fails" in
             2)  reg_st=$(mipc_timed 6 --show_register_status || true)
                 if ! printf '%s' "$reg_st" | grep -qE "REGISTER_STATE_HOME|ROAMING"; then
-                    log "modem unregistered for ~60s ($reg_st) -> clearing cell lock, restoring APN & re-attaching"
+                    log "modem unregistered for ~60s -> restoring APN and re-attaching"
                     heal_detached_modem
                     prev_rx=$(ccmni_stat_sum rx_packets)
                     prev_tx=$(ccmni_stat_sum tx_packets)
                 fi ;;
-            3)  if [ -f /tmp/air6-auto-100m.active ]; then
-                    log "no internet for ~90s while auto-100MHz Mode 2 active -> clearing EMMCHLCK=0 failsafe & redialing"
-                    at "AT+EMMCHLCK=0" 5 >/dev/null
-                    rm -f /tmp/air6-auto-100m.active
+            3)  if release_owned_auto_anchor; then
+                    log "no internet for ~90s -> released verified automatic anchor and redialing"
                     clean_redial_wan 1
                 elif [ "$tx_delta" -ge 4 ] && [ "$rx_delta" -le 0 ]; then
                     log "no internet for ~90s with ccmni RX stalled (tx+$tx_delta rx+$rx_delta) -> cycling CFUN=0/1 & fresh PDN"
@@ -620,7 +666,7 @@ while :; do
             6)  if [ "$tx_delta" -ge 4 ] && [ "$rx_delta" -le 0 ]; then
                     reset_dpmaif_modem
                 else
-                    log "no internet for ~3min -> clear any lock, cycle radio, restore APN, redial"
+                    log "no internet for ~3min -> cycle radio, restore APN and redial"
                     heal_detached_modem
                 fi
                 prev_rx=$(ccmni_stat_sum rx_packets)
