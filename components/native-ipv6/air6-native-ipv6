@@ -1,0 +1,239 @@
+#!/usr/bin/lua
+-- SPDX-License-Identifier: AGPL-3.0-only
+-- Use the /64 already exported by ql_datacall. Never store a carrier address.
+local M = {}
+local fields = {
+	{ "network", "ip6assign", "64" },
+	{ "network", "ip6class", { "wan" } },
+	{ "dhcp", "ra", "server" },
+	{ "dhcp", "dhcpv6", "server" },
+	{ "dhcp", "ra_slaac", "1" },
+}
+
+local function same(a, b)
+	if type(a) ~= "table" then return a == b end
+	return type(b) == "table" and #a == 1 and #b == 1 and a[1] == b[1]
+end
+
+local function eligible(u)
+	if u:get("network", "wan", "proto") ~= "ql_datacall" or
+	   u:get("network", "wan", "delegate") == "0" or
+	   u:get("network", "wan", "iptype") == "1" then
+		return nil, "WAN does not offer cellular prefix delegation"
+	end
+	if u:get("network", "lan", "proto") ~= "static" or
+	   u:get("dhcp", "lan", "interface") ~= "lan" or
+	   u:get("dhcp", "lan", "ignore") == "1" then
+		return nil, "expected a static LAN managed by odhcpd"
+	end
+	for _, key in ipairs({"ip6addr", "ip6prefix", "ip6hint"}) do
+		if u:get("network", "lan", key) then return nil, "custom LAN " .. key end
+	end
+	local ndp = u:get("dhcp", "lan", "ndp")
+	if ndp and ndp ~= "disabled" then return nil, "custom NDP policy" end
+	return true
+end
+
+-- Return the *current* prefix and whether netifd assigned it to LAN. WAN
+-- addresses and ULA prefixes alone are not evidence of a usable delegation.
+function M.prefix(wan)
+	if not wan or not wan.up or wan.proto ~= "ql_datacall" then return nil end
+	local candidate, assigned, count = nil, false, 0
+	for _, p in ipairs(wan["ipv6-prefix"] or {}) do
+		if p.class == "wan" and tonumber(p.mask) == 64 and
+		   type(p.address) == "string" and p.address:match("^[23]%x%x%x:") and
+		   tonumber(p.preferred) ~= 0 and tonumber(p.valid) ~= 0 then
+			count = count + 1
+			for name in pairs(p.assigned or {}) do
+				if name ~= "lan" then return nil end
+			end
+			local a = (p.assigned or {}).lan
+			candidate = p.address
+			assigned = a and tonumber(a.mask) == 64 and a.address == candidate or false
+		end
+	end
+	if count == 1 then return candidate, assigned end
+end
+
+local function default_route(wan)
+	for _, route in ipairs(wan and wan.route or {}) do
+		if route.target == "::" and tonumber(route.mask) == 0 then return true end
+	end
+	return false
+end
+
+function M.ready(wan, lan)
+	local prefix, assigned = M.prefix(wan)
+	if not assigned or not lan or not lan.up or not default_route(wan) then return false end
+	for _, a in ipairs(lan["ipv6-prefix-assignment"] or {}) do
+		if a.address == prefix and tonumber(a.mask) == 64 and
+		   tonumber(a.preferred) ~= 0 and tonumber(a.valid) ~= 0 then return true end
+	end
+	return false
+end
+
+local function allowed_before(field, value)
+	if value == nil then return true end
+	local key = field[2]
+	if key == "ip6assign" then return value == "60" end
+	if key == "ip6class" then return value == "wan" end
+	if key == "ra" or key == "dhcpv6" then return value == "disabled" end
+	return false
+end
+
+function M.plan(u, wan)
+	local ok, err = eligible(u)
+	if not ok then return nil, err end
+	if not M.prefix(wan) or not default_route(wan) then
+		return nil, "need one usable WAN /64 and an IPv6 default route"
+	end
+	local changes = {}
+	for _, f in ipairs(fields) do
+		local value = u:get(f[1], "lan", f[2])
+		if not same(value, f[3]) then
+			if not allowed_before(f, value) then return nil, "custom LAN " .. f[2] end
+			changes[#changes+1] = {key=f[2], old=value or false}
+		end
+	end
+	return changes
+end
+
+-- Resolve every key against the allowlist, including during rollback. Nothing
+-- from a state file is interpreted as a UCI path or a shell command.
+local function resolve(changes)
+	if type(changes) ~= "table" or #changes < 1 or #changes > #fields then return nil end
+	local out, seen = {}, {}
+	for _, change in ipairs(changes) do
+		if type(change) ~= "table" or seen[change.key] then return nil end
+		local field
+		for _, f in ipairs(fields) do if f[2] == change.key then field = f end end
+		if not field or change.old == nil or
+		   (change.old ~= false and not allowed_before(field, change.old)) then return nil end
+		seen[change.key] = true
+		out[#out+1] = {field=field, old=change.old}
+	end
+	return out
+end
+
+local function clean(u)
+	for _, config in ipairs({"network", "dhcp"}) do
+		local pending = u:changes(config)
+		if type(pending) ~= "table" or next(pending) then return false end
+	end
+	return true
+end
+
+local function write(e, changes, undo)
+	local list = assert(resolve(changes), "invalid rollback record")
+	local u = e.cursor()
+	assert(clean(u), "pending UCI changes")
+	local touched = {}
+	for _, pair in ipairs(list) do
+		local f, before = pair.field, pair.old
+		local current = u:get(f[1], "lan", f[2]) or false
+		local from, to = before, f[3]
+		if undo then from, to = to, from end
+		assert(same(current, from) or same(current, to), "edited since plan: " .. f[2])
+		if not same(current, to) then
+			if to == false then
+				assert(u:delete(f[1], "lan", f[2]), "cannot remove " .. f[2])
+			else
+				assert(u:set(f[1], "lan", f[2], to), "cannot set " .. f[2])
+			end
+			touched[f[1]] = true
+		end
+	end
+	for _, config in ipairs({"network", "dhcp"}) do
+		if touched[config] then assert(u:commit(config), "commit failed: " .. config) end
+	end
+	assert(e.reload(), "network or odhcpd reload failed")
+end
+
+function M.run(e, mode)
+	if mode == "rollback" then
+		local saved = e.load()
+		assert(saved and saved.version == 1, "no compatible rollback record")
+		write(e, saved.changes, true)
+		assert(e.clear(), "could not remove rollback record")
+		return "rolled back"
+	end
+	assert(mode == "plan" or mode == "check" or mode == "apply", "invalid action")
+	local u, wan = e.cursor(), e.status("wan")
+	local changes, err = M.plan(u, wan)
+	assert(changes, err)
+	if mode == "plan" then
+		local keys = {}
+		for _, c in ipairs(changes) do keys[#keys+1] = c.key end
+		return #keys == 0 and "no UCI changes" or "change LAN: " .. table.concat(keys, ", ")
+	end
+	if mode == "check" or #changes == 0 then
+		assert(#changes == 0, "configuration incomplete; run plan")
+		assert(M.ready(wan, e.status("lan")) and e.daemon(), "LAN prefix or odhcpd not ready")
+		return "ready: WAN /64 assigned to LAN; default route, RA configuration and odhcpd present"
+	end
+	assert(clean(u), "pending UCI changes")
+	assert(not e.load(), "an earlier rollback record exists")
+	assert(e.save({version=1, changes=changes}), "cannot save rollback record")
+	local ok, reason = pcall(function()
+		write(e, changes, false)
+		for _=1,12 do
+			e.sleep()
+			local w = e.status("wan")
+			local fresh = M.plan(e.cursor(), w)
+			if fresh and #fresh == 0 and M.ready(w, e.status("lan")) and e.daemon() then return end
+		end
+		error("prefix check timed out")
+	end)
+	if not ok then
+		local restored, why = pcall(M.run, e, "rollback")
+		error(tostring(reason) .. (restored and "; rolled back" or "; rollback required: " .. tostring(why)))
+	end
+	return "applied: WAN /64 assigned to LAN; verify RA and connectivity on a client"
+end
+
+if ... == "__test" then return M end
+
+local mode = arg[1] or "plan"
+if arg[2] or not ({plan=true,check=true,apply=true,rollback=true})[mode] then
+	io.stderr:write("usage: air6-native-ipv6 [plan|check|apply|rollback]\n")
+	os.exit(2)
+end
+local uci = require("uci")
+local json = require("luci.jsonc")
+local fs = require("nixio.fs")
+local function success(result) return result == true or result == 0 end
+local snapshot = "/etc/air6-native-ipv6.rollback.json"
+local lock = "/var/lock/air6-native-ipv6.lock"
+local e = {
+	cursor = function() return uci.cursor() end,
+	status = function(name)
+		local p = assert(io.popen("ubus call network.interface." .. name .. " status 2>/dev/null", "r"))
+		local s = p:read("*a"); p:close()
+		return json.parse(s)
+	end,
+	daemon = function() return success(os.execute("pidof odhcpd >/dev/null 2>&1")) end,
+	load = function()
+		if fs.stat(snapshot) then return assert(json.parse(assert(fs.readfile(snapshot))), "invalid rollback file") end
+	end,
+	save = function(data)
+		local tmp = snapshot .. ".new"
+		local encoded = assert(json.stringify(data))
+		if not fs.writefile(tmp, encoded) or fs.readfile(tmp) ~= encoded then return false end
+		return fs.rename(tmp, snapshot)
+	end,
+	clear = function() return os.remove(snapshot) end,
+	sleep = function() os.execute("sleep 1") end,
+	reload = function()
+		return success(os.execute("ubus call network reload >/dev/null 2>&1")) and
+			success(os.execute("/etc/init.d/odhcpd reload >/dev/null 2>&1"))
+	end,
+}
+local changing = mode == "apply" or mode == "rollback"
+if changing and not fs.mkdir(lock) then
+	io.stderr:write("cannot acquire native IPv6 lock\n")
+	os.exit(1)
+end
+local ok, result = pcall(M.run, e, mode)
+if changing then fs.rmdir(lock) end
+if not ok then io.stderr:write(tostring(result), "\n"); os.exit(1) end
+print(result)

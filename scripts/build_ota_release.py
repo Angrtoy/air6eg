@@ -272,6 +272,7 @@ def main() -> None:
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "nft-qos-noop"), "root/etc/hotplug.d/dhcp/01-nft-qos-dynamic", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "ql_set_modem"), "root/etc/init.d/ql_set_modem", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "mipc_wan.init"), "root/etc/init.d/mipc_wan.init", 0o755),
+                (os.path.join(repo_dir, "components", "native-ipv6", "air6-native-ipv6"), "root/usr/sbin/air6-native-ipv6", 0o755),
                 (os.path.join(repo_dir, "webui", "ota", "sys_seal", "99-fix-wan-mss-ipv6"), "root/etc/hotplug.d/iface/99-fix-wan-mss-ipv6", 0o755),
                 (os.path.join(repo_dir, "nvdata_patch", "NL06_001_patched"), "root/data/NL06_001_patched", 0o644),
                 (os.path.join(repo_dir, "nvdata_patch", "slot_a_watchdog_main.sh"), "root/data/slot_a_watchdog_main.sh", 0o755),
