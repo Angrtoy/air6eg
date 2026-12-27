@@ -1,6 +1,6 @@
 #!/usr/bin/lua
 local nixio = require("nixio")
-local fs = nixio.fs
+local fs = require("nixio.fs")
 
 if not fs.stat("/var/run/.air6_vlt/.hw_ok") then
 	local rc = os.execute("/usr/libexec/air6-ota-core verify-hw >/dev/null 2>&1")

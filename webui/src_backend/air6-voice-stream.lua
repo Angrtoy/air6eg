@@ -1,6 +1,6 @@
 #!/usr/bin/lua
 local nixio = require("nixio")
-local fs = nixio.fs
+local fs = require("nixio.fs")
 local jsonc = require("luci.jsonc")
 
 if not fs.stat("/var/run/.air6_vlt/.hw_ok") then
